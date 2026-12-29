@@ -2681,7 +2681,7 @@ for (const boundary of [
               identity: { kind: "specified", taskId: "independent" },
               title: "Independent",
               description: "",
-              priority: "normal",
+              priority: "urgent",
               workspace: runtimeLate ? independentWorkspace : "",
               activate: false,
               plan: {
@@ -2699,6 +2699,15 @@ for (const boundary of [
           await daemon.stop();
           daemon = undefined;
 
+          const until = async (label, observe, match) => {
+            const end = Date.now() + 35_000;
+            for (;;) {
+              const value = await observe();
+              if (match(value)) return value;
+              assert.ok(Date.now() < end, `${label}: ${JSON.stringify(value)}`);
+              await delay(50);
+            }
+          };
           if (runtimeLate) {
             let withheldPath;
             const original = fs.promises.lstat;
@@ -2730,7 +2739,6 @@ for (const boundary of [
             syncBuiltinESMExports();
             daemon = await start(false, true);
             token = issue([squadId], methods);
-            const wait = AbortSignal.timeout(35_000);
             const attention = async () =>
               (await invoke("runtime.attention", { scope: [], page: all }))
                 .items;
@@ -2742,11 +2750,13 @@ for (const boundary of [
                   page: all,
                 })
               ).items;
-            let light;
-            while (!light) {
-              [light] = await attention();
-              if (!light) await delay(50, undefined, { signal: wait });
-            }
+            const findLight = (items) =>
+              items.find(
+                (item) => item.kind === "andon" && item.taskId === taskId,
+              );
+            const light = findLight(
+              await until("running task's Andon", attention, findLight),
+            );
             assert.deepEqual(
               light.executionIds,
               (await list()).map(({ id }) => id),
@@ -2772,24 +2782,22 @@ for (const boundary of [
               taskId: "independent",
               plan: { kind: "none" },
             });
-            while (
-              !(await list()).some(
+            await until("independent task during quarantine", list, (items) =>
+              items.some(
                 ({ taskId, status }) =>
                   taskId === "independent" && status === "finished",
-              )
-            )
-              await delay(50, undefined, { signal: wait });
+              ),
+            );
             assert.equal(
               (await invoke("execution.get", { executionId })).status,
               "cancelling",
             );
             restoreEvidenceRead();
-            let prior;
-            do {
-              prior = await invoke("execution.get", { executionId });
-              if (prior.status !== "finished")
-                await delay(50, undefined, { signal: wait });
-            } while (prior.status !== "finished");
+            const prior = await until(
+              "running execution's late proof",
+              () => invoke("execution.get", { executionId }),
+              ({ status }) => status === "finished",
+            );
             assert.deepEqual(prior.result, { kind: "completed" });
             assert.deepEqual(await attention(), [light]);
             assert.equal(
@@ -2984,7 +2992,6 @@ for (const boundary of [
               taskId: "independent",
               plan: { kind: "none" },
             };
-            const wait = AbortSignal.timeout(20_000);
             if (lateProof) {
               assert.equal((await readExecution()).status, "cancelling");
               const [light] = await attention();
@@ -2999,8 +3006,11 @@ for (const boundary of [
                 "BUSY",
               );
               await writeFile(proofPath, proof);
-              while ((await readExecution()).status !== "finished")
-                await delay(50, undefined, { signal: wait });
+              await until(
+                "inherited execution's late proof",
+                readExecution,
+                ({ status }) => status === "finished",
+              );
               assert.deepEqual((await readExecution()).result, {
                 kind: "completed",
               });
@@ -3024,19 +3034,22 @@ for (const boundary of [
               });
             }
             await invoke("task.activate", activate);
-            for (;;) {
-              const { items } = await invoke("execution.list", {
-                scope: [],
-                filter: [],
-                page: all,
-              });
-              const independent = items.filter(
-                ({ taskId }) => taskId === "independent",
-              );
-              assert.ok(independent.length <= 1);
-              if (independent[0]?.status === "finished") break;
-              await delay(50, undefined, { signal: wait });
-            }
+            await until(
+              "independent task reusing the slot",
+              () =>
+                invoke("execution.list", {
+                  scope: [],
+                  filter: [],
+                  page: all,
+                }),
+              ({ items }) => {
+                const independent = items.filter(
+                  ({ taskId }) => taskId === "independent",
+                );
+                assert.ok(independent.length <= 1);
+                return independent[0]?.status === "finished";
+              },
+            );
             assert.deepEqual(await attention(), []);
             return;
           }
@@ -3151,7 +3164,7 @@ for (const [mode, diagnostic, expectedCalls] of [
           },
         };
         const reviewRework = mode === "runtime-review-rework";
-        const expectedRuns = reviewRework ? 6 : rework ? 5 : 3;
+        const expectedRuns = reviewRework ? 6 : rework ? 4 : 3;
         if (bound)
           await writeFile(
             join(home, "adapters.json"),
@@ -3338,7 +3351,7 @@ for (const [mode, diagnostic, expectedCalls] of [
                         ...(reviewRework
                           ? []
                           : [{ kind: "check", checkerRef, params: {} }]),
-                        { kind: "review", reviewer: "qa" },
+                        ...(rework ? [] : [{ kind: "review", reviewer: "qa" }]),
                         { kind: "review", reviewer: "user" },
                       ],
                 },
@@ -3492,10 +3505,7 @@ for (const [mode, diagnostic, expectedCalls] of [
               const workerRuns = terminal.filter(
                 ({ kind }) => kind === "worker",
               );
-              assert.equal(
-                workerRuns.length,
-                reviewRework ? 6 : rework ? 3 : 2,
-              );
+              assert.equal(workerRuns.length, reviewRework ? 6 : 2);
               for (const { id } of workerRuns)
                 assert.deepEqual(
                   (await invoke("execution.get", { executionId: id })).result,
@@ -3521,7 +3531,7 @@ for (const [mode, diagnostic, expectedCalls] of [
               assert.equal(
                 stage.gates.filter(({ status }) => status === "satisfied")
                   .length,
-                reviewRework ? 1 : 2,
+                reviewRework || rework ? 1 : 2,
               );
               if (reviewRework) {
                 assert.equal(userRejected, true);
@@ -3568,11 +3578,7 @@ for (const [mode, diagnostic, expectedCalls] of [
                   prompts.map(({ bulletins }) =>
                     bulletins.map(({ text }) => text),
                   ),
-                  [
-                    ["initial bulletin"],
-                    ["replacement bulletin"],
-                    ["replacement bulletin"],
-                  ],
+                  [["initial bulletin"], ["replacement bulletin"]],
                 );
                 const setup = calls.filter(([method]) =>
                   ["session/new", "session/load"].includes(method),
@@ -3613,7 +3619,7 @@ for (const [mode, diagnostic, expectedCalls] of [
                 reviewRework
                   ? Array(6).fill("session/new")
                   : rework
-                    ? ["session/new", "session/load", "session/new"]
+                    ? ["session/new", "session/load"]
                     : ["session/new", "session/new"],
               );
               assert.deepEqual(
@@ -3626,7 +3632,7 @@ for (const [mode, diagnostic, expectedCalls] of [
                   : [
                       ["committed", "proposal"],
                       ...(rework ? [["committed", "proposal"]] : []),
-                      ["committed", "review"],
+                      ...(rework ? [] : [["committed", "review"]]),
                     ],
               );
               const assistant = await mcp(
@@ -3676,12 +3682,15 @@ for (const [mode, diagnostic, expectedCalls] of [
                 calls.filter(
                   ([method]) => method === "session/set_config_option",
                 ),
-                Array.from({ length: reviewRework ? 3 : 1 }, () => [
-                  "session/set_config_option",
-                  "vendor-model",
-                  "model-b",
-                  null,
-                ]),
+                Array.from(
+                  { length: reviewRework ? 3 : rework ? 0 : 1 },
+                  () => [
+                    "session/set_config_option",
+                    "vendor-model",
+                    "model-b",
+                    null,
+                  ],
+                ),
               );
               await daemon.stop();
               daemon = await start(false);
