@@ -3274,13 +3274,26 @@ test(
             expiresAt: Date.now() + 60_000,
           }).token;
         let token = issue();
-        const invoke = async (method, params) => {
-          const reply = await rpc(daemon.addresses.ipc, token, method, {
-            squadId,
-            ...params,
-          });
-          assert.ok(reply.result, JSON.stringify(reply));
-          return reply.result;
+        const invoke = async (method, params, observationDeadline) => {
+          for (;;) {
+            const reply = await rpc(daemon.addresses.ipc, token, method, {
+              squadId,
+              ...params,
+            });
+            // An observation can race the private root CAS and its journal commit.
+            if (
+              observationDeadline &&
+              (method === "task.stage.list" ||
+                method === "task.stage.submission.get") &&
+              reply.error?.data?.code === "UNAVAILABLE" &&
+              !observationDeadline.aborted
+            ) {
+              await delay(25);
+              continue;
+            }
+            assert.ok(reply.result, JSON.stringify(reply));
+            return reply.result;
+          }
         };
         const host = factories.createClient(stateDir).localContent.private;
         const source = async (path, files) => {
@@ -3416,13 +3429,17 @@ test(
           "runtime.subscribe",
           { squadId },
         );
-        const submission = async (taskId) =>
+        const submission = async (taskId, observationDeadline) =>
           (
-            await invoke("task.stage.submission.get", {
-              taskId,
-              stageId: "work",
-              submissionId: submissionIds.get(taskId),
-            })
+            await invoke(
+              "task.stage.submission.get",
+              {
+                taskId,
+                stageId: "work",
+                submissionId: submissionIds.get(taskId),
+              },
+              observationDeadline,
+            )
           ).value;
         const events = versionEvents(stream);
         let last = {};
@@ -3445,8 +3462,8 @@ test(
             );
             const {
               value: [passed],
-            } = await invoke("task.stage.list", { taskId: "pass" });
-            const rejected = await submission("fail");
+            } = await invoke("task.stage.list", { taskId: "pass" }, deadline);
+            const rejected = await submission("fail", deadline);
             last = { items, passed, rejected };
             if (
               !light ||
@@ -3474,7 +3491,7 @@ test(
             }
             const {
               value: [trapped],
-            } = await invoke("task.stage.list", { taskId: "trap" });
+            } = await invoke("task.stage.list", { taskId: "trap" }, deadline);
             assert.equal(trapped.gates[0].status, "ready");
             assert.equal(light.executionIds.length, 1);
             const failed = await invoke("execution.get", {
@@ -3484,7 +3501,11 @@ test(
               kind: "error",
               code: "CHECK_TRAP",
             });
-            outcomes = { passed: await submission("pass"), rejected, light };
+            outcomes = {
+              passed: await submission("pass", deadline),
+              rejected,
+              light,
+            };
             break;
           }
           assert.ok(
