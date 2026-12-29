@@ -252,6 +252,19 @@ internal static class WindowsHost
     private static extern bool CreateProcess(string app, StringBuilder command, IntPtr processAttrs,
         IntPtr threadAttrs, bool inherit, uint flags, IntPtr environment, string cwd,
         ref Startup startup, out ProcessInfo info);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CreatePipe(out SafeFileHandle read, out SafeFileHandle write,
+        ref SecurityAttributes security, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetHandleInformation(SafeFileHandle handle, uint mask, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle GetStdHandle(int id);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string name, uint access, uint share,
+        ref SecurityAttributes security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteFile(SafeFileHandle handle, byte[] data, uint length,
+        out uint written, IntPtr overlapped);
 
     private static string Quote(string arg)
     {
@@ -276,10 +289,42 @@ internal static class WindowsHost
                 throw new Win32Exception();
             var cmd = new StringBuilder(Quote(args[1]));
             for (var i = 2; i < args.Length; i++) cmd.Append(' ').Append(Quote(args[i]));
-            var startup = new Startup { Size = (uint)Marshal.SizeOf(typeof(Startup)), Flags = 0x100 };
-            ProcessInfo proc;
-            if (!CreateProcess(args[1], cmd, IntPtr.Zero, IntPtr.Zero, false,
-                0x08000004, IntPtr.Zero, null, ref startup, out proc)) throw new Win32Exception();
+            var security = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)), Inherit = 1
+            };
+            SafeFileHandle input, controlWriter;
+            if (!CreatePipe(out input, out controlWriter, ref security, 0))
+                throw new Win32Exception();
+            using (controlWriter)
+            using (input)
+            using (var nil = CreateFile("NUL", 0x40000000, 3, ref security, 3, 0, IntPtr.Zero))
+            {
+                if (nil.IsInvalid || !SetHandleInformation(controlWriter, 1, 0))
+                    throw new Win32Exception();
+                foreach (var id in new[] { -10, -11, -12 })
+                {
+                    var inherited = GetStdHandle(id);
+                    if (!inherited.IsInvalid && !SetHandleInformation(inherited, 1, 0))
+                        throw new Win32Exception();
+                    inherited.SetHandleAsInvalid();
+                }
+                var startup = new Startup {
+                    Size = (uint)Marshal.SizeOf(typeof(Startup)), Flags = 0x100,
+                    Input = input.DangerousGetHandle(), Output = nil.DangerousGetHandle(),
+                    Error = nil.DangerousGetHandle()
+                };
+                ProcessInfo proc;
+                if (!CreateProcess(args[1], cmd, IntPtr.Zero, IntPtr.Zero, true,
+                    0x08000004, IntPtr.Zero, null, ref startup, out proc))
+                    throw new Win32Exception();
+                input.Dispose();
+                Supervise(job, proc, controlWriter);
+            }
+        }
+    }
+
+    private static void Supervise(SafeFileHandle job, ProcessInfo proc, SafeFileHandle controlWriter)
+    {
             var assigned = false;
             try
             {
@@ -295,7 +340,12 @@ internal static class WindowsHost
                     var state = WaitForSingleObject(proc.Process, 25);
                     if (state == 0 || (control.IsCompleted && control.Result == -1)) break;
                     if (state != 258) throw new Win32Exception();
-                    if (control.IsCompleted && cancel < 0) cancel = timer.ElapsedMilliseconds + 3000;
+                    if (control.IsCompleted && control.Result == 'C' && cancel < 0)
+                    {
+                        uint written;
+                        WriteFile(controlWriter, new byte[] { (byte)'C' }, 1, out written, IntPtr.Zero);
+                        cancel = timer.ElapsedMilliseconds + 3000;
+                    }
                     if (cancel >= 0 && timer.ElapsedMilliseconds >= cancel) break;
                 }
 
@@ -322,7 +372,6 @@ internal static class WindowsHost
                 }
                 CloseHandle(proc.Process);
                 CloseHandle(proc.Thread);
-            }
         }
     }
 

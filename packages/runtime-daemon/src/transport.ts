@@ -8,10 +8,12 @@ import { BusinessError, handleRpc, protocolError, record } from "./rpc.js";
 import { sendEvents, sendFile } from "./streams.js";
 import { abortable } from "./supervisor.js";
 import type { Gateway } from "./gateway.js";
+import type { SquadRouter } from "./supervisor.js";
 
 type Options = {
   gateway: Gateway;
   ipc: string;
+  squads?: SquadRouter;
   bindIpc?: (server: Server, endpoint: string) => Promise<() => Promise<void>>;
 };
 
@@ -35,6 +37,7 @@ export async function startTransport(options: Options) {
   const sockets = new Set<Socket>();
   const active = new Set<Promise<void>>();
   const bindings = new WeakMap<Socket, string>();
+  const principals = new WeakMap<Socket, Set<string>>();
   const exclusive = new WeakSet<Socket>();
   const usage = new Map<
     string,
@@ -96,20 +99,18 @@ export async function startTransport(options: Options) {
         .writeHead(401, { "www-authenticate": "Bearer", connection: "close" })
         .end();
     const bound = bindings.get(req.socket);
+    if (!isMcp && bound && bound !== grant.id)
+      return void res.writeHead(403, { connection: "close" }).end();
     const quota = state(grant.principalId);
-    if (!isMcp) {
-      if (bound && bound !== grant.id)
-        return void res.writeHead(403, { connection: "close" }).end();
-      if (!bound) {
-        if (quota.sockets >= 32)
-          return void res.writeHead(429, { connection: "close" }).end();
-        quota.sockets += 1;
-        bindings.set(req.socket, grant.id);
-        req.socket.once("close", () => {
-          quota.sockets -= 1;
-        });
-      }
+    const attached = principals.get(req.socket) ?? new Set<string>();
+    if (!attached.has(grant.principalId)) {
+      if (quota.sockets >= 32)
+        return void res.writeHead(429, { connection: "close" }).end();
+      quota.sockets += 1;
+      attached.add(grant.principalId);
+      principals.set(req.socket, attached);
     }
+    if (!isMcp && !bound) bindings.set(req.socket, grant.id);
     const route = Object.entries(routes).find(
       ([name]) => name === req.url,
     )?.[1];
@@ -165,13 +166,21 @@ export async function startTransport(options: Options) {
       return void res.writeHead(401, { connection: "close" }).end();
     const now = performance.now();
     const size = Math.max(1, Array.isArray(incoming) ? incoming.length : 1);
-    const operations = (value: unknown) =>
-      record(value) &&
-      value["method"] === "batch" &&
-      record(value["params"]) &&
-      Array.isArray(value["params"]["operations"])
-        ? value["params"]["operations"].length
+    const operations = (value: unknown) => {
+      if (!record(value) || !record(value["params"])) return 0;
+      const params = value["params"];
+      const batch =
+        !isMcp && value["method"] === "batch"
+          ? params
+          : isMcp &&
+              value["method"] === "tools/call" &&
+              params["name"] === "batch"
+            ? params["arguments"]
+            : undefined;
+      return record(batch) && Array.isArray(batch["operations"])
+        ? batch["operations"].length
         : 0;
+    };
     const cost =
       size +
       (Array.isArray(incoming)
@@ -196,21 +205,44 @@ export async function startTransport(options: Options) {
         return gateway.failure(request, new BusinessError("UNAVAILABLE"));
       quota.streams += 1;
       const active = AbortSignal.any([signal, grant.signal]);
-      try {
-        if (channel === "sse") {
-          const watch = await gateway.watch(request, grant, active);
-          await sendEvents(res, request, watch, active);
-        } else {
-          const locator = header(req, "x-runtime-file-locator");
-          const file = locator
-            ? mcp.file(locator, request, grant, active)
-            : await gateway.file(request, grant, active);
-          if (!file) throw new BusinessError("FORBIDDEN");
-          await sendFile(res, request, file, active);
+      const stream = async (lifetime: AbortSignal) => {
+        const destroy = () => res.destroy();
+        lifetime.addEventListener("abort", destroy, { once: true });
+        try {
+          if (channel === "sse") {
+            const watch = await gateway.watch(request, grant, lifetime);
+            await sendEvents(res, request, watch, lifetime);
+          } else {
+            const locator = header(req, "x-runtime-file-locator");
+            const file = locator
+              ? mcp.file(locator, request, grant, lifetime)
+              : await gateway.file(request, grant, lifetime);
+            if (!file) throw new BusinessError("FORBIDDEN");
+            await sendFile(res, request, file, lifetime);
+          }
+        } finally {
+          lifetime.removeEventListener("abort", destroy);
         }
+      };
+      try {
+        gateway.authorize(request, grant, active);
+        if (options.squads && "squadId" in request.params) {
+          let opened: Promise<void> | undefined;
+          try {
+            await options.squads.use(
+              request.params.squadId,
+              active,
+              (_, lifetime) => (opened = stream(lifetime)),
+            );
+          } finally {
+            // Router cancellation closes the socket immediately; the stream still owns its source.
+            await opened;
+          }
+        } else await stream(active);
       } catch (error) {
-        if (res.headersSent || active.aborted) {
-          if (!active.aborted) gateway.options.report?.("DEPENDENCY_FAILURE");
+        if (res.headersSent || active.aborted || res.destroyed) {
+          if (!active.aborted && !res.destroyed)
+            gateway.options.report?.("DEPENDENCY_FAILURE");
           res.destroy();
         } else return gateway.failure(request, error);
       } finally {
@@ -229,25 +261,38 @@ export async function startTransport(options: Options) {
       sockets.add(socket);
       socket.once("close", () => {
         sockets.delete(socket);
+        for (const principal of principals.get(socket) ?? [])
+          state(principal).sockets -= 1;
       });
     });
     server.on("error", () => gateway.options.report?.("DEPENDENCY_FAILURE"));
   }
 
   let closeIpc: (() => Promise<void>) | undefined;
-  let shutdown: Promise<void> | undefined;
-  const stop = () =>
-    (shutdown ??= (async () => {
+  let closing: Promise<unknown> | undefined;
+  const stop = async () => {
+    if (!closing) {
       stopping = true;
       clearInterval(sweeper);
       gateway.options.grants.close();
       for (const socket of sockets) socket.destroy();
-      await Promise.all([close(http), closeIpc?.()]);
-      await abortable(
-        Promise.all([mcp.close(), ...active]),
-        AbortSignal.timeout(8000),
-      );
-    })());
+      closing = Promise.allSettled([
+        close(http),
+        closeIpc?.(),
+        mcp.close(),
+      ]).then((results) => {
+        const errors = results.flatMap((result) =>
+          result.status === "rejected" ? [result.reason] : [],
+        );
+        if (errors.length)
+          throw new AggregateError(errors, "TRANSPORT_CLEANUP_UNCONFIRMED");
+      });
+    }
+    await abortable(
+      Promise.all([closing, ...active]),
+      AbortSignal.timeout(8000),
+    );
+  };
   try {
     if (options.bindIpc) closeIpc = await options.bindIpc(ipc, options.ipc);
     else {
@@ -260,7 +305,14 @@ export async function startTransport(options: Options) {
       throw new Error("INVALID_MCP_ADDRESS");
     return { port: address.port, stop };
   } catch (error) {
-    await stop();
+    try {
+      await stop();
+    } catch (cleanup) {
+      throw new AggregateError(
+        [error, cleanup],
+        "TRANSPORT_START_ROLLBACK_FAILED",
+      );
+    }
     throw error;
   }
 }

@@ -1,10 +1,126 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, rmdir } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  rmdir,
+} from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { expect, it } from "vitest";
+import { startDaemon } from "../src/index.js";
+import { MemoryReceipts } from "../src/gateway.js";
+import { bindWindowsPipe } from "../src/windows-pipe.js";
+
+it("AC-1 rejects broadly accessible Homes and rolls back an occupied IPC binding", async () => {
+  const home = await mkdtemp(join(tmpdir(), "sm-home-acl-"));
+  const windows = process.platform === "win32";
+  const options = {
+    home,
+    application: { authorize: () => false },
+    receipts: new MemoryReceipts(),
+    recover: async () => {},
+    stopExecutions: async () => {},
+    report: () => {},
+  };
+  const listeners: (() => Promise<void>)[] = [];
+  const access = (args: string[]) => {
+    const result = spawnSync("icacls.exe", [home, ...args], {
+      windowsHide: true,
+    });
+    expect(result.status).toBe(0);
+  };
+  try {
+    if (windows) access(["/grant", "*S-1-5-32-545:(RX)"]);
+    else await chmod(home, 0o755);
+    await expect(startDaemon(options)).rejects.toThrow(
+      "HOME_DIRECTORY_UNTRUSTED",
+    );
+    if (windows) access(["/remove:g", "*S-1-5-32-545"]);
+    else await chmod(home, 0o700);
+    await expect(
+      startDaemon({
+        ...options,
+        async recover(physical, bootId) {
+          const collision = createServer();
+          if (windows) {
+            const key = createHash("sha256")
+              .update(physical.toLowerCase())
+              .digest("hex")
+              .slice(0, 24);
+            listeners.push(
+              await bindWindowsPipe(
+                collision,
+                `\\\\.\\pipe\\silvermoon-${key}-${bootId}`,
+              ),
+            );
+          } else {
+            collision.listen(join(physical, "run", "daemon.sock"));
+            await once(collision, "listening");
+            listeners.push(
+              () =>
+                new Promise<void>((resolve, reject) =>
+                  collision.close((error) =>
+                    error ? reject(error) : resolve(),
+                  ),
+                ),
+            );
+          }
+        },
+      }),
+    ).rejects.toThrow(windows ? "IPC_NATIVE_FAILED" : "EADDRINUSE");
+    await expect(
+      lstat(join(home, "run", "endpoint.json")),
+    ).rejects.toHaveProperty("code", "ENOENT");
+    await listeners.pop()!();
+    const daemon = await startDaemon(options);
+    listeners.push(daemon.stop);
+    if (windows) {
+      const pipeName = daemon.addresses.ipc.split("\\").at(-1);
+      const script = `
+        $ErrorActionPreference = 'Stop'
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', '${pipeName}', [IO.Pipes.PipeDirection]::InOut)
+        try {
+          $pipe.Connect(3000)
+          $acl = $pipe.GetAccessControl()
+          $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+          if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) { exit 2 }
+        } finally { $pipe.Dispose() }
+      `;
+      const result = spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+          Buffer.from(script, "utf16le").toString("base64"),
+        ],
+        { windowsHide: true },
+      );
+      expect(result.status, result.stderr?.toString()).toBe(0);
+    } else {
+      expect((await lstat(daemon.addresses.ipc)).mode & 0o777).toBe(0o600);
+      expect((await lstat(daemon.addresses.discovery)).mode & 0o777).toBe(
+        0o600,
+      );
+      expect((await lstat(join(home, "run"))).mode & 0o777).toBe(0o700);
+    }
+  } finally {
+    for (const close of listeners.reverse()) await close();
+    await rm(join(home, "run", "owner.sqlite"), { force: true });
+    await rmdir(join(home, "run"));
+    await rmdir(home);
+  }
+}, 15_000);
 
 const program = `
   import { startDaemon } from "@silvermoon-ai/runtime-daemon";

@@ -27,6 +27,10 @@ export class ResourcePool {
     else this.#squadLimits.set(squadId, limit);
   }
 
+  hasLease(squadId: string) {
+    return this.#counts.has(squadId);
+  }
+
   reserve(
     squadId: string,
     executionId: string,
@@ -79,6 +83,12 @@ type Entry = {
   idle?: NodeJS.Timeout;
 };
 
+export class SquadCleanupUnconfirmed extends Error {
+  constructor(cause: unknown) {
+    super("SQUAD_CLEANUP_UNCONFIRMED", { cause });
+  }
+}
+
 export class SquadRouter {
   readonly #entries = new Map<string, Entry>();
   readonly #failures = new Map<
@@ -95,7 +105,17 @@ export class SquadRouter {
     ) => Promise<SquadInstance>,
     readonly isolate: (squadId: string) => void | Promise<void>,
     readonly now = Date.now,
+    readonly busy: (squadId: string) => boolean = () => false,
+    readonly reportCleanupFailure = () => {},
   ) {}
+
+  available(squadId: string) {
+    return (
+      !this.#stopped &&
+      (this.#failures.get(squadId)?.until ?? 0) <= this.now() &&
+      !this.#entries.get(squadId)?.lifetime.signal.aborted
+    );
+  }
 
   async #close(squadId: string, entry: Entry, unexpected: boolean) {
     entry.stopping ??= Promise.resolve().then(async () => {
@@ -111,10 +131,21 @@ export class SquadRouter {
           count,
           until: now + (count >= 3 ? 60_000 : 1000 * 2 ** (count - 1)),
         });
-        await this.isolate(squadId);
       }
-      const instance = await entry.opening.catch(() => undefined);
-      await instance?.close();
+      const results = await Promise.allSettled([
+        Promise.resolve().then(() => this.isolate(squadId)),
+        entry.opening.then(
+          (instance) => instance.close(),
+          (error: unknown) => {
+            if (error instanceof SquadCleanupUnconfirmed) throw error;
+          },
+        ),
+      ]);
+      const errors = results.flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : [],
+      );
+      if (errors.length)
+        throw new AggregateError(errors, "SQUAD_CLEANUP_UNCONFIRMED");
       if (this.#entries.get(squadId) === entry) this.#entries.delete(squadId);
     });
     return entry.stopping;
@@ -125,8 +156,7 @@ export class SquadRouter {
     signal: AbortSignal,
     operation: (instance: SquadInstance, signal: AbortSignal) => T | Promise<T>,
   ): Promise<T> {
-    if (this.#stopped || (this.#failures.get(squadId)?.until ?? 0) > this.now())
-      throw new BusinessError("UNAVAILABLE");
+    if (!this.available(squadId)) throw new BusinessError("UNAVAILABLE");
     let entry = this.#entries.get(squadId);
     if (!entry) {
       const lifetime = new AbortController();
@@ -144,7 +174,9 @@ export class SquadRouter {
         if (!created.lifetime.signal.aborted) {
           created.lifetime.abort();
           // A failed cleanup stays in the map and keeps this Squad unavailable.
-          void this.#close(squadId, created, true).catch(() => undefined);
+          void this.#close(squadId, created, true).catch(
+            this.reportCleanupFailure,
+          );
         }
       };
       void opening.then((instance) => {
@@ -172,9 +204,20 @@ export class SquadRouter {
       entry.pending -= 1;
       if (!entry.pending && !entry.lifetime.signal.aborted) {
         const current = entry;
-        current.idle = setTimeout(() => {
-          void this.#close(squadId, current, false).catch(() => undefined);
-        }, 300_000).unref();
+        const unload = () => {
+          try {
+            if (!this.busy(squadId)) {
+              void this.#close(squadId, current, false).catch(
+                this.reportCleanupFailure,
+              );
+              return;
+            }
+          } catch {
+            this.reportCleanupFailure();
+          }
+          current.idle = setTimeout(unload, 300_000).unref();
+        };
+        current.idle = setTimeout(unload, 300_000).unref();
       }
     }
   }

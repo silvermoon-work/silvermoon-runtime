@@ -45,6 +45,9 @@ export async function startDaemon(options: Options) {
   const owner = await acquireHome(options.home);
   const grants = new Grants(Date.now, options.admitWorker);
   const resources = new ResourcePool();
+  let gateway: Gateway | undefined;
+  const blocked = (scope: string) =>
+    gateway?.blocked(scope) ?? options.receipts.blocked(scope);
   const executions = new Executions(
     resources,
     (executionId) =>
@@ -54,6 +57,8 @@ export async function startDaemon(options: Options) {
           grant.dispatch.executionId === executionId,
       ),
     () => options.report("DEPENDENCY_FAILURE"),
+    blocked,
+    (squadId) => squads.available(squadId),
   );
   const squads = new SquadRouter(
     (squadId, runtimeId, signal) => {
@@ -67,23 +72,41 @@ export async function startDaemon(options: Options) {
       );
       await executions.cancelSquad(squadId);
     },
+    Date.now,
+    (squadId) => resources.hasLease(squadId) || blocked(squadId),
+    () => options.report("DEPENDENCY_FAILURE"),
   );
   let close: (() => Promise<void>) | undefined;
+  let hostCleaned = false;
+  const cleanProcesses = async () => {
+    await cleanup([
+      () => executions.close(),
+      () => squads.close(),
+      async () => {
+        if (hostCleaned) return;
+        await options.stopExecutions();
+        hostCleaned = true;
+      },
+    ]);
+  };
   try {
     await options.recover(owner.home, owner.bootId);
     const application =
       typeof options.application === "function"
         ? options.application({ squads, executions })
         : options.application;
-    const gateway = new Gateway({
+    const activeGateway = new Gateway({
       grants,
       application,
       receipts: options.receipts,
+      squadAvailable: (squadId) => squads.available(squadId),
       report: options.report,
     });
+    gateway = activeGateway;
     const transport = await startTransport({
-      gateway,
+      gateway: activeGateway,
       ipc: owner.ipc,
+      ...(options.squadModule ? { squads } : {}),
       ...(process.platform === "win32" ? { bindIpc: bindWindowsPipe } : {}),
     });
     close = transport.stop;
@@ -95,24 +118,65 @@ export async function startDaemon(options: Options) {
       mcp: `http://127.0.0.1:${transport.port}`,
     };
     let stopping: Promise<void> | undefined;
+    let stopped = false;
     return {
       grants,
       resources,
       executions,
       addresses,
       stop: () =>
-        (stopping ??= (async () => {
-          await transport.stop();
-          await abortable(gateway.drain(), AbortSignal.timeout(8000));
-          await Promise.all([squads.close(), executions.close()]);
-          await options.stopExecutions();
-          await owner.release();
-        })()),
+        stopped
+          ? Promise.resolve()
+          : (stopping ??= (async () => {
+              await cleanup([
+                transport.stop,
+                () =>
+                  abortable(activeGateway.drain(), AbortSignal.timeout(8000)),
+                cleanProcesses,
+              ]);
+              await owner.release();
+              stopped = true;
+            })().finally(() => {
+              stopping = undefined;
+            })),
     };
   } catch (error) {
-    await close?.();
-    await Promise.all([squads.close(), executions.close()]);
-    await owner.release();
+    grants.close();
+    try {
+      await cleanup([
+        async () => {
+          await close?.();
+        },
+        cleanProcesses,
+        async () => {
+          if (gateway)
+            await abortable(gateway.drain(), AbortSignal.timeout(8000));
+          if (
+            !close &&
+            error instanceof AggregateError &&
+            error.message === "TRANSPORT_START_ROLLBACK_FAILED"
+          )
+            throw error;
+        },
+      ]);
+      await owner.release();
+    } catch (rollback) {
+      throw new AggregateError(
+        [error, rollback],
+        "DAEMON_START_ROLLBACK_FAILED",
+      );
+    }
     throw error;
   }
+}
+
+async function cleanup(steps: readonly (() => Promise<void>)[]) {
+  const results = await Promise.allSettled(
+    steps.map((step) => Promise.resolve().then(step)),
+  );
+  const failures = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
+  );
+  if (failures.length)
+    throw new AggregateError(failures, "DAEMON_CLEANUP_UNCONFIRMED");
 }

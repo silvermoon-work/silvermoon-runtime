@@ -2,7 +2,7 @@ import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
-import { abortable } from "./supervisor.js";
+import { abortable, SquadCleanupUnconfirmed } from "./supervisor.js";
 import { BusinessError, record } from "./rpc.js";
 
 const entry = fileURLToPath(new URL("../dist/squad-child.js", import.meta.url));
@@ -110,7 +110,11 @@ export async function spawnSquad(
   try {
     await abortable(ready.promise, signal);
   } catch (error) {
-    await close();
+    try {
+      await close();
+    } catch (cleanup) {
+      throw new SquadCleanupUnconfirmed(cleanup);
+    }
     throw error;
   }
   timestamp = performance.now();

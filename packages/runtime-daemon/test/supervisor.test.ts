@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { fileURLToPath } from "node:url";
 import { ResourcePool, SquadRouter } from "../src/supervisor.js";
 import { spawnSquad } from "../src/squad-process.js";
@@ -19,6 +19,41 @@ it("AC-3 reserves shared resources atomically and only releases an exact verifie
   expect(pool.reserve("A", "A2", ["shared"])).toBeDefined();
 });
 
+it("AC-3 does not unload leased Squads and isolates an idle instance before closing", async () => {
+  vi.useFakeTimers();
+  const resources = new ResourcePool();
+  const calls: string[] = [];
+  const router = new SquadRouter(
+    async (_squadId, runtimeId) => ({
+      runtimeId,
+      lifetime: new AbortController().signal,
+      read: () => runtimeId,
+      close: async () => {
+        calls.push("closed");
+      },
+    }),
+    () => {
+      calls.push("isolated");
+    },
+    Date.now,
+    (squadId) => resources.hasLease(squadId),
+  );
+  const signal = new AbortController().signal;
+  const lease = resources.reserve("A", "A1", [])!;
+  try {
+    const identity = await router.read("A", signal);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(calls).toEqual([]);
+    await expect(router.read("A", signal)).resolves.toBe(identity);
+    resources.release("A1", lease.id);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(calls).toEqual(["isolated", "closed"]);
+    await expect(router.read("A", signal)).resolves.not.toBe(identity);
+  } finally {
+    await router.close();
+    vi.useRealTimers();
+  }
+});
 it("AC-9 isolation rejects a failed squad while another remains responsive", async () => {
   const module = fileURLToPath(
     new URL("./fixtures/squad.mjs", import.meta.url),

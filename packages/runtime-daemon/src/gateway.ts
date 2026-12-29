@@ -251,6 +251,7 @@ type GatewayOptions = {
   grants: Grants;
   application: Application;
   receipts: Receipts;
+  squadAvailable?: (squadId: string) => boolean;
   now?: () => number;
   report?: (
     code: "CONTRACT_FAILURE" | "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN",
@@ -258,8 +259,8 @@ type GatewayOptions = {
 };
 
 export class Gateway {
-  readonly #uncertain = new Set<string>();
-  #volatileReceipts = false;
+  readonly #unrecorded = new Map<string, Map<string, string>>();
+  readonly #pendingKeys = new Set<string>();
   readonly #writes = new Map<string, { tail: Promise<void>; count: number }>();
   readonly #now: () => number;
 
@@ -462,8 +463,29 @@ export class Gateway {
 
   async drain() {
     await Promise.all([...this.#writes.values()].map(({ tail }) => tail));
-    if (this.#volatileReceipts)
-      throw new Error("COMMIT_RECOVERY_EVIDENCE_UNAVAILABLE");
+    for (const scope of this.#unrecorded.keys())
+      if (this.#unrecordedIn(scope))
+        throw new Error("COMMIT_RECOVERY_EVIDENCE_UNAVAILABLE");
+  }
+
+  #unrecordedIn(scope: string) {
+    const keys = this.#unrecorded.get(scope);
+    if (!keys) return false;
+    for (const [key, fingerprint] of keys) {
+      const receipt = this.options.receipts.get(key);
+      if (
+        receipt?.scope === scope &&
+        receipt.fingerprint === fingerprint &&
+        (receipt.kind === "terminal" || receipt.kind === "unknown")
+      )
+        keys.delete(key);
+    }
+    if (!keys.size) this.#unrecorded.delete(scope);
+    return keys.size > 0;
+  }
+
+  blocked(scope: string) {
+    return this.#unrecordedIn(scope) || this.options.receipts.blocked(scope);
   }
 
   async #write(call: Call): Promise<Response> {
@@ -481,6 +503,10 @@ export class Gateway {
           : "INVALID_ARGUMENT",
       );
     const scope = "squadId" in request.params ? request.params.squadId : "home";
+    const ensureAvailable = () => {
+      if (scope !== "home" && this.options.squadAvailable?.(scope) === false)
+        throw new BusinessError("UNAVAILABLE");
+    };
     const key = canonical([
       grant.principalId,
       grant.actor,
@@ -495,13 +521,15 @@ export class Gateway {
       if (prior.kind === "terminal")
         return { ...prior.response, id: request.id };
       throw new BusinessError(
-        prior.kind === "pending" && !this.#uncertain.has(scope)
+        prior.kind === "pending" &&
+          this.#pendingKeys.has(key) &&
+          !this.blocked(scope)
           ? "BUSY"
           : "COMMIT_UNKNOWN",
       );
     }
-    if (this.#uncertain.has(scope) || receipts.blocked(scope))
-      throw new BusinessError("COMMIT_UNKNOWN");
+    if (this.blocked(scope)) throw new BusinessError("COMMIT_UNKNOWN");
+    ensureAvailable();
     if (!application.prepare) throw new BusinessError("UNAVAILABLE");
     const queue = this.#writes.get(scope) ?? {
       tail: Promise.resolve(),
@@ -509,6 +537,7 @@ export class Gateway {
     };
     if (queue.count >= 65) throw new BusinessError("BUSY");
     receipts.set(key, { kind: "pending", scope, fingerprint });
+    this.#pendingKeys.add(key);
     this.#writes.set(scope, queue);
     queue.count += 1;
     const turn = queue.tail;
@@ -519,14 +548,15 @@ export class Gateway {
     let committing = false;
     try {
       this.#authorize(call);
-      if (this.#uncertain.has(scope) || receipts.blocked(scope))
-        throw new BusinessError("COMMIT_UNKNOWN");
+      if (this.blocked(scope)) throw new BusinessError("COMMIT_UNKNOWN");
+      ensureAvailable();
       const write = { ...call, signal: grant.signal };
       const prepare = application.prepare;
       prepared = await this.#deliver(write, () =>
         prepare.call(application, write),
       );
       this.#authorize(write);
+      ensureAvailable();
       committing = true;
       const result = await prepared.commit();
       const response = this.#validated(request, {
@@ -553,17 +583,27 @@ export class Gateway {
         );
       return response;
     } catch (error) {
-      if (!committing) prepared?.discard?.();
+      if (
+        !committing ||
+        (error instanceof BusinessError && error.code !== "COMMIT_UNKNOWN")
+      ) {
+        try {
+          prepared?.discard?.();
+        } catch {
+          this.options.report?.("DEPENDENCY_FAILURE");
+        }
+      }
       if (
         (committing && !(error instanceof BusinessError)) ||
         (error instanceof BusinessError && error.code === "COMMIT_UNKNOWN")
       ) {
-        this.#uncertain.add(scope);
         this.options.report?.("COMMIT_UNKNOWN");
         try {
           receipts.set(key, { kind: "unknown", scope, fingerprint });
         } catch {
-          this.#volatileReceipts = true;
+          const keys = this.#unrecorded.get(scope) ?? new Map<string, string>();
+          keys.set(key, fingerprint);
+          this.#unrecorded.set(scope, keys);
           this.options.report?.("DEPENDENCY_FAILURE");
         }
         throw new BusinessError("COMMIT_UNKNOWN");
@@ -578,6 +618,7 @@ export class Gateway {
       });
       return this.#validated(request, response);
     } finally {
+      this.#pendingKeys.delete(key);
       queue.count -= 1;
       if (!queue.count) this.#writes.delete(scope);
       done.resolve();

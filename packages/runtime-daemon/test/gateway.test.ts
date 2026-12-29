@@ -2,8 +2,67 @@ import { expect, it, vi } from "vitest";
 import { checkRequest } from "@silvermoon-ai/runtime-protocol";
 import { Gateway, Grants, MemoryReceipts, uuidV7 } from "../src/gateway.js";
 import type { Application, GrantSpec } from "../src/gateway.js";
+import { Executions } from "../src/executions.js";
+import { ResourcePool } from "../src/supervisor.js";
+import { BusinessError } from "../src/rpc.js";
 
 const squadId = "01955b60-7820-7000-8000-000000000001";
+
+it("AC-4 retries canonical input only within the TTL, rejecting same-key changes and future skew", async () => {
+  const now = 100_000_000;
+  const grants = new Grants(() => now);
+  const { grant } = grants.issue({ ...spec, expiresAt: now + 30_000 });
+  const commit = vi.fn(() => ({
+    value: { id: squadId, name: "test" },
+    generation: squadId,
+    rev: 1,
+  }));
+  const gateway = new Gateway({
+    grants,
+    receipts: new MemoryReceipts(),
+    application: { authorize: () => true, prepare: () => ({ commit }) },
+    now: () => now,
+  });
+  const signal = new AbortController().signal;
+  const request = {
+    jsonrpc: "2.0",
+    method: "squad.create",
+    id: uuidV7(now - 86_400_000 + 1),
+    params: { name: "test", description: "" },
+  } as const;
+  try {
+    const accepted = await gateway.call(request, grant, signal);
+    expect(accepted).toHaveProperty("result.rev", 1);
+    const id = request.id.toUpperCase();
+    await expect(
+      gateway.call(
+        { ...request, id, params: { description: "", name: "test" } },
+        grant,
+        signal,
+      ),
+    ).resolves.toEqual({ ...accepted, id });
+    await expect(
+      gateway.call(
+        { ...request, params: { ...request.params, name: "different" } },
+        grant,
+        signal,
+      ),
+    ).resolves.toHaveProperty("error.data.code", "INVALID_ARGUMENT");
+    for (const [at, result] of [
+      [now - 86_400_000, "REQUEST_EXPIRED"],
+      [now + 60_001, "INVALID_ARGUMENT"],
+    ] as const)
+      await expect(
+        gateway.call({ ...request, id: uuidV7(at) }, grant, signal),
+      ).resolves.toHaveProperty("error.data.code", result);
+    await expect(
+      gateway.call({ ...request, id: uuidV7(now + 60_000) }, grant, signal),
+    ).resolves.toHaveProperty("result.rev", 1);
+    expect(commit).toHaveBeenCalledTimes(2);
+  } finally {
+    grants.close();
+  }
+});
 const spec: GrantSpec = {
   actor: "Assistant",
   principalId: "assistant",
@@ -78,6 +137,112 @@ it("AC-4 rejects an invalid commit result and fences later writes in that scope"
   expect(commit).toHaveBeenCalledTimes(1);
 });
 
+it("AC-3/4 scope reconciliation resumes writes and scheduling across instances without replay", async () => {
+  class Journal extends MemoryReceipts {
+    unknownKey = "";
+    override set(...args: Parameters<MemoryReceipts["set"]>) {
+      super.set(...args);
+      if (args[1].kind === "unknown") this.unknownKey = args[0];
+    }
+  }
+  const receipts = new Journal();
+  const grants = new Grants();
+  const other = "01955b60-7820-7000-8000-000000000002";
+  const { grant } = grants.issue({
+    ...spec,
+    methods: ["squad.setName"],
+    squadIds: [squadId, other],
+    expiresAt: Date.now() + 30_000,
+  });
+  const commit = vi.fn<(scope: string) => unknown>((scope) => ({
+    generation: scope,
+    rev: 2,
+  }));
+  commit.mockImplementationOnce(() => {
+    throw new Error("possibly committed");
+  });
+  const application: Application = {
+    authorize: () => true,
+    prepare: ({ request }) => {
+      if (request.method !== "squad.setName") throw new Error("expected write");
+      const { squadId: scope } = request.params;
+      return { commit: () => commit(scope) };
+    },
+  };
+  const first = new Gateway({ grants, application, receipts });
+  const next = new Gateway({ grants, application, receipts });
+  const executions = new Executions(
+    new ResourcePool(),
+    () => {},
+    () => {},
+    (scope) => first.blocked(scope),
+  );
+  const request = {
+    jsonrpc: "2.0",
+    method: "squad.setName",
+    id: uuidV7(),
+    params: { squadId, generation: squadId, name: "test" },
+  } as const;
+  const signal = new AbortController().signal;
+  const unknown = { error: { data: { code: "COMMIT_UNKNOWN" } } };
+  try {
+    await expect(first.call(request, grant, signal)).resolves.toMatchObject(
+      unknown,
+    );
+    await expect(next.call(request, grant, signal)).resolves.toMatchObject(
+      unknown,
+    );
+    await expect(
+      executions.start(squadId, "blocked", [], "not-absolute", []),
+    ).rejects.toThrow("COMMIT_UNKNOWN");
+    await expect(
+      executions.start(other, "unrelated", [], "not-absolute", []),
+    ).rejects.toThrow("PROCESS_ISOLATION_UNAVAILABLE");
+    await expect(
+      next.call(
+        {
+          ...request,
+          id: uuidV7(),
+          params: { ...request.params, squadId: other, generation: other },
+        },
+        grant,
+        signal,
+      ),
+    ).resolves.toHaveProperty("result.rev", 2);
+    const receipt = receipts.get(receipts.unknownKey)!;
+    const response = {
+      jsonrpc: "2.0",
+      id: request.id,
+      result: { generation: squadId, rev: 1 },
+    } as const;
+    receipts.set(receipts.unknownKey, {
+      ...receipt,
+      kind: "terminal",
+      response,
+    });
+    for (const gateway of [first, next]) {
+      await expect(gateway.call(request, grant, signal)).resolves.toEqual(
+        response,
+      );
+      await expect(
+        gateway.call({ ...request, id: uuidV7() }, grant, signal),
+      ).resolves.toHaveProperty("result.rev", 2);
+    }
+    await expect(
+      executions.start(squadId, "restored", [], "not-absolute", []),
+    ).rejects.toThrow("PROCESS_ISOLATION_UNAVAILABLE");
+    expect(commit.mock.calls).toEqual([
+      [squadId],
+      [other],
+      [squadId],
+      [squadId],
+    ]);
+  } finally {
+    await executions.close();
+    grants.close();
+  }
+});
+
 it("AC-4 dispatches an authorized atomic batch once and never prepares a denied tail", async () => {
   const grants = new Grants();
   const { grant } = grants.issue({
@@ -101,6 +266,7 @@ it("AC-4 dispatches an authorized atomic batch once and never prepares a denied 
     });
     return {
       commit() {
+        if (name === "stale") throw new BusinessError("STALE", 1);
         published = name;
         return { generation: squadId, rev: ++writes, results };
       },
@@ -140,6 +306,16 @@ it("AC-4 dispatches an authorized atomic batch once and never prepares a denied 
   });
   expect(prepare).not.toHaveBeenCalled();
   expect(published).toBe("initial");
+  await expect(run([write("one"), write("stale")])).resolves.toHaveProperty(
+    "error.data",
+    {
+      code: "STALE",
+      message: "STALE",
+      details: { index: 1, code: "STALE" },
+    },
+  );
+  expect(published).toBe("initial");
+  expect(writes).toBe(0);
   await expect(
     run([write("one"), read, write("two"), read]),
   ).resolves.toMatchObject({

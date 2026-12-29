@@ -20,6 +20,8 @@ export class Executions {
       executionId: string,
       status: "PROCESS_CLEANUP_UNCONFIRMED",
     ) => void,
+    readonly blocked: (squadId: string) => boolean = () => false,
+    readonly available: (squadId: string) => boolean = () => true,
   ) {}
 
   async start(
@@ -30,6 +32,8 @@ export class Executions {
     args: readonly string[],
   ) {
     if (this.#closed) throw new BusinessError("UNAVAILABLE");
+    if (this.blocked(squadId)) throw new BusinessError("COMMIT_UNKNOWN");
+    if (!this.available(squadId)) throw new BusinessError("UNAVAILABLE");
     const lease = this.resources.reserve(squadId, id, keys);
     if (!lease) throw new BusinessError("BUSY");
     const starting = startControlled(command, args);
