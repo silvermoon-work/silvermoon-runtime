@@ -1,12 +1,12 @@
 # Adapter 与 Checker 接入实验
 
-本文描述 `silvermoon-runtime#2` 的内部执行端口。状态和诊断不作为新的公开 RPC Schema；`adapter.*`、`execution.*` 和 `checker.*` 的公开投影以 #1 为准。
+本文描述 `silvermoon-runtime#2` 的内部执行端口。公开投影复用 #1 的 `@silvermoon-ai/runtime-protocol`，不新增 RPC Schema。`AdapterDirectory.list/get` 和 `projectCheckResult` 对齐已有候选 Schema；尚未冻结的公开字段以协议包 `pendingDecisions` 为准。本实验不提供公开 RPC 路由、授权或资产存储。
 
-| 模块 | 宿主提供 | 模块保证 |
-|---|---|---|
-| `src/adapters.ts` · `AdapterDirectory` | 已选定的 Home、可信进程监管器、可选的指定模型部署清单 | 只读读取 `adapters.json`，以显式 ID 排序分页；配置变更使旧游标失效。仅 `probe` 启动进程；不安装、不认证、不创建业务会话。未发现的值返回 `null`。 |
-| `src/worker.ts` · `startWorker` | 已记录且预占资源的执行意图、可信角色与业务输入、授权和回执端口、进程监管器 | 每轮新建 ACP v1 连接，核对追加角色指令、HTTP MCP、模型和选项；在相容的新进程中恢复会话；分开报告轮次、业务回执、撤权和终止证据。 |
-| `src/checker.ts` · `startCheck` | 精确冻结包授权、冻结普通文件字节及其清单、可信 Submission 摘要校验和原绑定状态 | 独立固定 Host 执行无导入 WASM；正常退出且结果及绑定有效才返回候选判定。没有签收、业务端点或凭证端口。 |
+| 模块                                   | 宿主提供                                                                       | 模块保证                                                                                                                                                                                       |
+| -------------------------------------- | ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/adapters.ts` · `AdapterDirectory` | 已选定的 Home、可信进程监管器、可选的指定模型部署清单                          | 只读读取 `adapters.json`，按 ID 排序并返回 `items` 和 `next`；配置变更使旧游标失效。`get` 调用 `probe`；`list` 不启动进程。不安装、不认证、不创建业务会话。未知模型目录或选项显式返回 `null`。 |
+| `src/worker.ts` · `startWorker`        | 已记录且预占资源的执行意图、可信角色与业务输入、授权和回执端口、进程监管器     | 每轮新建 ACP v1 连接，核对追加角色指令、HTTP MCP、模型和选项；在相容的新进程中恢复会话；分开报告轮次、业务回执、撤权和终止证据。                                                               |
+| `src/checker.ts` · `startCheck`        | 精确冻结包授权、冻结普通文件字节及其清单、可信 Submission 摘要校验和原绑定状态 | 独立固定 Host 执行无导入 WASM；正常退出且结果及绑定有效才返回候选判定。没有签收、业务端点或凭证端口。                                                                                          |
 
 `adapters.json` 为 `{"version":1,"adapters":[{"id":"local.demo","name":"演示","command":"/opt/demo/agent","args":["--acp"],"startDir":"/srv/demo"}]}`。改名和移动程序不改变部署分配的 ID，重复 ID 拒绝整个配置。`session/options` 仅在声明相应能力时调用，不接收 `model` 参数。默认快照的模型值域只来自 model 类 select，选项只收录 `model_config`、`speed`、`thought_level` 类。非当前模型的清单须绑定本次精确配置摘要和可执行文件身份；没有可信清单则不能声称已核实。
 
@@ -18,6 +18,6 @@ Linux 进程组监管器仅供受控、合作式 Agent 与固定 Checker Host；
 
 ## 离线复跑
 
-Linux + Node 24：预置锁定依赖后执行 `npm run build && npm run typecheck && npm run lint && npm run conformance`。一致性入口在不同临时 Home 下无凭证地启动两轮套件，只使用真实子进程和回环 HTTP，并比较去除耗时的结果。受控 Agent 用官方 ACP `schema-v1.39.1` 的报文定义验证实际交互，线协议版本为 `1`。用例不认证真实厂商、不会调用付费模型，也不证明 Runtime 存储或 Daemon 已实现。
+Linux + `.node-version` 指定的 Node 与 npm：预置锁定依赖后执行 `npm run check`，与本仓 Runtime CI 共用入口。末尾的 `npm run conformance` 在不同临时 Home 下无凭证地启动两轮套件，只使用子进程和回环 HTTP，并比较去除耗时的结果。受控 Agent 用官方 ACP `schema-v1.39.1` 的报文定义验证实际交互，线协议版本为 `1`。用例不认证真实厂商、不会调用付费模型，也不证明 Runtime 存储或 Daemon 已实现。
 
 Schema 源：[上游发布版本](https://github.com/agentclientprotocol/agent-client-protocol/tree/5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd/schema/v1)，以 Apache-2.0 原样存放在 `test/vendor/acp-v1.39.1/`，SHA-256 为 `4bf14eeff3828526f8024a0eb6f008bda50133858bea238450102286d6a61c94`。

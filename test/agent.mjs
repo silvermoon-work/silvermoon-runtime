@@ -1,19 +1,40 @@
-import { createInterface } from 'node:readline';
-import { readFile, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
-import { wire } from './acp-schema.mjs';
+import { createInterface } from "node:readline";
+import { readFile, writeFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { wire } from "./acp-schema.mjs";
 
 const [mode, stateFile] = process.argv.slice(2);
-const send = value => {
+const send = (value) => {
   if (value.method) wire(value.method, value.params);
-  process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', ...value })}\n`);
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
 };
 const options = [
-  { id: 'vendor-model', name: 'Model', category: 'model', type: 'select', currentValue: 'model-a',
-    options: ['model-a', 'model-b'].map(value => ({ value, name: value })) },
-  { id: 'reasoning', name: 'Reasoning', category: 'thought_level', type: 'select', currentValue: 'low',
-    options: ['low', 'high'].map(value => ({ value, name: value })) },
-  { id: 'strict', name: 'Strict', category: 'model_config', type: 'boolean', currentValue: false },
+  {
+    id: "vendor-model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: "model-a",
+    options: ["model-a", "model-b"].map((value, i) => ({
+      value,
+      name: ["Model A", "Model B"][i],
+    })),
+  },
+  {
+    id: "reasoning",
+    name: "Reasoning",
+    category: "thought_level",
+    type: "select",
+    currentValue: "low",
+    options: ["low", "high"].map((value) => ({ value, name: value })),
+  },
+  {
+    id: "strict",
+    name: "Strict",
+    category: "model_config",
+    type: "boolean",
+    currentValue: false,
+  },
 ];
 let sessionId;
 let mcp;
@@ -26,96 +47,177 @@ const respond = (id, result) => {
   incoming.delete(id);
   send({ id, result });
 };
-const update = update => send({ method: 'session/update', params: { sessionId, update } });
+const update = (update) =>
+  send({ method: "session/update", params: { sessionId, update } });
 const requestPermission = (kind, id) => {
   permission = id;
-  send({ id, method: 'session/request_permission', params: { sessionId,
-    toolCall: { toolCallId: 'call', title: 'Fixture operation' },
-    options: [{ optionId: 'once', name: 'Once', kind }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }],
-  } });
+  send({
+    id,
+    method: "session/request_permission",
+    params: {
+      sessionId,
+      toolCall: { toolCallId: "call", title: "Fixture operation" },
+      options: [
+        { optionId: "once", name: "Once", kind },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ],
+    },
+  });
 };
-const call = (method, params, notification = false) => fetch(mcp.url, {
-  method: 'POST', headers: { ...Object.fromEntries(mcp.headers.map(h => [h.name, h.value])),
-    'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-  body: JSON.stringify({ jsonrpc: '2.0', ...(notification ? {} : { id: 1 }), method, params }),
-});
+const call = (method, params, notification = false) =>
+  fetch(mcp.url, {
+    method: "POST",
+    headers: {
+      ...Object.fromEntries(mcp.headers.map((h) => [h.name, h.value])),
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      ...(notification ? {} : { id: 1 }),
+      method,
+      params,
+    }),
+  });
 
-for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+for await (const line of createInterface({
+  input: process.stdin,
+  crlfDelay: Infinity,
+})) {
   const { id, method, params, result } = JSON.parse(line);
   if (method) {
     wire(method, params);
     if (id !== undefined) incoming.set(id, method);
   }
   if (!method) {
-    wire('session/request_permission', result, true);
+    wire("session/request_permission", result, true);
     if (id !== permission) process.exit(61);
-    if (mode === 'cancel') {
-      if (result.outcome.outcome !== 'cancelled') process.exit(62);
+    if (mode === "cancel") {
+      if (result.outcome.outcome !== "cancelled") process.exit(62);
       continue;
     }
     if (id === 100) {
-      if (result.outcome.optionId !== 'once') process.exit(63);
-      requestPermission('allow_always', 101);
+      if (result.outcome.optionId !== "once") process.exit(63);
+      requestPermission("allow_always", 101);
       continue;
     }
-    if (result.outcome.optionId !== 'deny') process.exit(64);
-    if (mode !== 'no-receipt' && !(await call('tools/call', { name: 'submit', arguments: {} })).ok) process.exit(65);
-    if (mode === 'disconnect') {
-      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-      await new Promise(resolve => child.once('spawn', resolve));
+    if (result.outcome.optionId !== "deny") process.exit(64);
+    if (
+      mode !== "no-receipt" &&
+      !(await call("tools/call", { name: "submit", arguments: {} })).ok
+    )
+      process.exit(65);
+    if (mode === "disconnect") {
+      const child = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 1000)"],
+        { stdio: "ignore" },
+      );
+      await new Promise((resolve) => child.once("spawn", resolve));
       await writeFile(`${stateFile}.child`, String(child.pid));
       process.stdout.end();
       continue;
     }
-    respond(prompt, { stopReason: 'end_turn' });
-  } else if (method === 'initialize' && !initialized) {
+    respond(prompt, { stopReason: "end_turn" });
+  } else if (method === "initialize" && !initialized) {
     initialized = true;
-    respond(id, { protocolVersion: mode === 'version' ? 2 : 1,
-      agentInfo: { name: 'controlled', version: '1' },
-      agentCapabilities: { loadSession: mode === 'load', mcpCapabilities: { http: mode !== 'http' },
-        ...(mode === 'auth' ? { auth: { status: {} } } : {}),
-        sessionCapabilities: { systemPrompt: mode === 'append' ? null : {}, options: {},
-          ...(mode === 'resume' || mode === 'load' ? { resume: {} } : {}) } } });
+    respond(id, {
+      protocolVersion: mode === "version" ? 2 : 1,
+      agentInfo: { name: "controlled", version: "1" },
+      agentCapabilities: {
+        loadSession: mode === "load",
+        mcpCapabilities: { http: mode !== "http" },
+        ...(mode === "auth" ? { auth: { status: {} } } : {}),
+        sessionCapabilities: {
+          systemPrompt: mode === "append" ? null : {},
+          ...(mode === "probe-no-options" ? {} : { options: {} }),
+          ...(mode === "resume" || mode === "load" ? { resume: {} } : {}),
+        },
+      },
+    });
   } else if (!initialized) process.exit(66);
-  else if (method === 'auth/status' && mode === 'auth') respond(id, { state: 'unauthenticated' });
-  else if (method === 'session/options' && mode === 'probe') {
-    if (Object.keys(params).join(',') !== 'cwd') process.exit(67);
+  else if (method === "auth/status" && mode === "auth")
+    respond(id, { state: "unauthenticated" });
+  else if (method === "session/options" && mode === "probe") {
+    if (Object.keys(params).join(",") !== "cwd") process.exit(67);
     respond(id, { configOptions: options });
-  } else if (method === 'session/new' || method === 'session/load' || method === 'session/resume') {
-    if (['probe', 'append', 'http', 'version', 'auth'].includes(mode)) process.exit(68);
-    if (params.systemPrompt.mode !== 'append' || params.systemPrompt.content.length !== 1 ||
-        params.mcpServers.length !== 1 || params.mcpServers[0].name !== 'worker' ||
-        params.cwd !== process.cwd()) process.exit(69);
+  } else if (
+    method === "session/new" ||
+    method === "session/load" ||
+    method === "session/resume"
+  ) {
+    if (
+      mode.startsWith("probe") ||
+      ["append", "http", "version", "auth"].includes(mode)
+    )
+      process.exit(68);
+    if (
+      params.systemPrompt.mode !== "append" ||
+      params.systemPrompt.content.length !== 1 ||
+      params.mcpServers.length !== 1 ||
+      params.mcpServers[0].name !== "worker" ||
+      params.cwd !== process.cwd()
+    )
+      process.exit(69);
     [mcp] = params.mcpServers;
-    if (!(await call('initialize', { protocolVersion: '2025-11-25', capabilities: {},
-      clientInfo: { name: 'fixture', version: '1' } })).ok ||
-        !(await call('notifications/initialized', {}, true)).ok ||
-        !(await call('tools/list', {})).ok) process.exit(70);
-    if (method === 'session/new') sessionId = `session-${process.pid}`;
+    if (
+      !(
+        await call("initialize", {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "fixture", version: "1" },
+        })
+      ).ok ||
+      !(await call("notifications/initialized", {}, true)).ok ||
+      !(await call("tools/list", {})).ok
+    )
+      process.exit(70);
+    if (method === "session/new") sessionId = `session-${process.pid}`;
     else {
-      sessionId = await readFile(stateFile, 'utf8');
-      if (params.sessionId !== sessionId || params.systemPrompt.content[0].text !== 'role-v2') process.exit(71);
-      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'historical text' } });
+      sessionId = await readFile(stateFile, "utf8");
+      if (
+        params.sessionId !== sessionId ||
+        params.systemPrompt.content[0].text !== "role-v2"
+      )
+        process.exit(71);
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "historical text" },
+      });
     }
     await writeFile(stateFile, sessionId);
-    respond(id, { ...(method === 'session/new' ? { sessionId } : {}), configOptions: options });
-  } else if (method === 'session/set_config_option') {
-    const option = options.find(o => o.id === params.configId);
-    if (!option || (typeof params.value === 'boolean' && params.type !== 'boolean')) process.exit(72);
-    if (mode !== 'option') option.currentValue = params.value;
+    respond(id, {
+      ...(method === "session/new" ? { sessionId } : {}),
+      configOptions: options,
+    });
+  } else if (method === "session/set_config_option") {
+    const option = options.find((o) => o.id === params.configId);
+    if (
+      !option ||
+      (typeof params.value === "boolean" && params.type !== "boolean")
+    )
+      process.exit(72);
+    if (mode !== "option") option.currentValue = params.value;
     respond(id, { configOptions: options });
-  } else if (method === 'session/prompt') {
+  } else if (method === "session/prompt") {
     prompt = id;
-    if (mode === 'pollution') {
-      process.stdout.write('SECRET_SENTINEL\n');
+    if (mode === "pollution") {
+      process.stdout.write("SECRET_SENTINEL\n");
       continue;
     }
-    if (mode === 'exit') process.exit(17);
-    if (mode === 'timeout') continue;
-    if (!params.prompt[0].text.includes('directive')) process.exit(74);
-    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } });
-    requestPermission('allow_once', 100);
-  } else if (method === 'session/cancel' && mode === 'cancel' && id === undefined) {
-    respond(prompt, { stopReason: 'cancelled' });
+    if (mode === "exit") process.exit(17);
+    if (mode === "timeout") continue;
+    if (!params.prompt[0].text.includes("directive")) process.exit(74);
+    update({
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "done" },
+    });
+    requestPermission("allow_once", 100);
+  } else if (
+    method === "session/cancel" &&
+    mode === "cancel" &&
+    id === undefined
+  ) {
+    respond(prompt, { stopReason: "cancelled" });
   } else process.exit(75);
 }
