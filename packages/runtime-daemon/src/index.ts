@@ -168,6 +168,8 @@ export async function startDaemon(options: Options) {
           grants,
           endpoint: () => mcpEndpoint,
           hasExecutionLease: (id) => resources.hasExecution(id),
+          confirmIsolation: (id, leaseId) =>
+            executions.confirmIsolation(id, leaseId),
         },
       );
     } else await options.recover(owner.home, owner.bootId);

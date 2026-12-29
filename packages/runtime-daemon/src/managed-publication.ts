@@ -54,6 +54,14 @@ type WorkerDispatch = Extract<Grant, { actor: "Worker" }>["dispatch"];
 
 const checkerFingerprint = (value: unknown) =>
   createHash("sha256").update(canonical(value)).digest("hex");
+const executionBasis = (target: WorkerTarget | CheckerTarget) => {
+  const { taskRev, ...basis } = target;
+  return checkerFingerprint(
+    "assignment" in target && target.assignment.kind === "proposal"
+      ? { ...basis, taskRev }
+      : basis,
+  );
+};
 
 const receiptKey = (
   generation: string,
@@ -273,6 +281,7 @@ export async function managedPublication(
     grants: Grants;
     endpoint(): string | undefined;
     hasExecutionLease(id: string): boolean;
+    confirmIsolation(id: string, leaseId: string): void;
   },
 ) {
   await verifyOwner();
@@ -393,8 +402,10 @@ export async function managedPublication(
           generation,
           dispatchId,
           role,
+          roleCid,
           andonRev,
           revoked,
+          expectedCancellation,
           isolated,
           reusable,
           sideEffectsVerified,
@@ -408,10 +419,13 @@ export async function managedPublication(
           typeof generation !== "string" ||
           (dispatchId !== undefined && typeof dispatchId !== "string") ||
           (role !== undefined && typeof role !== "string") ||
+          (roleCid !== undefined && typeof roleCid !== "string") ||
           (andonRev !== undefined &&
             (typeof andonRev !== "number" ||
               !Number.isSafeInteger(andonRev))) ||
           (revoked !== undefined && typeof revoked !== "boolean") ||
+          (expectedCancellation !== undefined &&
+            typeof expectedCancellation !== "boolean") ||
           (isolated !== undefined && typeof isolated !== "boolean") ||
           (reusable !== undefined && typeof reusable !== "boolean") ||
           (sideEffectsVerified !== undefined &&
@@ -423,8 +437,12 @@ export async function managedPublication(
           generation,
           ...(dispatchId === undefined ? {} : { dispatchId }),
           ...(role === undefined ? {} : { role }),
+          ...(roleCid === undefined ? {} : { roleCid }),
           ...(andonRev === undefined ? {} : { andonRev }),
           ...(revoked === undefined ? {} : { revoked }),
+          ...(expectedCancellation === undefined
+            ? {}
+            : { expectedCancellation }),
           ...(isolated === undefined ? {} : { isolated }),
           ...(reusable === undefined ? {} : { reusable }),
           ...(sideEffectsVerified === undefined ? {} : { sideEffectsVerified }),
@@ -495,12 +513,14 @@ export async function managedPublication(
           return { cid, root: host.reader(cid), facts: readFacts(scope, cid) };
         },
       });
+    const startupIsolation = new Set<string>();
+    const pendingIsolation = new Set<string>();
     const recoveryHeld = (scope: string) => {
       const { generation } = journal.checkpoint(scope);
       return executionFacts(scope).some(
         (entry) =>
           entry.generation === generation &&
-          entry.launch !== undefined &&
+          startupIsolation.has(entry.id) &&
           entry.status === "cancelling" &&
           entry.isolated === false,
       );
@@ -616,129 +636,13 @@ export async function managedPublication(
       root: string,
       run: NonNullable<ReturnType<typeof workers.get>>,
     ) => {
-      if (!app || run.cancel.signal.aborted || !bindingCurrent(run))
-        return false;
-      const reader = host.reader(root);
-      if (!(await app.workerCurrent(reader, run.target))) return false;
       return (
-        !run.roleCid ||
-        (
-          await new Content(reader, root, run.cancel.signal).stat(
-            `/roles/${safeId(run.target.role)}`,
-          )
-        )?.cid === run.roleCid
+        !!app &&
+        !run.cancel.signal.aborted &&
+        bindingCurrent(run) &&
+        (await app.workerCurrent(host.reader(root), run.target))
       );
     };
-    // Publication recovery has already resolved prepared writes; no grant or
-    // process from this boot has started yet.
-    if (app) {
-      for (const scope of journal.scopes()) {
-        if (journal.blocked(scope)) continue;
-        const { generation, root } = journal.checkpoint(scope);
-        if (!generation || !root) continue;
-        const timestamp = Date.now();
-        const facts: FactWrite[] = [];
-        for (const prior of executionFacts(scope)) {
-          if (
-            prior.generation !== generation ||
-            prior.status === "finished" ||
-            (!prior.launch &&
-              !journal.fact(
-                "sessions",
-                scope,
-                prior.kind === "worker"
-                  ? workerBasisKey(prior.id)
-                  : checkerBasisKey(prior.id),
-              ))
-          )
-            continue;
-          const launch = prior.launch;
-          const empty =
-            !launch ||
-            (launch.identity !== undefined &&
-              (await readTreeEvidence(
-                { directory: launchDirectory, id: launch.monitorId },
-                launch.identity,
-              ).catch(() => {
-                report("DEPENDENCY_FAILURE");
-                return "unknown";
-              })) === "empty");
-          const receipt =
-            prior.kind === "worker" && prior.dispatchId
-              ? journal.fact(
-                  "sessions",
-                  scope,
-                  receiptKey(generation, prior.id, prior.dispatchId),
-                )?.value
-              : undefined;
-          const confirmed =
-            record(receipt) &&
-            typeof receipt["requestId"] === "string" &&
-            uuidTime(receipt["requestId"]) !== null &&
-            (receipt["method"] === "task.stage.submission.propose" ||
-              receipt["method"] === "task.stage.submission.review" ||
-              receipt["method"] === "task.raiseAndon");
-          const finished =
-            empty &&
-            (confirmed ||
-              (prior.andonRev !== undefined && prior.revoked === true));
-          const failure = !empty
-            ? {
-                code: "PROCESS_CLEANUP_UNCONFIRMED",
-                message:
-                  "Recovery could not confirm the original process tree is empty",
-              }
-            : !confirmed
-              ? {
-                  code: "EXECUTION_RECEIPT_MISSING",
-                  message:
-                    "Recovery found no committed terminal execution receipt",
-                }
-              : null;
-          const diagnostics = prior.diagnostics.filter(
-            ({ code }) =>
-              code !== "PROCESS_CLEANUP_UNCONFIRMED" &&
-              code !== "EXECUTION_RECEIPT_MISSING",
-          );
-          const next: StoredExecution = {
-            ...prior,
-            revoked: true,
-            isolated: empty,
-            reusable: empty,
-            ...(!launch ? { sideEffectsVerified: true } : {}),
-            status: finished ? "finished" : "cancelling",
-            finishedAt: finished ? timestamp : null,
-            result: failure
-              ? finished
-                ? { kind: "cancelled" }
-                : { kind: "error", code: failure.code }
-              : { kind: "completed" },
-            diagnostics: failure ? [...diagnostics, failure] : diagnostics,
-          };
-          if (canonical(next) !== canonical(prior))
-            facts.push({
-              table: "executions",
-              key: prior.id,
-              value: next,
-              version: journal.factVersion("executions", scope, prior.id) + 1,
-            });
-        }
-        if (!facts.length) continue;
-        await journal.execute({
-          key: canonical(["execution-recovery", runtimeId, scope]),
-          fingerprint: canonical(facts),
-          scope,
-          generation,
-          timestamp,
-          retainUntil: timestamp + ttlMs,
-          authorize() {},
-          async build(base) {
-            if (base.root !== root) throw new BusinessError("STALE");
-            return { candidate: root, generation, result: null, facts };
-          },
-        });
-      }
-    }
     const checker =
       config.runner && startBusiness
         ? await import("../../../dist/checker.js")
@@ -775,6 +679,7 @@ export async function managedPublication(
         )
           continue;
         revokeExecution?.(key);
+        if (value.isolated === false) pendingIsolation.add(scope);
         const check = checks.get(key);
         workers.get(key)?.cancel.abort();
         if (check) check.cancel.abort();
@@ -823,7 +728,7 @@ export async function managedPublication(
                   run.cancel.abort();
               for (const target of await app.workerTargets(host.reader(root))) {
                 if (stoppingRunner) return;
-                await scheduleWorker(scope, root, target);
+                await scheduleWorker(scope, target);
               }
             },
             () => report("DEPENDENCY_FAILURE"),
@@ -844,11 +749,101 @@ export async function managedPublication(
           execution.generation === generation &&
           execution.status !== "finished",
       );
-    async function scheduleWorker(
+    const treeEmpty = async ({ id, launch }: StoredExecution) => {
+      if (!launch) return true;
+      if (
+        !launch.identity ||
+        (await readTreeEvidence(
+          { directory: launchDirectory, id: launch.monitorId },
+          launch.identity,
+        ).catch(() => {
+          report("DEPENDENCY_FAILURE");
+          return "unknown";
+        })) !== "empty"
+      )
+        return false;
+      workerHost?.confirmIsolation(id, launch.leaseId);
+      return true;
+    };
+    const workerReceipt = (scope: string, entry: StoredExecution) => {
+      if (entry.kind !== "worker" || !entry.dispatchId) return undefined;
+      const receipt = journal.fact(
+        "sessions",
+        scope,
+        receiptKey(entry.generation, entry.id, entry.dispatchId),
+      )?.value;
+      return record(receipt) &&
+        typeof receipt["requestId"] === "string" &&
+        uuidTime(receipt["requestId"]) !== null &&
+        (receipt["method"] === "task.stage.submission.propose" ||
+          receipt["method"] === "task.stage.submission.review" ||
+          receipt["method"] === "task.raiseAndon")
+        ? receipt
+        : undefined;
+    };
+    const stopSiblings = (
+      scope: string,
+      entry: StoredExecution,
+      andonRev?: number,
+    ) =>
+      activeExecutions(scope, entry.generation)
+        .filter(
+          (other) =>
+            other.id !== entry.id &&
+            other.taskId === entry.taskId &&
+            (andonRev !== undefined || other.stageId === entry.stageId),
+        )
+        .map((other) =>
+          writeExecution(scope, {
+            ...other,
+            status: "cancelling",
+            revoked: true,
+            expectedCancellation: true,
+            ...(andonRev === undefined ? {} : { andonRev }),
+          }),
+        );
+    async function executionAndon(
       scope: string,
       root: string,
-      target: WorkerTarget,
+      next: StoredExecution,
+      code: string,
     ) {
+      const { generation } = next;
+      if (!app) throw new BusinessError("UNAVAILABLE");
+      const basis = await app.taskIsolationBasis(host.reader(root), next);
+      if (!basis)
+        return {
+          candidate: root,
+          generation,
+          result: null,
+          facts: [writeExecution(scope, next)],
+        };
+      if (basis.andonRev !== undefined)
+        return {
+          candidate: root,
+          generation,
+          result: null,
+          facts: [writeExecution(scope, { ...next, andonRev: basis.andonRev })],
+        };
+      const draft = await host.draft(root);
+      try {
+        const andonRev = await app.raiseRunnerAndon(draft.client, basis, code);
+        return {
+          candidate: await draft.candidate(),
+          generation,
+          result: null,
+          release: draft.release,
+          facts: [
+            writeExecution(scope, { ...next, andonRev }),
+            ...stopSiblings(scope, next, andonRev),
+          ],
+        };
+      } catch (error) {
+        await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
+        throw error;
+      }
+    }
+    async function scheduleWorker(scope: string, target: WorkerTarget) {
       if (!app || !worker || !adapters || !workerHost || !startBusiness) return;
       const { generation, taskId, stageId, role } = target;
       const timestamp = Date.now();
@@ -890,9 +885,7 @@ export async function managedPublication(
             active.some(
               (entry) =>
                 entry.taskId === taskId &&
-                (entry.role === role ||
-                  (entry.status === "cancelling" &&
-                    entry.result.kind === "error")),
+                (entry.role === role || entry.status === "cancelling"),
             ) ||
             !(await app.workerCurrent(host.reader(base.root), target))
           )
@@ -902,6 +895,8 @@ export async function managedPublication(
             candidate: base.root,
             generation,
             result: {
+              root: base.root,
+              bulletins: await app.workerBulletins(host.reader(base.root)),
               history:
                 target.assignment.kind === "proposal" &&
                 target.assignment.baseSubmissionId === null
@@ -926,15 +921,22 @@ export async function managedPublication(
                 key: workerBasisKey(id),
                 version: 1,
                 value: {
-                  basis: checkerFingerprint(target),
-                  taskRev: target.taskRev,
+                  basis: executionBasis(target),
                 },
               },
             ],
           };
         },
       });
-      if (!record(claimed)) return;
+      if (claimed === false) return;
+      if (
+        !record(claimed) ||
+        typeof claimed["root"] !== "string" ||
+        !Array.isArray(claimed["bulletins"])
+      )
+        throw new BusinessError("UNAVAILABLE");
+      const dispatchRoot = claimed["root"];
+      const bulletins = claimed["bulletins"];
       const run: NonNullable<ReturnType<typeof workers.get>> = {
         scope,
         target,
@@ -945,8 +947,7 @@ export async function managedPublication(
       };
       workers.set(id, run);
       if (stoppingRunner) run.cancel.abort();
-      const receipt = () =>
-        journal.fact("sessions", scope, receiptKey(generation, id, id));
+      const receipt = () => workerReceipt(scope, value);
       const isCurrent = () =>
         !run.cancel.signal.aborted &&
         !journal.blocked(scope) &&
@@ -969,8 +970,8 @@ export async function managedPublication(
           const binding = worker.resolveBinding(bound, null);
           const adapter = await adapters.resolve(binding.adapter);
           const signal = AbortSignal.any([run.cancel.signal, stopDeadline]);
-          const reader = host.reader(root);
-          const content = new Content(reader, root, signal);
+          const reader = host.reader(dispatchRoot);
+          const content = new Content(reader, dispatchRoot, signal);
           const rolePath = `/roles/${safeId(role)}`;
           const roleBundle = await content.stat(rolePath);
           if (!roleBundle) throw new Error("ROLE_INVALID");
@@ -986,12 +987,12 @@ export async function managedPublication(
             throw new Error("ROLE_INVALID");
           const readText = async (path: string) => {
             const file = await reader.downloadFile({
-              target: { root, path },
+              target: { root: dispatchRoot, path },
               signal,
             });
             try {
               if (
-                file.rootCid !== root ||
+                file.rootCid !== dispatchRoot ||
                 file.status !== 200 ||
                 file.contentLength > 262_144
               )
@@ -1048,6 +1049,7 @@ export async function managedPublication(
                 assignment: { ...target.assignment, taskId, stageId, role },
                 basis: { generation, taskRev: target.taskRev },
                 ...target.context,
+                bulletins,
                 contract,
                 cwd: target.cwd,
                 note: typeof note === "string" ? note : "",
@@ -1245,7 +1247,6 @@ export async function managedPublication(
             fault ?? result?.diagnostics[0] ?? "EXECUTION_RECEIPT_MISSING",
             busy,
             prompted,
-            false,
             result?.receipt === "confirmed" ? result.history : null,
           );
         } finally {
@@ -1262,18 +1263,13 @@ export async function managedPublication(
       diagnostic: string,
       busy: boolean,
       prompted: boolean,
-      recovery = false,
       history: History | null = null,
     ) {
       if (!app) throw new BusinessError("UNAVAILABLE");
-      const { generation, taskId } = target;
+      const { generation } = target;
       const timestamp = Date.now();
       await journal.execute({
-        key: canonical(
-          recovery
-            ? ["worker-recovery-terminal", runtimeId, id]
-            : ["worker-terminal", id],
-        ),
+        key: canonical(["worker-terminal", id]),
         fingerprint: canonical([diagnostic, busy, prompted]),
         scope,
         generation,
@@ -1296,33 +1292,19 @@ export async function managedPublication(
               generation,
               result: null,
             };
-          const launch = prior.launch;
-          const isolated =
-            !launch ||
-            (launch.identity !== undefined &&
-              (await readTreeEvidence(
-                {
-                  directory: launchDirectory,
-                  id: launch.monitorId,
-                },
-                launch.identity,
-              ).catch(() => {
-                report("DEPENDENCY_FAILURE");
-                return "unknown";
-              })) === "empty");
-          const receipt = journal.fact(
-            "sessions",
-            scope,
-            receiptKey(generation, id, id),
-          )?.value;
+          const isolated = await treeEmpty(prior);
+          const receipt = workerReceipt(scope, prior);
           const confirmed = !!receipt;
           const current =
-            (!prior.revoked || recovery) &&
+            !prior.revoked &&
             (await app.workerCurrent(host.reader(base.root), target));
-          const cancelled = busy || (isolated && !current);
+          const cancelled =
+            busy || prior.expectedCancellation || (!current && !confirmed);
           const code = !isolated ? "PROCESS_CLEANUP_UNCONFIRMED" : diagnostic;
+          const roleCid = workers.get(id)?.roleCid;
           const next: StoredExecution = {
             ...prior,
+            ...(roleCid === undefined ? {} : { roleCid }),
             isolated,
             revoked: true,
             reusable: isolated,
@@ -1332,7 +1314,7 @@ export async function managedPublication(
             result:
               isolated && confirmed
                 ? { kind: "completed" }
-                : cancelled
+                : isolated && cancelled
                   ? { kind: "cancelled" }
                   : { kind: "error", code },
             diagnostics:
@@ -1346,83 +1328,41 @@ export async function managedPublication(
                     },
                   ],
           };
+          // A receipt can advance the stage, but it does not prove process isolation.
           if (
-            (isolated && confirmed) ||
-            cancelled ||
-            prior.andonRev !== undefined ||
-            !current
+            prior.andonRev === undefined &&
+            !prior.expectedCancellation &&
+            ((!isolated && (confirmed || current)) ||
+              (isolated && current && !confirmed && !cancelled))
           )
-            return {
-              candidate: base.root,
-              generation,
-              result: null,
-              facts: [
-                writeExecution(scope, next),
-                ...(history &&
-                isolated &&
-                prior.andonRev === undefined &&
-                record(receipt) &&
-                receipt["method"] !== "task.raiseAndon"
-                  ? [
-                      {
-                        table: "sessions" as const,
-                        key: workerHistoryKey(target),
-                        value: history,
-                        version:
-                          journal.factVersion(
-                            "sessions",
-                            scope,
-                            workerHistoryKey(target),
-                          ) + 1,
-                      },
-                    ]
-                  : []),
-              ],
-            };
-          const draft = await host.draft(base.root);
-          try {
-            const andonRev = await app.raiseRunnerAndon(
-              draft.client,
-              target,
-              code,
-            );
-            next.andonRev = andonRev;
-            return {
-              candidate: await draft.candidate(),
-              generation,
-              result: null,
-              release: draft.release,
-              facts: [
-                writeExecution(scope, next),
-                ...activeExecutions(scope, generation)
-                  .filter((entry) => entry.id !== id && entry.taskId === taskId)
-                  .map((entry) =>
-                    writeExecution(scope, {
-                      ...entry,
-                      status: "cancelling",
-                      revoked: true,
-                      andonRev,
-                    }),
-                  ),
-              ],
-            };
-          } catch (error) {
-            await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
-            if (!(error instanceof BusinessError) || error.code !== "STALE")
-              throw error;
-            return {
-              candidate: base.root,
-              generation,
-              result: null,
-              facts: [
-                writeExecution(scope, {
-                  ...next,
-                  status: "cancelling",
-                  finishedAt: null,
-                }),
-              ],
-            };
-          }
+            return executionAndon(scope, base.root, next, code);
+          return {
+            candidate: base.root,
+            generation,
+            result: null,
+            facts: [
+              writeExecution(scope, next),
+              ...(history &&
+              isolated &&
+              prior.andonRev === undefined &&
+              record(receipt) &&
+              receipt["method"] !== "task.raiseAndon"
+                ? [
+                    {
+                      table: "sessions" as const,
+                      key: workerHistoryKey(target),
+                      value: history,
+                      version:
+                        journal.factVersion(
+                          "sessions",
+                          scope,
+                          workerHistoryKey(target),
+                        ) + 1,
+                    },
+                  ]
+                : []),
+            ],
+          };
         },
       });
     }
@@ -1465,7 +1405,9 @@ export async function managedPublication(
             active.length >= policy(scope).concurrency ||
             active.some(
               (execution) =>
-                execution.taskId === taskId && execution.kind === "check",
+                execution.taskId === taskId &&
+                (execution.kind === "check" ||
+                  execution.status === "cancelling"),
             ) ||
             !(await app.checkCurrent(host.reader(base.root), target))
           )
@@ -1480,7 +1422,7 @@ export async function managedPublication(
                 table: "sessions",
                 key: checkerBasisKey(id),
                 version: 1,
-                value: checkerFingerprint(target),
+                value: executionBasis(target),
               },
             ],
           };
@@ -1574,16 +1516,11 @@ export async function managedPublication(
       target: CheckerTarget,
       result: CheckResult,
       resourceBusy: boolean,
-      recovery = false,
     ) {
       if (!app || !checker) throw new BusinessError("UNAVAILABLE");
-      const { generation, taskId } = target;
+      const { generation } = target;
       const timestamp = Date.now();
-      const key = canonical(
-        recovery
-          ? ["checker-recovery-terminal", runtimeId, id]
-          : ["checker-terminal", id],
-      );
+      const key = canonical(["checker-terminal", id]);
       await journal.execute({
         key,
         fingerprint: checkerFingerprint(result),
@@ -1604,19 +1541,9 @@ export async function managedPublication(
           );
           if (!base.root || !prior)
             return { candidate: base.root, generation, result: null };
-          const launch = prior.launch;
-          const isolated =
-            !launch ||
-            (launch.identity !== undefined &&
-              (await readTreeEvidence(
-                { directory: launchDirectory, id: launch.monitorId },
-                launch.identity,
-              ).catch(() => {
-                report("DEPENDENCY_FAILURE");
-                return "unknown";
-              })) === "empty");
+          const isolated = await treeEmpty(prior);
           const current =
-            (!prior.revoked || recovery) &&
+            !prior.revoked &&
             (await app.checkCurrent(host.reader(base.root), target));
           const outcome: CheckResult = !isolated
             ? { kind: "error", diagnostic: "PROCESS_CLEANUP_UNCONFIRMED" }
@@ -1644,6 +1571,8 @@ export async function managedPublication(
                 ]
               : [],
           };
+          if (current && diagnostic)
+            return executionAndon(scope, base.root, next, diagnostic);
           if (!current || outcome.kind === "cancelled")
             return {
               candidate: base.root,
@@ -1653,47 +1582,14 @@ export async function managedPublication(
             };
           const draft = await host.draft(base.root);
           try {
-            if (outcome.kind === "decision")
-              await app.signCheck(
-                draft.client,
-                target,
-                outcome.verdict,
-                outcome.reason,
-              );
-            else {
-              try {
-                next.andonRev = await app.raiseRunnerAndon(
-                  draft.client,
-                  target,
-                  outcome.diagnostic,
-                );
-              } catch (error) {
-                if (!(error instanceof BusinessError) || error.code !== "STALE")
-                  throw error;
-                await draft.release();
-                return {
-                  candidate: base.root,
-                  generation,
-                  result: null,
-                  facts: [
-                    writeExecution(scope, {
-                      ...next,
-                      status: "cancelling",
-                      finishedAt: null,
-                    }),
-                  ],
-                };
-              }
-            }
-            const siblings = activeExecutions(scope, generation)
-              .filter((entry) => entry.id !== id && entry.taskId === taskId)
-              .filter(
-                (entry) =>
-                  next.andonRev !== undefined ||
-                  (outcome.kind === "decision" &&
-                    outcome.verdict === "fail" &&
-                    entry.stageId === target.stageId),
-              );
+            if (outcome.kind !== "decision")
+              throw new BusinessError("UNAVAILABLE");
+            await app.signCheck(
+              draft.client,
+              target,
+              outcome.verdict,
+              outcome.reason,
+            );
             return {
               candidate: await draft.candidate(),
               generation,
@@ -1701,16 +1597,9 @@ export async function managedPublication(
               release: draft.release,
               facts: [
                 writeExecution(scope, next),
-                ...siblings.map((entry) =>
-                  writeExecution(scope, {
-                    ...entry,
-                    status: "cancelling",
-                    revoked: true,
-                    ...(next.andonRev === undefined
-                      ? {}
-                      : { andonRev: next.andonRev }),
-                  }),
-                ),
+                ...(outcome.verdict === "fail"
+                  ? stopSiblings(scope, next)
+                  : []),
               ],
             };
           } catch (error) {
@@ -2121,17 +2010,165 @@ export async function managedPublication(
       },
     };
     let maintenance: Promise<void> | undefined;
+    async function reconcileDetached(scope: string, boot: boolean) {
+      if (!app || journal.blocked(scope)) return;
+      const { generation } = journal.checkpoint(scope);
+      if (!generation) return;
+      for (const snapshot of activeExecutions(scope, generation)) {
+        const { id } = snapshot;
+        if (
+          workers.has(id) ||
+          checks.has(id) ||
+          (!boot &&
+            (snapshot.status !== "cancelling" || snapshot.isolated !== false))
+        )
+          continue;
+        const saved = journal.fact(
+          "sessions",
+          scope,
+          snapshot.kind === "worker" ? workerBasisKey(id) : checkerBasisKey(id),
+        )?.value;
+        if (!snapshot.launch && saved === undefined) continue;
+        if (boot && snapshot.launch) startupIsolation.add(id);
+        if (!boot && !(await treeEmpty(snapshot))) continue;
+        const timestamp = Date.now();
+        await journal.execute({
+          key: canonical(["execution-reconcile", uuidV7(timestamp)]),
+          fingerprint: id,
+          scope,
+          generation,
+          timestamp,
+          retainUntil: timestamp + ttlMs,
+          authorize() {},
+          afterCommit: (plan) =>
+            publishExecutionChanges(scope, plan.facts ?? []),
+          async build(base) {
+            const prior = activeExecutions(scope, generation).find(
+              (entry) => entry.id === id,
+            );
+            if (!base.root || !prior)
+              return { candidate: base.root, generation, result: null };
+            const isolated = await treeEmpty(prior);
+            const receipt = workerReceipt(scope, prior);
+            const reader = host.reader(base.root);
+            const current =
+              !receipt &&
+              !prior.expectedCancellation &&
+              prior.andonRev === undefined &&
+              (prior.kind === "worker"
+                ? record(saved) &&
+                  (await app.workerTargets(reader)).some(
+                    (target) =>
+                      saved["basis"] === executionBasis(target) ||
+                      saved["basis"] === checkerFingerprint(target),
+                  )
+                : typeof saved === "string" &&
+                  (await app.checkerTargets(reader)).some(
+                    (target) =>
+                      saved === executionBasis(target) ||
+                      saved === checkerFingerprint(target),
+                  ));
+            // External executions have no Runner basis; leave their receipt to the owner.
+            const cancelled =
+              prior.expectedCancellation ||
+              (prior.andonRev !== undefined && prior.result.kind !== "error") ||
+              (saved !== undefined &&
+                !current &&
+                prior.andonRev === undefined &&
+                !receipt);
+            const finished =
+              isolated &&
+              (!!receipt ||
+                !!cancelled ||
+                !!current ||
+                prior.andonRev !== undefined);
+            const code = !isolated
+              ? "PROCESS_CLEANUP_UNCONFIRMED"
+              : prior.result.kind === "error" && prior.andonRev !== undefined
+                ? prior.result.code
+                : "EXECUTION_RECEIPT_MISSING";
+            const result: StoredExecution["result"] =
+              !isolated || (!receipt && !cancelled)
+                ? { kind: "error", code }
+                : { kind: receipt ? "completed" : "cancelled" };
+            const next: StoredExecution = {
+              ...prior,
+              revoked: true,
+              isolated,
+              reusable: isolated,
+              sideEffectsVerified:
+                isolated &&
+                (prior.sideEffectsVerified === true ||
+                  !prior.launch ||
+                  prior.kind === "check"),
+              status: finished ? "finished" : "cancelling",
+              finishedAt: finished ? timestamp : null,
+              result,
+              diagnostics:
+                result.kind === "error"
+                  ? [
+                      {
+                        code,
+                        message:
+                          "Recovery could not confirm safe completion of the execution",
+                      },
+                    ]
+                  : [],
+            };
+            if (
+              prior.andonRev === undefined &&
+              !prior.expectedCancellation &&
+              (current || (!isolated && receipt))
+            )
+              return executionAndon(scope, base.root, next, code);
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+              facts:
+                canonical(prior) === canonical(next)
+                  ? []
+                  : [writeExecution(scope, next)],
+            };
+          },
+        });
+        if (
+          !executionFacts(scope).some(
+            (entry) => entry.id === id && entry.isolated === false,
+          )
+        )
+          startupIsolation.delete(id);
+      }
+      if (
+        !activeExecutions(scope, generation).some(
+          (entry) => entry.isolated === false,
+        )
+      )
+        pendingIsolation.delete(scope);
+    }
+    // Publication recovery has resolved prepared writes before any execution is reconciled.
+    for (const scope of journal.scopes()) await reconcileDetached(scope, true);
     const timer = setInterval(() => {
       if (maintenance) return;
       maintenance = journal
         .maintain(Date.now(), ttlMs)
-        .catch(() => {
-          report("DEPENDENCY_FAILURE");
-        })
+        .catch(() => report("DEPENDENCY_FAILURE"))
         .finally(() => {
           maintenance = undefined;
         });
     }, 60_000).unref();
+    let isolationMaintenance: Promise<void> | undefined;
+    const isolationTimer = setInterval(() => {
+      if (stoppingRunner || isolationMaintenance) return;
+      isolationMaintenance = (async () => {
+        for (const scope of [...pendingIsolation])
+          await reconcileDetached(scope, false);
+      })()
+        .catch(() => report("DEPENDENCY_FAILURE"))
+        .finally(() => {
+          isolationMaintenance = undefined;
+        });
+    }, 1000).unref();
     const resolveRoleAt = async (
       scope: string,
       root: string,
@@ -2150,69 +2187,6 @@ export async function managedPublication(
         bundleCid: root,
       };
     };
-    if (app && (worker || checker)) {
-      for (const scope of journal.scopes()) {
-        if (journal.blocked(scope)) continue;
-        const { root, generation } = journal.checkpoint(scope);
-        if (!root || !generation) continue;
-        const interrupted = activeExecutions(scope, generation).filter(
-          (entry) =>
-            entry.isolated &&
-            entry.andonRev === undefined &&
-            entry.result.kind === "error" &&
-            entry.result.code === "EXECUTION_RECEIPT_MISSING",
-        );
-        if (!interrupted.length) continue;
-        const reader = host.reader(root);
-        const workerTargets = worker ? await app.workerTargets(reader) : [];
-        const checkerTargets = checker ? await app.checkerTargets(reader) : [];
-        for (const entry of interrupted) {
-          if (entry.kind === "check") {
-            const basis = journal.fact(
-              "sessions",
-              scope,
-              checkerBasisKey(entry.id),
-            )?.value;
-            const target = checkerTargets.find(
-              (target) => checkerFingerprint(target) === basis,
-            );
-            if (target)
-              await settleCheck(
-                scope,
-                entry.id,
-                target,
-                { kind: "error", diagnostic: "EXECUTION_RECEIPT_MISSING" },
-                false,
-                true,
-              );
-            continue;
-          }
-          const saved = journal.fact(
-            "sessions",
-            scope,
-            workerBasisKey(entry.id),
-          )?.value;
-          if (!record(saved)) continue;
-          const target = workerTargets.find(
-            (target) =>
-              target.taskId === entry.taskId &&
-              target.stageId === entry.stageId &&
-              target.role === entry.role &&
-              saved["basis"] === checkerFingerprint(target),
-          );
-          if (target)
-            await settleWorker(
-              scope,
-              entry.id,
-              target,
-              "EXECUTION_RECEIPT_MISSING",
-              false,
-              !!entry.launch,
-              true,
-            );
-        }
-      }
-    }
     const stopRunner = async () => {
       stoppingRunner = true;
       for (const check of checks.values()) check.cancel.abort();
@@ -2281,6 +2255,7 @@ export async function managedPublication(
                   throw new BusinessError("STALE");
               } else await app.verifyDispatch(host.reader(base.root), prior);
             }
+            const roleCid = workers.get(id)?.roleCid;
             return {
               candidate: base.root,
               generation,
@@ -2289,7 +2264,11 @@ export async function managedPublication(
                 {
                   table: "executions",
                   key: id,
-                  value: { ...prior, launch },
+                  value: {
+                    ...prior,
+                    launch,
+                    ...(roleCid === undefined ? {} : { roleCid }),
+                  },
                   version: journal.factVersion("executions", scope, id) + 1,
                 },
               ],
@@ -2314,8 +2293,10 @@ export async function managedPublication(
           generation,
           dispatchId,
           role,
+          roleCid,
           andonRev,
           revoked,
+          expectedCancellation,
           isolated,
           reusable,
           sideEffectsVerified,
@@ -2327,6 +2308,8 @@ export async function managedPublication(
         if (
           uuidTime(generation) === null ||
           (value.kind === "worker" && (!dispatchId || !role)) ||
+          roleCid !== undefined ||
+          expectedCancellation !== undefined ||
           (andonRev !== undefined && !Number.isSafeInteger(andonRev)) ||
           [revoked, isolated, reusable, sideEffectsVerified].some(
             (item) => item !== undefined && typeof item !== "boolean",
@@ -2419,6 +2402,12 @@ export async function managedPublication(
             const next: StoredExecution = {
               ...value,
               ...(prior?.launch === undefined ? {} : { launch: prior.launch }),
+              ...(prior?.roleCid === undefined
+                ? {}
+                : { roleCid: prior.roleCid }),
+              ...(prior?.expectedCancellation === undefined
+                ? {}
+                : { expectedCancellation: prior.expectedCancellation }),
               ...(prior?.revoked
                 ? {
                     revoked: true,
@@ -2533,7 +2522,9 @@ export async function managedPublication(
       async close() {
         await stopRunner();
         clearInterval(timer);
+        clearInterval(isolationTimer);
         await maintenance;
+        await isolationMaintenance;
         await journal.close();
         await host.stop();
       },

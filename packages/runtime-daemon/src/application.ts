@@ -39,8 +39,10 @@ export type ExecutionFact = Result<"execution.get"> & {
   generation: string;
   dispatchId?: string;
   role?: string;
+  roleCid?: string;
   andonRev?: number;
   revoked?: boolean;
+  expectedCancellation?: boolean;
   isolated?: boolean;
   reusable?: boolean;
   sideEffectsVerified?: boolean;
@@ -583,6 +585,7 @@ export function createApplication(setup: Setup) {
             ...entry,
             status: "cancelling",
             revoked: true,
+            expectedCancellation: true,
             ...(andonRev === undefined ? {} : { andonRev }),
           },
         }));
@@ -1108,6 +1111,27 @@ export function createApplication(setup: Setup) {
     },
     checkerTargets,
     workerTargets,
+    async workerBulletins(root: RootClient) {
+      return rows(await openCore(setup.core, root).query("bulletin.list"));
+    },
+    async taskIsolationBasis(root: RootClient, execution: ExecutionFact) {
+      const { generation, taskId } = execution;
+      const task = row(
+        await openCore(setup.core, root).query("task.get", { taskId }),
+      );
+      if (task["status"] !== "active") return null;
+      const stage = current(task);
+      if (!stage) return null;
+      return {
+        generation,
+        taskId,
+        stageId: string(stage["id"]),
+        taskRev: number(task["rev"]),
+        andonRev: task["andon"]
+          ? number(row(task["andon"])["atRev"])
+          : undefined,
+      };
+    },
     async workerCurrent(root: RootClient, target: WorkerTarget) {
       return (await workerTargets(root)).some(
         (candidate) =>

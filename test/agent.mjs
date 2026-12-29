@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { request } from "node:http";
 import { text } from "node:stream/consumers";
+import { setTimeout as delay } from "node:timers/promises";
 import { wire } from "./acp-schema.mjs";
 
 const [mode, stateFile, traceFile, reviewControl] = process.argv.slice(2);
@@ -422,6 +423,18 @@ for await (const line of createInterface({
         taskId: assignment.taskId,
         stageId: assignment.stageId,
       };
+      if (
+        assignment.taskId === "interrupted" &&
+        (mode === "runtime-cancel-deactivate" ||
+          (mode === "runtime-cancel-reject" &&
+            assignment.kind === "review" &&
+            !(await readFile(traceFile, "utf8")).includes(
+              '["awaiting-cancel"]',
+            )))
+      ) {
+        await trace("awaiting-cancel");
+        continue;
+      }
       if (mode === "runtime-raise") {
         await runTool("task.raiseAndon", {
           squadId,
@@ -433,6 +446,10 @@ for await (const line of createInterface({
       }
       if (assignment.kind === "proposal") {
         const revising = assignment.baseSubmissionId !== null;
+        if (mode === "runtime-rework" && reviewControl && !revising) {
+          while ((await readFile(reviewControl, "utf8")) !== "go")
+            await delay(25);
+        }
         if (
           mode === "runtime-rework" &&
           revising &&

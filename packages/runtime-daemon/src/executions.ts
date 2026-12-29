@@ -6,6 +6,7 @@ import type { ResourcePool } from "./supervisor.js";
 type Running = Awaited<ReturnType<typeof startControlled>>;
 type Managed = {
   squadId: string;
+  leaseId: string;
   starting: Promise<Running>;
   state: "starting" | "running" | "cancelling";
   launch: AbortController;
@@ -82,16 +83,22 @@ export class Executions {
         },
       );
     });
-    const item: Managed = { squadId, starting, state: "starting", launch };
+    const item: Managed = {
+      squadId,
+      leaseId: lease.id,
+      starting,
+      state: "starting",
+      launch,
+    };
     this.#managed.set(id, item);
     const confirmed = () => {
-      this.resources.release(id, lease.id);
-      this.#managed.delete(id);
+      this.confirmIsolation(id, lease.id);
     };
     try {
       const child = await starting;
       if (item.state === "starting") item.state = "running";
       void child.exited.then((evidence) => {
+        if (this.#managed.get(id) !== item) return;
         this.revoke(id);
         if (evidence === "empty") confirmed();
         else {
@@ -116,6 +123,12 @@ export class Executions {
       }
       throw reason;
     }
+  }
+
+  confirmIsolation(id: string, leaseId: string) {
+    if (this.#managed.get(id)?.leaseId !== leaseId) return;
+    this.resources.release(id, leaseId);
+    this.#managed.delete(id);
   }
 
   async startBusiness(

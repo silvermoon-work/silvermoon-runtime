@@ -47,7 +47,9 @@ DatabaseSync.prototype.prepare = function (sql) {
           (executionBoundary === "identity" &&
             status === "starting" &&
             launch?.identity) ||
-          (executionBoundary === "cancelling" && status === "cancelling"))
+          ((executionBoundary === "cancelling" ||
+            executionBoundary.startsWith("cancel-")) &&
+            status === "cancelling"))
       )
         armed.add(this);
     }
@@ -72,7 +74,7 @@ DatabaseSync.prototype.exec = function (sql) {
   return result;
 };
 
-await startDaemon({
+const daemon = await startDaemon({
   home,
   publication: {
     homeId: "fixture",
@@ -90,7 +92,7 @@ await startDaemon({
         }),
       createClient(stateDir) {
         const client = new L1IpcClient({ stateDir });
-        if (boundary === "published") {
+        if (boundary === "published" || boundary === "late-proof") {
           const route = client.localContent.private;
           const commit = route.content.commit;
           route.content.commit = async (input) => {
@@ -113,3 +115,18 @@ await startDaemon({
   stopExecutions: async () => {},
   report: (code) => process.stderr.write(`${code}\n`),
 });
+if (boundary.startsWith("cancel-"))
+  process.send({
+    socketPath: daemon.addresses.ipc,
+    token: daemon.grants.issue({
+      actor: "Assistant",
+      principalId: "crash-fixture",
+      squadIds: [scope],
+      methods: [
+        "task.deactivate",
+        "task.stage.submission.review",
+        "task.stage.list",
+      ],
+      expiresAt: Date.now() + 60_000,
+    }).token,
+  });
