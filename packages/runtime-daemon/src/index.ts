@@ -59,6 +59,7 @@ export async function startDaemon(options: Options) {
   const resources = new ResourcePool();
   let gateway: Gateway | undefined;
   let publication: Awaited<ReturnType<typeof managedPublication>> | undefined;
+  let mcpEndpoint: string | undefined;
   const rollingBack = new Set<string>();
   const blocked = (scope: string) =>
     rollingBack.has(scope) ||
@@ -164,6 +165,11 @@ export async function startDaemon(options: Options) {
         revokeExecution,
         (id) => squads.loaded(id),
         startBusinessExecution,
+        {
+          grants,
+          endpoint: () => mcpEndpoint,
+          hasExecutionLease: (id) => resources.hasExecution(id),
+        },
       );
     } else await options.recover(owner.home, owner.bootId);
     const application =
@@ -184,10 +190,12 @@ export async function startDaemon(options: Options) {
     const transport = await startTransport({
       gateway: activeGateway,
       ipc: owner.ipc,
+      ...(publication ? { worker: publication.workerTools } : {}),
       ...(options.squadModule ? { squads } : {}),
       ...(process.platform === "win32" ? { bindIpc: bindWindowsPipe } : {}),
     });
     close = transport.stop;
+    mcpEndpoint = `http://127.0.0.1:${transport.port}/mcp/worker`;
     await owner.publish(transport.port);
     publication?.startRunner();
     const addresses = {

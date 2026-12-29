@@ -1,6 +1,9 @@
 import { createInterface } from "node:readline";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { request } from "node:http";
+import { text } from "node:stream/consumers";
 import { wire } from "./acp-schema.mjs";
 
 const [mode, stateFile, traceFile] = process.argv.slice(2);
@@ -53,6 +56,8 @@ const options = [
 ];
 let sessionId;
 let mcp;
+let mcpSession;
+let discoveredTools;
 let prompt;
 let initialized = false;
 let permission = 0;
@@ -85,21 +90,37 @@ const requestPermission = (kind, id) => {
     },
   });
 };
-const call = (method, params, notification = false) =>
-  fetch(mcp.url, {
-    method: "POST",
-    headers: {
-      ...Object.fromEntries(mcp.headers.map((h) => [h.name, h.value])),
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      ...(notification ? {} : { id: 1 }),
-      method,
-      params,
-    }),
+const call = (method, params, notification = false) => {
+  const headers = {
+    ...Object.fromEntries(mcp.headers.map((h) => [h.name, h.value])),
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+    ...(mcpSession
+      ? { "mcp-session-id": mcpSession, "mcp-protocol-version": "2025-11-25" }
+      : {}),
+  };
+  const body = JSON.stringify({
+    jsonrpc: "2.0",
+    ...(notification ? {} : { id: 1 }),
+    method,
+    params,
   });
+  if (!mode.startsWith("runtime-"))
+    return fetch(mcp.url, { method: "POST", headers, body });
+  return new Promise((resolve, reject) => {
+    const req = request(mcp.url, { method: "POST", headers }, (res) => {
+      resolve({
+        status: res.statusCode,
+        ok: res.statusCode >= 200 && res.statusCode < 300,
+        headers: { get: (name) => res.headers[name] },
+        json: async () => JSON.parse(await text(res)),
+      });
+      if (method !== "tools/call" && method !== "tools/list") res.resume();
+    });
+    req.once("error", reject);
+    req.end(body);
+  });
+};
 
 for await (const line of createInterface({
   input: process.stdin,
@@ -256,7 +277,7 @@ for await (const line of createInterface({
       params.systemPrompt.content.length !== 1 ||
       params.mcpServers.length !== 1 ||
       params.mcpServers[0].name !== "worker" ||
-      params.cwd !== process.cwd()
+      realpathSync(params.cwd) !== realpathSync(process.cwd())
     )
       process.exit(69);
     if (
@@ -279,18 +300,27 @@ for await (const line of createInterface({
       });
       continue;
     }
-    if (
-      !(
-        await call("initialize", {
-          protocolVersion: "2025-11-25",
-          capabilities: {},
-          clientInfo: { name: "fixture", version: "1" },
-        })
-      ).ok ||
-      !(await call("notifications/initialized", {}, true)).ok ||
-      !(await call("tools/list", {})).ok
-    )
+    const handshake = await call("initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "fixture", version: "1" },
+    });
+    if (mode.startsWith("runtime-"))
+      mcpSession = handshake.headers.get("mcp-session-id");
+    if (!handshake.ok) {
+      await trace("mcp-handshake", handshake.status);
       process.exit(70);
+    }
+    const initialized = await call("notifications/initialized", {}, true);
+    const listed = await call("tools/list", {});
+    if (!initialized.ok || !listed.ok) {
+      await trace("mcp-discovery", initialized.status, listed.status);
+      process.exit(70);
+    }
+    if (mode.startsWith("runtime-"))
+      discoveredTools = (await listed.json()).result.tools.map(
+        ({ name }) => name,
+      );
     if (method === "session/new") sessionId = `session-${process.pid}`;
     else {
       sessionId = await readFile(stateFile, "utf8");
@@ -343,6 +373,109 @@ for await (const line of createInterface({
     respond(id, { configOptions: options });
   } else if (method === "session/prompt") {
     prompt = id;
+    if (mode === "runtime-text-only") {
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "done" },
+      });
+      respond(id, { stopReason: "end_turn" });
+      continue;
+    }
+    if (mode.startsWith("runtime-")) {
+      const { squadId, assignment, basis, feedback } = JSON.parse(
+        params.prompt[0].text,
+      );
+      const runTool = async (name, args) => {
+        const reply = await call("tools/call", { name, arguments: args });
+        const response = await reply.json();
+        if (!reply.ok || response.error || response.result?.isError) {
+          await trace("tool-denied", name, reply.status, response);
+          process.exit(78);
+        }
+        return response.result.structuredContent;
+      };
+      if (
+        discoveredTools.includes("task.resolveAndon") ||
+        discoveredTools.includes("ipab.stage.put") !==
+          (assignment.kind === "proposal")
+      )
+        process.exit(79);
+      const common = {
+        squadId,
+        generation: basis.generation,
+        taskId: assignment.taskId,
+        stageId: assignment.stageId,
+      };
+      if (assignment.kind === "proposal") {
+        const revising = assignment.baseSubmissionId !== null;
+        if (
+          mode === "runtime-rework" &&
+          revising &&
+          !feedback.some(
+            ({ decision, reason }) =>
+              decision === "fail" && reason === "revise delivery",
+          )
+        )
+          process.exit(82);
+        if (mode === "runtime-rework" && !revising)
+          await runTool("ipab.stage.put", {
+            path: "preserved.md",
+            base64: Buffer.from("keep across rework\n").toString("base64"),
+          });
+        const bytes =
+          mode === "runtime-rework"
+            ? revising
+              ? "yes"
+              : "X"
+            : "controlled delivery\n";
+        const source = await runTool("ipab.stage.put", {
+          path: "result.md",
+          base64: Buffer.from(bytes).toString("base64"),
+        });
+        const proposal = {
+          squadId,
+          generation: basis.generation,
+          source,
+          summary: "controlled delivery",
+          expectedTaskRev: basis.taskRev,
+        };
+        await runTool("task.stage.submission.propose", proposal);
+        const duplicate = await call("tools/call", {
+          name: "task.stage.submission.propose",
+          arguments: proposal,
+        });
+        const outcome = await duplicate.json();
+        if (!outcome.error && !outcome.result?.isError) process.exit(80);
+        await trace("duplicate-denied");
+      } else {
+        const attachment = await runTool("artifact.list", {
+          squadId,
+          taskId: assignment.taskId,
+          stageId: assignment.stageId,
+          submissionId: assignment.submissionId,
+          path: "",
+          page: { cursor: null, limit: 10 },
+        });
+        if (!attachment.value.items.some(({ path }) => path === "result.md"))
+          process.exit(81);
+        if (
+          mode === "runtime-rework" &&
+          !attachment.value.items.some(({ path }) => path === "preserved.md")
+        )
+          process.exit(83);
+        await runTool("task.stage.submission.review", {
+          ...common,
+          submissionId: assignment.submissionId,
+          gateId: assignment.gateId,
+          decision: { kind: "approve", comment: "controlled review" },
+          reviewAs: { kind: "worker" },
+        });
+      }
+      await trace("committed", assignment.kind);
+      if (mode === "runtime-disconnect") process.exit(0);
+      respond(id, { stopReason: "end_turn" });
+      continue;
+    }
     if (mode === "pollution") {
       process.stdout.write("SECRET_SENTINEL\n");
       continue;

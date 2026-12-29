@@ -3,6 +3,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { once } from "node:events";
 import { header, json, Mcp, media } from "./mcp.js";
+import type { WorkerTools } from "./mcp.js";
 import { InputLimit, parseJson, readBody } from "./input.js";
 import { BusinessError, handleRpc, protocolError, record } from "./rpc.js";
 import { sendEvents, sendFile } from "./streams.js";
@@ -13,6 +14,7 @@ import type { SquadRouter } from "./supervisor.js";
 type Options = {
   gateway: Gateway;
   ipc: string;
+  worker?: WorkerTools;
   squads?: SquadRouter;
   bindIpc?: (server: Server, endpoint: string) => Promise<() => Promise<void>>;
 };
@@ -33,7 +35,7 @@ const serverOptions = {
 
 export async function startTransport(options: Options) {
   const { gateway } = options;
-  const mcp = new Mcp(gateway);
+  const mcp = new Mcp(gateway, options.worker);
   const sockets = new Set<Socket>();
   const active = new Set<Promise<void>>();
   const bindings = new WeakMap<Socket, string>();

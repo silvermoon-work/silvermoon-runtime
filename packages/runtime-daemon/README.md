@@ -20,4 +20,10 @@
 
 **隔离边界：** Worker/Checker 不获正式发布客户端。物理双内核和应用能力隔离不阻止能任意改写私有库的同用户全权客户端复原 P/F；若部署存在这样的旁路，不能使用自动对账证明提交。Windows 同用户 OS 级命名管道 ACL 加固及独立服务账号是后续 IPAB/部署加固项，不属于本交付。
 
-完整 Core 动作映射与领域投影仍由 #5 接入；完整调度、派发和外部资源恢复由 #6 接入。不能以测试构建器代替生产的领域授权或执行恢复。
+## ACP 派发与停线
+
+使用正式 `publication.core` 时，`publication.runner: true` 启用内部调度。可信宿主在 Home 中配置 `adapters.json`（`version: 1`；每项包含 `id`、`name`、绝对 `command`、`args` 和绝对 `startDir`），用 `validatePolicy` 核准模型绑定，并用 `admitWorker` 核准隔离后的派发。ACP 必须同时支持 `systemPrompt` append 和 HTTP MCP；缺一即 `APPEND_REQUIRED`，不发送业务提示。受控适配器的验证不能替代真实厂商兼容性或部署隔离核验。
+
+提案 Worker 通过 `ipab.stage.put` 写本次派发的私有 IPAB 临时根，再用返回的 `Source` 提交；返工的初始根来自上次冻结提交。评审 Worker 不获暂存写权限。写入草稿、文本回复或 ACP 正常退出均不是提交凭据。正式结果以发布回执为准；撤权或进程退出不能覆盖已提交的回执。
+
+任务停线后，Assistant 只能显式解除当前灯版本。若在途 Worker 已进入业务提示，宿主必须通过可信 `verifyWorkerEffects` 核验外部副作用；理由文本、授权撤销和 ACP 退出不能替代核验。缺少树空、资源可复用或副作用证据时拒绝复线。即使应用能力隔离通过，未核实实际部署的同用户隔离时，仍不宣称正式就绪。

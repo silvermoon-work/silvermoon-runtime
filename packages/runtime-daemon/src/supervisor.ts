@@ -31,6 +31,10 @@ export class ResourcePool {
     return this.#counts.has(squadId);
   }
 
+  hasExecution(executionId: string) {
+    return this.#leases.has(executionId);
+  }
+
   reserve(
     squadId: string,
     executionId: string,

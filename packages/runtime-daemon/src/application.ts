@@ -68,6 +68,32 @@ export type ProposalTarget = {
   taskRev: number;
   role: string;
 };
+export type WorkerTarget = ProposalTarget & {
+  basis: string;
+  cwd: string;
+  assignment:
+    | { kind: "proposal"; baseSubmissionId: number | null }
+    | { kind: "review"; submissionId: number; gateId: string };
+  context: {
+    title: unknown;
+    description: unknown;
+    contract: { path: string; digest: string };
+    directives: unknown;
+    upstream: {
+      taskId: string;
+      stageId: string;
+      submissionId: number;
+      digest: string;
+    }[];
+    submission: { id: number; digest: string; summary: unknown } | null;
+    feedback: {
+      gateId: string;
+      decision: unknown;
+      reason: unknown;
+      comment: unknown;
+    }[];
+  };
+};
 export type CheckerTarget = Omit<ProposalTarget, "role"> &
   CheckerTrees & {
     gateId: string;
@@ -272,6 +298,109 @@ export function createApplication(setup: Setup) {
       });
     });
   };
+  const workerTargets = async (root: RootClient): Promise<WorkerTarget[]> => {
+    const core = openCore(setup.core, root);
+    const generation = string(row(await core.query("squad.get"))["generation"]);
+    return (await readyTasks(core)).flatMap(
+      ({ task, stage }): WorkerTarget[] => {
+        const taskId = string(task["id"]);
+        const stageId = string(stage["id"]);
+        const taskRev = number(task["rev"]);
+        const cwd = string(task["workspace"]);
+        const submissions = rows(stage["submissions"]);
+        const activeId = stage["activeSubmissionId"];
+        const base =
+          activeId === null
+            ? submissions.reduce<Entry | undefined>(
+                (latest, entry) =>
+                  !latest || number(entry["id"]) > number(latest["id"])
+                    ? entry
+                    : latest,
+                undefined,
+              )
+            : row(submissions.find((entry) => entry["id"] === activeId));
+        const contract = {
+          digest: string(stage["contractDigest"]),
+          path: string(stage["contractPath"]),
+        };
+        const context = {
+          title: task["title"],
+          description: task["description"],
+          contract,
+          directives: task["directives"],
+          upstream: rows(task["stages"]).flatMap((entry) =>
+            rows(entry["submissions"])
+              .filter((submission) => submission["status"] === "consensual")
+              .map((submission) => ({
+                taskId,
+                stageId: string(entry["id"]),
+                submissionId: number(submission["id"]),
+                digest: string(submission["artifactDigest"]),
+              })),
+          ),
+          submission: base
+            ? {
+                id: number(base["id"]),
+                digest: string(base["artifactDigest"]),
+                summary: base["summary"],
+              }
+            : null,
+          feedback:
+            activeId === null && base
+              ? Object.entries(row(base["attestations"])).map(
+                  ([gateId, value]) => {
+                    const verdict = row(value);
+                    return {
+                      gateId,
+                      decision: verdict["decision"],
+                      reason: verdict["reason"],
+                      comment: verdict["comment"],
+                    };
+                  },
+                )
+              : [],
+        };
+        const basis = canonical([context, cwd, stage["proposer"]]);
+        const common = {
+          generation,
+          taskId,
+          stageId,
+          taskRev,
+          cwd,
+          basis,
+          context,
+        };
+        if (activeId === null)
+          return [
+            {
+              ...common,
+              role: string(stage["proposer"]),
+              assignment: {
+                kind: "proposal",
+                baseSubmissionId: base ? number(base["id"]) : null,
+              },
+            },
+          ];
+        return rows(stage["gates"]).flatMap((gate) => {
+          if (gate["kind"] !== "review" || gate["reviewer"] === "user")
+            return [];
+          const gateId = string(gate["id"]);
+          if (Object.hasOwn(row(base?.["attestations"]), gateId)) return [];
+          return [
+            {
+              ...common,
+              role: string(gate["reviewer"]),
+              assignment: {
+                kind: "review",
+                submissionId: number(activeId),
+                gateId,
+              },
+            },
+          ];
+        });
+      },
+    );
+  };
   const inspect = async (
     call: Call,
     view: View,
@@ -439,18 +568,24 @@ export function createApplication(setup: Setup) {
         blockers: [...counts].map(([kind, count]) => ({ kind, count })),
       };
     };
-    const copyFacts = (taskId: string, andonRev?: number): FactWrite[] =>
-      pending(taskId).map((entry) => ({
-        table: "executions",
-        key: entry.id,
-        version: setup.factVersion(scope, "executions", entry.id) + 1,
-        value: {
-          ...entry,
-          status: "cancelling",
-          revoked: true,
-          ...(andonRev === undefined ? {} : { andonRev }),
-        },
-      }));
+    const copyFacts = (
+      taskId: string,
+      andonRev?: number,
+      except?: string,
+    ): FactWrite[] =>
+      pending(taskId)
+        .filter(({ id }) => id !== except)
+        .map((entry) => ({
+          table: "executions",
+          key: entry.id,
+          version: setup.factVersion(scope, "executions", entry.id) + 1,
+          value: {
+            ...entry,
+            status: "cancelling",
+            revoked: true,
+            ...(andonRev === undefined ? {} : { andonRev }),
+          },
+        }));
     let template = false;
     const execute = async () => {
       if (domain(request) === "extension") {
@@ -793,6 +928,18 @@ export function createApplication(setup: Setup) {
         request.method === "task.deactivate"
       )
         return { result, facts: copyFacts(request.params.taskId) };
+      if (
+        request.method === "task.stage.submission.review" &&
+        request.params.decision.kind === "reject"
+      )
+        return {
+          result,
+          facts: copyFacts(
+            request.params.taskId,
+            undefined,
+            grant.actor === "Worker" ? grant.dispatch.executionId : undefined,
+          ),
+        };
       if (request.method === "task.create" && grant.actor === "Worker") {
         const id =
           request.params.identity.kind === "specified"
@@ -959,27 +1106,21 @@ export function createApplication(setup: Setup) {
     async verifySquad(root: RootClient) {
       return row(await openCore(setup.core, root).query("squad.get"));
     },
-    async proposalTargets(root: RootClient) {
-      const core = openCore(setup.core, root);
-      const generation = string(
-        row(await core.query("squad.get"))["generation"],
-      );
-      return (await readyTasks(core)).flatMap(
-        ({ task, stage }): ProposalTarget[] => {
-          if (stage["activeSubmissionId"] !== null) return [];
-          return [
-            {
-              generation,
-              taskId: string(task["id"]),
-              stageId: string(stage["id"]),
-              taskRev: number(task["rev"]),
-              role: string(stage["proposer"]),
-            },
-          ];
-        },
+    checkerTargets,
+    workerTargets,
+    async workerCurrent(root: RootClient, target: WorkerTarget) {
+      return (await workerTargets(root)).some(
+        (candidate) =>
+          candidate.generation === target.generation &&
+          candidate.taskId === target.taskId &&
+          candidate.stageId === target.stageId &&
+          candidate.role === target.role &&
+          candidate.basis === target.basis &&
+          canonical(candidate.assignment) === canonical(target.assignment) &&
+          (target.assignment.kind === "review" ||
+            candidate.taskRev === target.taskRev),
       );
     },
-    checkerTargets,
     async checkCurrent(root: RootClient, target: CheckerTarget) {
       const signature = ({ taskRev: _taskRev, ...basis }: CheckerTarget) =>
         canonical(basis);

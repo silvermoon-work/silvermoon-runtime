@@ -8,7 +8,8 @@ import {
 import type { Method, Request } from "@silvermoon-ai/runtime-protocol";
 import { canonical, Gateway, uuidV7 } from "./gateway.js";
 import type { FileSource, Grant } from "./gateway.js";
-import { record, withinLimits } from "./rpc.js";
+import { BusinessError, record, withinLimits } from "./rpc.js";
+import { stagingTool } from "./worker-staging.js";
 
 const version = "2025-11-25";
 const methods = Object.keys(actions) as Method[];
@@ -33,6 +34,12 @@ export function header(req: IncomingMessage, name: string) {
   return values?.length === 1 ? values[0] : undefined;
 }
 
+export type WorkerTools = {
+  discovered(grant: Grant, tools: readonly string[]): void;
+  staging(grant: Grant): boolean;
+  stage(grant: Grant, signal: AbortSignal, args: unknown): Promise<unknown>;
+};
+
 export class Mcp {
   readonly #sessions = new Map<string, Session>();
   readonly #closing = new Set<Promise<void>>();
@@ -47,7 +54,10 @@ export class Mcp {
     }
   >();
 
-  constructor(readonly gateway: Gateway) {}
+  constructor(
+    readonly gateway: Gateway,
+    readonly worker?: WorkerTools,
+  ) {}
 
   preflight(
     req: IncomingMessage,
@@ -188,23 +198,51 @@ export class Mcp {
         (!record(params) || Object.hasOwn(params, "cursor"))
       )
         return error(-32602, "Invalid tool cursor");
-      return result({
-        tools: methods
-          .filter(
-            (method) =>
-              actions[method].channel !== "sse" &&
-              this.gateway.discover(grant, method),
-          )
-          .map((name) => ({
-            name,
-            inputSchema: actions[name].params.toJSONSchema(),
-          })),
-      });
+      const tools: { name: string; inputSchema: unknown }[] = methods
+        .filter(
+          (method) =>
+            actions[method].channel !== "sse" &&
+            this.gateway.discover(grant, method),
+        )
+        .map((name) => ({
+          name,
+          inputSchema: actions[name].params.toJSONSchema(),
+        }));
+      if (this.worker?.staging(grant)) tools.push(stagingTool);
+      this.worker?.discovered(
+        grant,
+        tools.map(({ name }) => name),
+      );
+      return result({ tools });
     }
     if (body["method"] !== "tools/call")
       return error(-32601, "Method not found");
     if (!record(params) || typeof params["name"] !== "string")
       return error(-32602, "Invalid tool");
+    if (params["name"] === stagingTool.name && this.worker?.staging(grant)) {
+      try {
+        const source = await this.worker.stage(
+          grant,
+          signal,
+          params["arguments"],
+        );
+        return result({
+          structuredContent: source,
+          content: [{ type: "text", text: JSON.stringify(source) }],
+        });
+      } catch (reason) {
+        if (
+          !(reason instanceof BusinessError) &&
+          !signal.aborted &&
+          !grant.signal.aborted
+        )
+          this.gateway.options.report?.("DEPENDENCY_FAILURE");
+        return result({
+          isError: true,
+          content: [{ type: "text", text: "IPAB staging write failed" }],
+        });
+      }
+    }
     const checked = checkRequest({
       jsonrpc: "2.0",
       id: uuidV7(),

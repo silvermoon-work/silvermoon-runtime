@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { actions, uuidTime } from "@silvermoon-ai/runtime-protocol";
 import {
   type Call,
   type Grant,
+  type Grants,
   type PublicationDriver,
   canonical,
   uuidV7,
@@ -25,8 +26,8 @@ import {
   createApplication,
   type ExecutionFact,
   type ExecutionLaunch,
-  type ProposalTarget,
   type CheckerTarget,
+  type WorkerTarget,
   type StoredExecution,
 } from "./application.js";
 import type { CoreModule } from "./application-core.js";
@@ -36,7 +37,15 @@ import { readTreeEvidence } from "./process-host.js";
 import { RunnerWakeup } from "./runner.js";
 import { fileDigest, readCheckerInput } from "./checker-input.js";
 import type { BusinessSpec, Executions } from "./executions.js";
+import { abortable } from "./supervisor.js";
 import type { CheckResult } from "../../../dist/checker.js";
+import type { WorkerResult } from "../../../dist/worker.js";
+import type { WorkerTools } from "./mcp.js";
+import {
+  stagingTool,
+  writeStagedFile,
+  type WorkerDraft,
+} from "./worker-staging.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
@@ -51,6 +60,7 @@ const receiptKey = (
   executionId: string,
   dispatchId: string,
 ) => canonical(["terminal-receipt", generation, executionId, dispatchId]);
+const workerBasisKey = (id: string) => canonical(["worker-basis", id]);
 
 const nativeId =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -108,6 +118,10 @@ export type PublicationConfig = {
   restore?(blocked: (scope: string) => boolean): Promise<void>;
   authorizeRollback?(input: Readonly<Rollback>): boolean;
   validatePolicy?(policy: unknown): boolean;
+  verifyWorkerEffects?(
+    execution: Readonly<ExecutionFact>,
+    signal: AbortSignal,
+  ): Promise<boolean>;
 };
 
 export type Rollback = {
@@ -228,6 +242,11 @@ export async function managedPublication(
     keys: readonly string[],
     spec: BusinessSpec,
   ) => ReturnType<Executions["startBusiness"]>,
+  workerHost?: {
+    grants: Grants;
+    endpoint(): string | undefined;
+    hasExecutionLease(id: string): boolean;
+  },
 ) {
   await verifyOwner();
   if (config.runner && !config.core) throw new BusinessError("UNAVAILABLE");
@@ -455,6 +474,21 @@ export async function managedPublication(
           entry.isolated === false,
       );
     };
+    const workers = new Map<
+      string,
+      {
+        scope: string;
+        target: WorkerTarget;
+        policyVersion: number;
+        cancel: AbortController;
+        active: boolean;
+        roleCid?: string;
+        grant?: Grant;
+        draft?: WorkerDraft;
+        discovered?: (tools: readonly string[]) => void;
+        done: Promise<void>;
+      }
+    >();
     const workerCurrent = (dispatch: WorkerDispatch) => {
       if (dispatch.runtimeId !== runtimeId) return false;
       if (!app) return true;
@@ -470,21 +504,102 @@ export async function managedPublication(
         found.taskId === dispatch.taskId &&
         found.stageId === dispatch.stageId &&
         found.dispatchId === dispatch.dispatchId &&
-        found.role === dispatch.role
+        found.role === dispatch.role &&
+        (!workers.has(dispatch.executionId) ||
+          workers.get(dispatch.executionId)?.policyVersion ===
+            policy(dispatch.squadId).version)
       );
+    };
+    const access = (grant: Grant) => {
+      if (
+        grant.actor !== "Worker" ||
+        grant.signal.aborted ||
+        !workerCurrent(grant.dispatch)
+      )
+        return undefined;
+      const run = workers.get(grant.dispatch.executionId);
+      return run?.grant === grant ? run : undefined;
+    };
+    const workerTools: WorkerTools = {
+      discovered(grant, tools) {
+        access(grant)?.discovered?.(tools);
+      },
+      staging(grant) {
+        return !!access(grant)?.draft;
+      },
+      stage(grant, signal, args) {
+        const run = access(grant);
+        if (!run?.active || !run.draft) throw new BusinessError("FORBIDDEN");
+        return writeStagedFile(run.draft, grant, signal, args);
+      },
     };
     if (app) {
       app.application.createdBacklogIds = created;
       const authorize = app.application.authorize;
-      app.application.authorize = (grant, method, params) =>
-        (grant.actor !== "Worker" || workerCurrent(grant.dispatch)) &&
-        authorize(grant, method, params);
+      app.application.authorize = (grant, method, params) => {
+        if (grant.actor === "Worker") {
+          if (!workerCurrent(grant.dispatch)) return false;
+          if (workers.has(grant.dispatch.executionId)) {
+            const run = access(grant);
+            if (!run?.active) return false;
+            if (
+              method === "artifact.list" ||
+              method === "artifact.read" ||
+              method === "task.stage.submission.get"
+            ) {
+              const { assignment, context, stageId, taskId } = run.target;
+              if (
+                ![
+                  ...context.upstream,
+                  {
+                    taskId,
+                    stageId,
+                    submissionId:
+                      assignment.kind === "review"
+                        ? assignment.submissionId
+                        : assignment.baseSubmissionId,
+                  },
+                ].some(
+                  (entry) =>
+                    entry.submissionId !== null &&
+                    entry.taskId === params["taskId"] &&
+                    entry.stageId === params["stageId"] &&
+                    entry.submissionId === params["submissionId"],
+                )
+              )
+                return false;
+            }
+          }
+        }
+        return authorize(grant, method, params);
+      };
       const discover = app.application.discover;
       app.application.discover = (grant, method) =>
         (grant.actor !== "Worker" || workerCurrent(grant.dispatch)) &&
         discover?.(grant, method) === true;
     }
     const launchDirectory = join(home, "run", "launches");
+    const workerTargetCurrent = async (
+      root: string,
+      run: NonNullable<ReturnType<typeof workers.get>>,
+    ) => {
+      if (
+        !app ||
+        run.cancel.signal.aborted ||
+        policy(run.scope).version !== run.policyVersion
+      )
+        return false;
+      const reader = host.reader(root);
+      if (!(await app.workerCurrent(reader, run.target))) return false;
+      return (
+        !run.roleCid ||
+        (
+          await new Content(reader, root, run.cancel.signal).stat(
+            `/roles/${safeId(run.target.role)}`,
+          )
+        )?.cid === run.roleCid
+      );
+    };
     // Publication recovery has already resolved prepared writes; no grant or
     // process from this boot has started yet.
     if (app) {
@@ -498,19 +613,21 @@ export async function managedPublication(
           if (
             prior.generation !== generation ||
             prior.status === "finished" ||
-            !prior.launch
+            (!prior.launch &&
+              !journal.fact("sessions", scope, workerBasisKey(prior.id)))
           )
             continue;
-          const { identity, monitorId } = prior.launch;
+          const launch = prior.launch;
           const empty =
-            identity !== undefined &&
-            (await readTreeEvidence(
-              { directory: launchDirectory, id: monitorId },
-              identity,
-            ).catch(() => {
-              report("DEPENDENCY_FAILURE");
-              return "unknown";
-            })) === "empty";
+            !launch ||
+            (launch.identity !== undefined &&
+              (await readTreeEvidence(
+                { directory: launchDirectory, id: launch.monitorId },
+                launch.identity,
+              ).catch(() => {
+                report("DEPENDENCY_FAILURE");
+                return "unknown";
+              })) === "empty");
           const receipt =
             prior.kind === "worker" && prior.dispatchId
               ? journal.fact(
@@ -526,7 +643,10 @@ export async function managedPublication(
             (receipt["method"] === "task.stage.submission.propose" ||
               receipt["method"] === "task.stage.submission.review" ||
               receipt["method"] === "task.raiseAndon");
-          const finished = empty && confirmed;
+          const finished =
+            empty &&
+            (confirmed ||
+              (prior.andonRev !== undefined && prior.revoked === true));
           const failure = !empty
             ? {
                 code: "PROCESS_CLEANUP_UNCONFIRMED",
@@ -549,11 +669,14 @@ export async function managedPublication(
             ...prior,
             revoked: true,
             isolated: empty,
-            ...(empty ? {} : { reusable: false }),
+            reusable: empty,
+            ...(!launch ? { sideEffectsVerified: true } : {}),
             status: finished ? "finished" : "cancelling",
             finishedAt: finished ? timestamp : null,
             result: failure
-              ? { kind: "error", code: failure.code }
+              ? finished
+                ? { kind: "cancelled" }
+                : { kind: "error", code: failure.code }
               : { kind: "completed" },
             diagnostics: failure ? [...diagnostics, failure] : diagnostics,
           };
@@ -585,6 +708,13 @@ export async function managedPublication(
       config.runner && startBusiness
         ? await import("../../../dist/checker.js")
         : undefined;
+    const worker =
+      config.runner && startBusiness && workerHost
+        ? await import("../../../dist/worker.js")
+        : undefined;
+    const adapters = worker
+      ? new (await import("../../../dist/adapters.js")).AdapterDirectory(home)
+      : undefined;
     const checks = new Map<
       string,
       {
@@ -611,8 +741,9 @@ export async function managedPublication(
           continue;
         revokeExecution?.(key);
         const check = checks.get(key);
+        workers.get(key)?.cancel.abort();
         if (check) check.cancel.abort();
-        else
+        else if (!workers.has(key))
           void cancelExecution?.(key).catch(() => report("DEPENDENCY_FAILURE"));
       }
     }
@@ -644,9 +775,21 @@ export async function managedPublication(
                   await scheduleCheck(scope, root, target);
                 }
               }
-              for (const target of await app.proposalTargets(host.reader(root)))
-                if (!stoppingRunner && bindingMissing(scope, target))
-                  await stopUnbound(scope, target);
+              for (const [id, run] of workers)
+                if (
+                  run.scope === scope &&
+                  !journal.fact(
+                    "sessions",
+                    scope,
+                    receiptKey(run.target.generation, id, id),
+                  ) &&
+                  !(await workerTargetCurrent(root, run))
+                )
+                  run.cancel.abort();
+              for (const target of await app.workerTargets(host.reader(root))) {
+                if (stoppingRunner) return;
+                await scheduleWorker(scope, root, target);
+              }
             },
             () => report("DEPENDENCY_FAILURE"),
           )
@@ -666,6 +809,546 @@ export async function managedPublication(
           execution.generation === generation &&
           execution.status !== "finished",
       );
+    async function scheduleWorker(
+      scope: string,
+      root: string,
+      target: WorkerTarget,
+    ) {
+      if (!app || !worker || !adapters || !workerHost || !startBusiness) return;
+      const { generation, taskId, stageId, role } = target;
+      const timestamp = Date.now();
+      const id = uuidV7(timestamp);
+      const currentPolicy = policy(scope);
+      const value: ExecutionFact = {
+        id,
+        generation,
+        taskId,
+        stageId,
+        role,
+        dispatchId: id,
+        kind: "worker",
+        status: "starting",
+        startedAt: timestamp,
+        finishedAt: null,
+        result: { kind: "pending" },
+        diagnostics: [],
+      };
+      const claimed = await journal.execute({
+        key: canonical(["worker-start", id]),
+        fingerprint: checkerFingerprint(target),
+        scope,
+        generation,
+        timestamp,
+        retainUntil: timestamp + ttlMs,
+        authorize() {},
+        afterCommit: (plan) => updateVersion(scope, !!plan.facts?.length),
+        async build(base) {
+          const active = activeExecutions(scope, generation);
+          if (
+            !base.root ||
+            stoppingRunner ||
+            recoveryHeld(scope) ||
+            policy(scope).version !== currentPolicy.version ||
+            active.length >= currentPolicy.concurrency ||
+            active.some(
+              (entry) =>
+                entry.taskId === taskId &&
+                (entry.role === role ||
+                  (entry.status === "cancelling" &&
+                    entry.result.kind === "error")),
+            ) ||
+            !(await app.workerCurrent(host.reader(base.root), target))
+          )
+            return { candidate: base.root, generation, result: false };
+          return {
+            candidate: base.root,
+            generation,
+            result: true,
+            facts: [
+              writeExecution(scope, value),
+              {
+                table: "sessions",
+                key: workerBasisKey(id),
+                version: 1,
+                value: {
+                  basis: checkerFingerprint(target),
+                  taskRev: target.taskRev,
+                },
+              },
+            ],
+          };
+        },
+      });
+      if (claimed !== true) return;
+      const run: NonNullable<ReturnType<typeof workers.get>> = {
+        scope,
+        target,
+        policyVersion: currentPolicy.version,
+        cancel: new AbortController(),
+        active: false,
+        done: Promise.resolve(),
+      };
+      workers.set(id, run);
+      if (stoppingRunner) run.cancel.abort();
+      const receipt = () =>
+        journal.fact("sessions", scope, receiptKey(generation, id, id));
+      const isCurrent = () =>
+        !run.cancel.signal.aborted &&
+        !journal.blocked(scope) &&
+        policy(scope).version === run.policyVersion &&
+        activeExecutions(scope, generation).some(
+          (entry) => entry.id === id && !entry.revoked,
+        );
+      const terminal =
+        target.assignment.kind === "proposal"
+          ? "task.stage.submission.propose"
+          : "task.stage.submission.review";
+      run.done = (async () => {
+        let result: WorkerResult | undefined;
+        let fault: string | undefined;
+        let busy = false;
+        let prompted = false;
+        const stopDeadline = AbortSignal.timeout(45_000);
+        try {
+          const binding = worker.resolveBinding(
+            Object.hasOwn(currentPolicy.roleBindings, role)
+              ? (currentPolicy.roleBindings[role] ?? null)
+              : null,
+            currentPolicy.defaultBinding,
+          );
+          const adapter = await adapters.resolve(binding.adapter);
+          const signal = AbortSignal.any([run.cancel.signal, stopDeadline]);
+          const reader = host.reader(root);
+          const content = new Content(reader, root, signal);
+          const rolePath = `/roles/${safeId(role)}`;
+          const roleBundle = await content.stat(rolePath);
+          if (!roleBundle) throw new Error("ROLE_INVALID");
+          run.roleCid = roleBundle.cid;
+          const asset = await content.json(`${rolePath}/asset.json`);
+          if (
+            !record(asset) ||
+            asset["kind"] !== "role" ||
+            asset["id"] !== role ||
+            typeof asset["promptPath"] !== "string" ||
+            !Array.isArray(asset["skills"])
+          )
+            throw new Error("ROLE_INVALID");
+          const readText = async (path: string) => {
+            const file = await reader.downloadFile({
+              target: { root, path },
+              signal,
+            });
+            try {
+              if (
+                file.rootCid !== root ||
+                file.status !== 200 ||
+                file.contentLength > 262_144
+              )
+                throw new Error("ROLE_INVALID");
+              return new TextDecoder("utf-8", { fatal: true }).decode(
+                await buffer(file.stream),
+              );
+            } finally {
+              file.stream.destroy();
+            }
+          };
+          const rolePrompt = [
+            await readText(`${rolePath}/${safePath(asset["promptPath"])}`),
+          ];
+          for (const skill of asset["skills"]) {
+            if (!record(skill) || typeof skill["path"] !== "string")
+              throw new Error("ROLE_INVALID");
+            rolePrompt.push(
+              await readText(`${rolePath}/${safePath(skill["path"])}`),
+            );
+          }
+          if (target.assignment.kind === "proposal")
+            rolePrompt.push(
+              "IPAB Skill: use ipab.stage.put with a relative path and canonical base64 bytes. " +
+                "It updates only this dispatch's private draft. Submit the last returned Source " +
+                "through task.stage.submission.propose; saving a file is not a submission.",
+            );
+          const contractPath = `/${safePath(target.context.contract.path)}`;
+          if (
+            (await content.stat(contractPath))?.cid !==
+            target.context.contract.digest
+          )
+            throw new Error("CONTRACT_INVALID");
+          const contract = await content.json(`${contractPath}/contract.json`);
+          const note = journal.fact(
+            "notes",
+            scope,
+            canonical([generation, taskId, role]),
+          )?.value;
+          signal.throwIfAborted();
+          const handle = worker.startWorker(
+            {
+              executionId: id,
+              key: { squadId: scope, generation, taskId, roleId: role },
+              adapter,
+              binding,
+              cwd: target.cwd,
+              scope: [terminal],
+              rolePrompt: rolePrompt.join("\n\n"),
+              prompt: JSON.stringify({
+                squadId: scope,
+                executionId: id,
+                assignment: { ...target.assignment, taskId, stageId, role },
+                basis: { generation, taskRev: target.taskRev },
+                ...target.context,
+                contract,
+                cwd: target.cwd,
+                note: typeof note === "string" ? note : "",
+              }),
+              timeoutMs: 35_000,
+              isCurrent,
+              authorizePermission: async () => false,
+            },
+            {
+              start: async (spec) => {
+                try {
+                  return await startBusiness(
+                    scope,
+                    generation,
+                    id,
+                    [
+                      `cwd:${await realpath(resolve(spec.cwd)).then((path) =>
+                        process.platform === "win32"
+                          ? path.toLowerCase()
+                          : path,
+                      )}`,
+                    ],
+                    spec,
+                  );
+                } catch (error) {
+                  busy =
+                    error instanceof BusinessError && error.code === "BUSY";
+                  throw error;
+                }
+              },
+            },
+            {
+              prepare: async () => {
+                const url = workerHost.endpoint();
+                if (!url || !isCurrent()) throw new Error("MCP_DENIED");
+                if (target.assignment.kind === "proposal") {
+                  run.draft = await host.draft(
+                    target.context.submission?.digest ?? null,
+                  );
+                }
+                await journal.execute({
+                  key: canonical(["worker-ready", id]),
+                  fingerprint: id,
+                  scope,
+                  generation,
+                  timestamp,
+                  retainUntil: timestamp + ttlMs,
+                  authorize: () => signal.throwIfAborted(),
+                  afterCommit: (plan) =>
+                    updateVersion(scope, !!plan.facts?.length),
+                  async build(base) {
+                    const prior = activeExecutions(scope, generation).find(
+                      (entry) => entry.id === id,
+                    );
+                    if (
+                      !base.root ||
+                      !prior ||
+                      !isCurrent() ||
+                      !(await workerTargetCurrent(base.root, run))
+                    )
+                      throw new BusinessError("STALE");
+                    return {
+                      candidate: base.root,
+                      generation,
+                      result: null,
+                      facts: [
+                        writeExecution(scope, { ...prior, status: "running" }),
+                      ],
+                    };
+                  },
+                });
+                const discovery = Promise.withResolvers<boolean>();
+                run.discovered = (tools) => {
+                  if (
+                    tools.includes(terminal) &&
+                    (!run.draft || tools.includes(stagingTool.name))
+                  )
+                    discovery.resolve(true);
+                };
+                const { grant, token } = workerHost.grants.issue({
+                  actor: "Worker",
+                  principalId: `execution:${id}`,
+                  squadIds: [scope],
+                  expiresAt: Date.now() + 40_000,
+                  methods: [
+                    terminal,
+                    "task.get",
+                    "task.stage.submission.get",
+                    "artifact.list",
+                    "artifact.read",
+                    "note.save",
+                    "task.raiseAndon",
+                  ],
+                  dispatch: {
+                    dispatchId: id,
+                    executionId: id,
+                    runtimeId,
+                    squadId: scope,
+                    generation,
+                    taskId,
+                    stageId,
+                    role,
+                    expectedTaskRev: target.taskRev,
+                    active: true,
+                    createdBacklogIds: new Set(),
+                    upstream: target.context.upstream,
+                    assignment:
+                      target.assignment.kind === "proposal"
+                        ? { kind: "proposal" }
+                        : { ...target.assignment, taskId, stageId },
+                  },
+                });
+                run.grant = grant;
+                const close = () => {
+                  run.active = false;
+                  workerHost.grants.revoke(grant.id);
+                };
+                return {
+                  url,
+                  headers: [
+                    { name: "Authorization", value: `Bearer ${token}` },
+                  ],
+                  refreshed: false,
+                  confirm: async (abort) => {
+                    const stopped = () => discovery.resolve(false);
+                    abort.addEventListener("abort", stopped, { once: true });
+                    try {
+                      if (abort.aborted || !(await discovery.promise))
+                        return false;
+                      const { root } = await host.pair(scope);
+                      return (
+                        !!root &&
+                        !abort.aborted &&
+                        (await workerTargetCurrent(root, run))
+                      );
+                    } finally {
+                      abort.removeEventListener("abort", stopped);
+                    }
+                  },
+                  activate() {
+                    if (!isCurrent() || !workerHost.grants.valid(grant))
+                      throw new Error("MCP_DENIED");
+                    run.active = true;
+                    prompted = true;
+                  },
+                  close,
+                  revoke: async () => close(),
+                };
+              },
+              lookup: async () =>
+                receipt()
+                  ? "confirmed"
+                  : journal.blocked(scope)
+                    ? "unknown"
+                    : "absent",
+            },
+          );
+          const stop = () => handle.cancel();
+          const unknown = Promise.withResolvers<undefined>();
+          const timedOut = () => {
+            stop();
+            unknown.resolve(undefined);
+          };
+          run.cancel.signal.addEventListener("abort", stop, { once: true });
+          stopDeadline.addEventListener("abort", timedOut, { once: true });
+          if (run.cancel.signal.aborted) stop();
+          try {
+            result = await Promise.race([handle.done, unknown.promise]);
+            if (!result) fault = "PROCESS_CLEANUP_UNCONFIRMED";
+          } finally {
+            run.cancel.signal.removeEventListener("abort", stop);
+            stopDeadline.removeEventListener("abort", timedOut);
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "";
+          fault = [
+            "BINDING_MISSING",
+            "ADAPTER_MISSING",
+            "CONFIG_READ",
+            "CONFIG_INVALID",
+            "ROLE_INVALID",
+            "CONTRACT_INVALID",
+          ].includes(message)
+            ? message
+            : "WORKER_PREFLIGHT_FAILED";
+        } finally {
+          run.active = false;
+          if (run.grant) workerHost.grants.revoke(run.grant.id);
+        }
+        try {
+          await settleWorker(
+            scope,
+            id,
+            target,
+            fault ?? result?.diagnostics[0] ?? "EXECUTION_RECEIPT_MISSING",
+            busy,
+            prompted,
+          );
+        } finally {
+          await run.draft?.release();
+        }
+      })()
+        .catch(() => report("DEPENDENCY_FAILURE"))
+        .finally(() => workers.delete(id));
+    }
+    async function settleWorker(
+      scope: string,
+      id: string,
+      target: WorkerTarget,
+      diagnostic: string,
+      busy: boolean,
+      prompted: boolean,
+      recovery = false,
+    ) {
+      if (!app) throw new BusinessError("UNAVAILABLE");
+      const { generation, taskId } = target;
+      const timestamp = Date.now();
+      await journal.execute({
+        key: canonical(
+          recovery
+            ? ["worker-recovery-terminal", runtimeId, id]
+            : ["worker-terminal", id],
+        ),
+        fingerprint: canonical([diagnostic, busy, prompted]),
+        scope,
+        generation,
+        timestamp,
+        retainUntil: timestamp + ttlMs,
+        authorize() {},
+        afterCommit(plan) {
+          if (busy) {
+            updateVersion(scope, !!plan.facts?.length);
+            setTimeout(() => runner?.wake(scope), 1000).unref();
+          } else publishExecutionChanges(scope, plan.facts ?? []);
+        },
+        async build(base) {
+          const prior = activeExecutions(scope, generation).find(
+            (entry) => entry.id === id,
+          );
+          if (!base.root || !prior)
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+            };
+          const launch = prior.launch;
+          const isolated =
+            !launch ||
+            (launch.identity !== undefined &&
+              (await readTreeEvidence(
+                {
+                  directory: launchDirectory,
+                  id: launch.monitorId,
+                },
+                launch.identity,
+              ).catch(() => {
+                report("DEPENDENCY_FAILURE");
+                return "unknown";
+              })) === "empty");
+          const confirmed = !!journal.fact(
+            "sessions",
+            scope,
+            receiptKey(generation, id, id),
+          );
+          const current =
+            (!prior.revoked || recovery) &&
+            (await app.workerCurrent(host.reader(base.root), target));
+          const cancelled = busy || (isolated && !current);
+          const code = !isolated ? "PROCESS_CLEANUP_UNCONFIRMED" : diagnostic;
+          const next: StoredExecution = {
+            ...prior,
+            isolated,
+            revoked: true,
+            reusable: isolated,
+            sideEffectsVerified: isolated && !prompted,
+            status: isolated ? "finished" : "cancelling",
+            finishedAt: isolated ? timestamp : null,
+            result:
+              isolated && confirmed
+                ? { kind: "completed" }
+                : cancelled
+                  ? { kind: "cancelled" }
+                  : { kind: "error", code },
+            diagnostics:
+              isolated && (confirmed || cancelled)
+                ? []
+                : [
+                    {
+                      code,
+                      message:
+                        "Worker execution did not safely complete its assignment",
+                    },
+                  ],
+          };
+          if (
+            (isolated && confirmed) ||
+            cancelled ||
+            prior.andonRev !== undefined ||
+            !current
+          )
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+              facts: [writeExecution(scope, next)],
+            };
+          const draft = await host.draft(base.root);
+          try {
+            const andonRev = await app.raiseRunnerAndon(
+              draft.client,
+              target,
+              code,
+            );
+            next.andonRev = andonRev;
+            return {
+              candidate: await draft.candidate(),
+              generation,
+              result: null,
+              release: draft.release,
+              facts: [
+                writeExecution(scope, next),
+                ...activeExecutions(scope, generation)
+                  .filter((entry) => entry.id !== id && entry.taskId === taskId)
+                  .map((entry) =>
+                    writeExecution(scope, {
+                      ...entry,
+                      status: "cancelling",
+                      revoked: true,
+                      andonRev,
+                    }),
+                  ),
+              ],
+            };
+          } catch (error) {
+            await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
+            if (!(error instanceof BusinessError) || error.code !== "STALE")
+              throw error;
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+              facts: [
+                writeExecution(scope, {
+                  ...next,
+                  status: "cancelling",
+                  finishedAt: null,
+                }),
+              ],
+            };
+          }
+        },
+      });
+    }
     async function scheduleCheck(
       scope: string,
       root: string,
@@ -695,7 +1378,7 @@ export async function managedPublication(
         timestamp,
         retainUntil: timestamp + ttlMs,
         authorize() {},
-        afterCommit: (plan) => publishExecutionChanges(scope, plan.facts ?? []),
+        afterCommit: (plan) => updateVersion(scope, !!plan.facts?.length),
         async build(base) {
           const active = activeExecutions(scope, generation);
           if (
@@ -947,98 +1630,6 @@ export async function managedPublication(
         },
       });
     }
-    function bindingMissing(scope: string, target: ProposalTarget) {
-      const currentPolicy = policy(scope);
-      return (
-        currentPolicy.defaultBinding === null &&
-        !Object.hasOwn(currentPolicy.roleBindings, target.role)
-      );
-    }
-    async function stopUnbound(scope: string, target: ProposalTarget) {
-      if (!app) throw new BusinessError("UNAVAILABLE");
-      const { generation, taskId, stageId, role } = target;
-      const timestamp = Date.now();
-      const id = uuidV7(timestamp);
-      try {
-        await journal.execute({
-          key: canonical(["runner-preflight", id]),
-          fingerprint: canonical(target),
-          scope,
-          generation,
-          timestamp,
-          retainUntil: timestamp + ttlMs,
-          authorize() {},
-          afterCommit(plan) {
-            if (!plan.facts?.length) return;
-            updateVersion(scope, true);
-            runner?.wake(scope);
-          },
-          async build(base) {
-            const active = executionFacts(scope).filter(
-              (entry) =>
-                entry.generation === generation && entry.status !== "finished",
-            );
-            if (
-              !base.root ||
-              recoveryHeld(scope) ||
-              active.length >= policy(scope).concurrency ||
-              active.some((entry) => entry.taskId === taskId) ||
-              !bindingMissing(scope, target) ||
-              !(await app.proposalTargets(host.reader(base.root))).some(
-                (current) => canonical(current) === canonical(target),
-              )
-            )
-              return { candidate: base.root, generation, result: null };
-            const draft = await host.draft(base.root);
-            try {
-              const andonRev = await app.raiseRunnerAndon(
-                draft.client,
-                target,
-                "BINDING_MISSING",
-              );
-              const value: ExecutionFact = {
-                id,
-                taskId,
-                stageId,
-                generation,
-                role,
-                dispatchId: id,
-                kind: "worker",
-                status: "finished",
-                startedAt: null,
-                finishedAt: timestamp,
-                result: { kind: "error", code: "BINDING_MISSING" },
-                diagnostics: [
-                  {
-                    code: "BINDING_MISSING",
-                    message: "No applicable Worker binding",
-                  },
-                ],
-                andonRev,
-                revoked: true,
-                isolated: true,
-                reusable: true,
-                sideEffectsVerified: true,
-              };
-              return {
-                candidate: await draft.candidate(),
-                generation,
-                result: null,
-                facts: [{ table: "executions", key: id, value, version: 1 }],
-                release: draft.release,
-              };
-            } catch (error) {
-              await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
-              throw error;
-            }
-          },
-        });
-      } catch (error) {
-        if (!(error instanceof BusinessError) || error.code !== "STALE")
-          throw error;
-        // A generation change already schedules a scan of the new root.
-      }
-    }
     const driver: PublicationDriver = {
       execute: journal.execute,
       blocked: journal.blocked,
@@ -1109,6 +1700,22 @@ export async function managedPublication(
         const found: Frozen[] = [];
         for (const { source, index } of all) {
           try {
+            const managed =
+              call.grant.actor === "Worker" &&
+              workers.has(call.grant.dispatch.executionId);
+            if (managed) {
+              const stage = access(call.grant);
+              if (
+                !stage?.active ||
+                !stage.draft ||
+                source.kind !== "cid" ||
+                call.request.method !== "task.stage.submission.propose" ||
+                (await stage.draft.candidate()) !== source.cid
+              )
+                throw new BusinessError("FORBIDDEN");
+              found.push({ source, snapshot: source.cid, cid: source.cid });
+              continue;
+            }
             if (source.kind === "ipab" && source.path !== "/")
               safePath(source.path.slice(1));
             if (!config.authorizeSource?.(call, source))
@@ -1142,7 +1749,21 @@ export async function managedPublication(
           const { source, index } = positions[position]!;
           if (canonical(source) !== canonical(fixed.source))
             throw new BusinessError("UNAVAILABLE");
-          if (!config.authorizeSource?.(call, fixed.source, fixed))
+          const run = access(call.grant);
+          if (
+            run?.draft &&
+            run.active &&
+            call.request.method === "task.stage.submission.propose" &&
+            fixed.source.kind === "cid" &&
+            fixed.source.cid === fixed.cid &&
+            fixed.snapshot === fixed.cid
+          )
+            continue;
+          if (
+            (call.grant.actor === "Worker" &&
+              workers.has(call.grant.dispatch.executionId)) ||
+            !config.authorizeSource?.(call, fixed.source, fixed)
+          )
             throw new BusinessError("FORBIDDEN", index);
         }
       },
@@ -1161,6 +1782,19 @@ export async function managedPublication(
         // The journal returns a committed same-key replay before this point.
         if (receipt && journal.fact("sessions", scope, receipt))
           throw new BusinessError("STALE");
+        const run = access(grant);
+        if (
+          grant.actor === "Worker" &&
+          workers.has(grant.dispatch.executionId)
+        ) {
+          if (
+            !app ||
+            !run?.active ||
+            !base.root ||
+            !(await workerTargetCurrent(base.root, run))
+          )
+            throw new BusinessError("STALE");
+        }
         if (request.method === "policy.put") {
           const version = journal.factVersion("policies", scope, "policy");
           const {
@@ -1228,28 +1862,73 @@ export async function managedPublication(
           (!base.root || (!config.build && !app))
         )
           throw new BusinessError(base.root ? "UNAVAILABLE" : "NOT_FOUND");
-        if (
-          app &&
-          request.method === "task.resolveAndon" &&
-          executionFacts(scope).some(
-            (entry) =>
-              entry.generation === base.generation &&
-              entry.taskId === request.params.taskId &&
-              (entry.status !== "finished" ||
-                (entry.andonRev !== undefined &&
-                  (!entry.isolated ||
-                    !entry.reusable ||
-                    !entry.sideEffectsVerified))),
-          )
-        )
-          throw new BusinessError("BUSY");
+        const verified: FactWrite[] = [];
+        if (app && request.method === "task.resolveAndon") {
+          for (const entry of executionFacts(scope)) {
+            if (
+              entry.generation !== base.generation ||
+              entry.taskId !== request.params.taskId
+            )
+              continue;
+            if (entry.status !== "finished") throw new BusinessError("BUSY");
+            if (entry.andonRev === undefined) continue;
+            if (
+              !entry.isolated ||
+              !entry.reusable ||
+              workerHost?.hasExecutionLease(entry.id)
+            )
+              throw new BusinessError("BUSY");
+            if (!entry.sideEffectsVerified) {
+              const signal = AbortSignal.any([
+                call.signal,
+                AbortSignal.timeout(5_000),
+              ]);
+              if (
+                entry.andonRev !== request.params.expectedAndonRev ||
+                !config.verifyWorkerEffects ||
+                !(await abortable(
+                  config.verifyWorkerEffects(
+                    Object.freeze({ ...entry }),
+                    signal,
+                  ),
+                  signal,
+                ).catch(() => {
+                  if (!call.signal.aborted) report("DEPENDENCY_FAILURE");
+                  return false;
+                }))
+              )
+                throw new BusinessError("BUSY");
+              verified.push(
+                writeExecution(scope, { ...entry, sideEffectsVerified: true }),
+              );
+            }
+          }
+        }
         const draft = await host.draft(base.root);
         try {
           const inputsByPosition = frozen(
             record(inputs) ? inputs["sources"] : inputs,
           );
-          for (const cid of new Set(inputsByPosition.map((item) => item.cid)))
-            await host.importSource(cid, draft.client);
+          for (const cid of new Set(inputsByPosition.map((item) => item.cid))) {
+            if (
+              run?.draft &&
+              request.method === "task.stage.submission.propose"
+            ) {
+              const source = await run.draft.client.downloadCar({
+                target: { root: cid, path: "/" },
+              });
+              try {
+                if (
+                  source.rootCid !== cid ||
+                  source.nodeCid !== cid ||
+                  (await draft.client.uploadCar(source.stream)).cid !== cid
+                )
+                  throw new BusinessError("UNAVAILABLE");
+              } finally {
+                source.stream.destroy();
+              }
+            } else await host.importSource(cid, draft.client);
+          }
           if (request.method === "squad.create") {
             if (base.root) throw new BusinessError("STALE");
             const generation = uuidV7();
@@ -1325,6 +2004,9 @@ export async function managedPublication(
             throw new BusinessError("STALE");
           return {
             ...plan,
+            ...(verified.length
+              ? { facts: [...(plan.facts ?? []), ...verified] }
+              : {}),
             ...(receipt
               ? {
                   facts: [
@@ -1378,15 +2060,60 @@ export async function managedPublication(
         bundleCid: root,
       };
     };
+    if (worker && app) {
+      for (const scope of journal.scopes()) {
+        if (journal.blocked(scope)) continue;
+        const { root, generation } = journal.checkpoint(scope);
+        if (!root || !generation) continue;
+        const interrupted = activeExecutions(scope, generation).filter(
+          (entry) =>
+            entry.kind === "worker" &&
+            entry.isolated &&
+            entry.andonRev === undefined &&
+            entry.result.kind === "error" &&
+            entry.result.code === "EXECUTION_RECEIPT_MISSING",
+        );
+        if (!interrupted.length) continue;
+        const targets = await app.workerTargets(host.reader(root));
+        for (const entry of interrupted) {
+          const saved = journal.fact(
+            "sessions",
+            scope,
+            workerBasisKey(entry.id),
+          )?.value;
+          if (!record(saved)) continue;
+          const target = targets.find(
+            (target) =>
+              target.taskId === entry.taskId &&
+              target.stageId === entry.stageId &&
+              target.role === entry.role &&
+              saved["basis"] === checkerFingerprint(target),
+          );
+          if (target)
+            await settleWorker(
+              scope,
+              entry.id,
+              target,
+              "EXECUTION_RECEIPT_MISSING",
+              false,
+              !!entry.launch,
+              true,
+            );
+        }
+      }
+    }
     const stopRunner = async () => {
       stoppingRunner = true;
       for (const check of checks.values()) check.cancel.abort();
+      for (const run of workers.values()) run.cancel.abort();
       await runner?.stop();
       await Promise.all([...checks.values()].map(({ done }) => done));
+      await Promise.all([...workers.values()].map(({ done }) => done));
     };
     return {
       driver,
       application: app?.application,
+      workerTools,
       launchDirectory,
       startRunner: () => runner?.start(journal.scopes()),
       stopRunner,
@@ -1435,7 +2162,14 @@ export async function managedPublication(
                 !(await app.checkCurrent(host.reader(base.root), check.target))
               )
                 throw new BusinessError("STALE");
-            } else await app.verifyDispatch(host.reader(base.root), prior);
+            } else {
+              const run = workers.get(id);
+              if (run) {
+                run.cancel.signal.throwIfAborted();
+                if (!(await workerTargetCurrent(base.root, run)))
+                  throw new BusinessError("STALE");
+              } else await app.verifyDispatch(host.reader(base.root), prior);
+            }
             return {
               candidate: base.root,
               generation,
