@@ -33,7 +33,7 @@ export const resolveBinding = (
   role: Binding | null,
   fallback: Binding | null,
 ) => role ?? fallback ?? fail("BINDING_MISSING");
-type Key = Pick<Params<"policy.put">, "squadId" | "generation"> & {
+type Key = Pick<Params<"squad.setName">, "squadId" | "generation"> & {
   taskId: string;
   roleId: string;
 };
