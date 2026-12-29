@@ -33,10 +33,16 @@ export function protocolError(
   return checked.value;
 }
 
+export type StaleDetails =
+  | { reason: string; generation: string; rev: number }
+  | { reason: string; generation: string; bundleCid: string }
+  | { reason: string; version: number };
+
 export class BusinessError extends Error {
   constructor(
     readonly code: ErrorCode,
     readonly index?: number,
+    readonly stale?: StaleDetails,
   ) {
     super(code);
   }
@@ -60,7 +66,7 @@ export function withinLimits(request: Request) {
 }
 
 export function businessError(request: Request, error: BusinessError) {
-  const { code, index } = error;
+  const { code, index, stale } = error;
   return {
     jsonrpc: "2.0",
     id: request.id,
@@ -70,7 +76,7 @@ export function businessError(request: Request, error: BusinessError) {
       data: {
         code,
         message: code,
-        details: index === undefined ? {} : { index, code },
+        details: index === undefined ? (stale ?? {}) : { index, code },
       },
     },
   };

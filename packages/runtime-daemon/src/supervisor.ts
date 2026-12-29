@@ -79,6 +79,7 @@ type Entry = {
   opening: Promise<SquadInstance>;
   lifetime: AbortController;
   pending: number;
+  ready?: boolean;
   stopping?: Promise<void>;
   idle?: NodeJS.Timeout;
 };
@@ -115,6 +116,11 @@ export class SquadRouter {
       (this.#failures.get(squadId)?.until ?? 0) <= this.now() &&
       !this.#entries.get(squadId)?.lifetime.signal.aborted
     );
+  }
+
+  loaded(squadId: string) {
+    const entry = this.#entries.get(squadId);
+    return entry?.ready === true && !entry.lifetime.signal.aborted;
   }
 
   async #close(squadId: string, entry: Entry, unexpected: boolean) {
@@ -181,7 +187,10 @@ export class SquadRouter {
       };
       void opening.then((instance) => {
         if (instance.lifetime.aborted) fail();
-        else instance.lifetime.addEventListener("abort", fail, { once: true });
+        else {
+          created.ready = true;
+          instance.lifetime.addEventListener("abort", fail, { once: true });
+        }
       }, fail);
     }
     if (entry.lifetime.signal.aborted) throw new BusinessError("UNAVAILABLE");

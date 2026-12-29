@@ -2,16 +2,26 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import fs from "node:fs";
+import {
+  access,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import wabtFactory from "wabt";
 import { startCheck } from "../dist/checker.js";
 import { startDaemon } from "../packages/runtime-daemon/dist/index.js";
+import { createClient } from "../packages/runtime-client/dist/index.js";
 import { uuidV7 } from "../packages/runtime-daemon/dist/gateway.js";
 import { restoreIndexes } from "../packages/runtime-daemon/dist/derived-index.js";
 import { acquireHome } from "../packages/runtime-daemon/dist/home.js";
@@ -62,6 +72,59 @@ const factories = {
   createHost: (stateDir) => new L1Host({ stateDir, ...options }),
   createClient: (stateDir) => new L1IpcClient({ stateDir }),
 };
+const all = { limit: 20, cursor: null };
+const latest = { kind: "latest" };
+
+async function roleSource(host, roleId, title = roleId) {
+  const path = `/fixture-role/${randomUUID()}`;
+  const files = [
+    ["prompt.md", title],
+    [
+      "asset.json",
+      JSON.stringify({
+        key: `role:${roleId}`,
+        id: roleId,
+        title,
+        kind: "role",
+        description: "",
+        promptPath: "prompt.md",
+        skills: [],
+        files: [{ path: "prompt.md", size: Buffer.byteLength(title) }],
+      }),
+    ],
+  ];
+  const changes = [];
+  for (const [file, text] of files) {
+    const { cid } = await host.uploadFile(Buffer.from(text));
+    changes.push({
+      path: `${path}/${file}`,
+      kind: "bind",
+      expect: { kind: "absent" },
+      cid,
+    });
+  }
+  await host.content.commit({ expectedHead: null, changes });
+  const { cid } = await host.content.inspect({ target: { root: null, path } });
+  return { kind: "cid", cid };
+}
+
+async function fixedCore(host, squadId) {
+  const { cid } = await host.content.inspect({
+    target: { root: null, path: `/homes/${homeId}/squads/${squadId}` },
+  });
+  return {
+    cid,
+    core: new SilvermoonCore({
+      root: {
+        ...host,
+        content: {
+          ...host.content,
+          snapshot: async () => ({ headCid: cid, cursor: "" }),
+        },
+      },
+    }),
+  };
+}
 
 async function checkRestrictedChecker() {
   const wabt = await wabtFactory();
@@ -128,6 +191,51 @@ async function fixture(fn) {
   }
 }
 
+async function observeCallerFiles(mock, caller, run) {
+  const calls = [];
+  const restore = [];
+  const methods = [
+    "access",
+    "exists",
+    "lstat",
+    "mkdir",
+    "open",
+    "opendir",
+    "readFile",
+    "readdir",
+    "readlink",
+    "realpath",
+    "stat",
+    "statfs",
+    "writeFile",
+    "createReadStream",
+    "createWriteStream",
+  ];
+  try {
+    for (const [api, names] of [
+      [fs, methods.flatMap((name) => [name, `${name}Sync`])],
+      [fs.promises, methods],
+    ]) {
+      for (const name of names) {
+        const original = api[name];
+        if (typeof original !== "function") continue;
+        const spy = mock.method(api, name, function (path, ...args) {
+          const value = path instanceof URL ? fileURLToPath(path) : path;
+          if (String(value).includes(caller)) calls.push(name);
+          return original.call(this, path, ...args);
+        });
+        Object.assign(spy, original);
+        restore.push(() => spy.mock.restore());
+      }
+    }
+    syncBuiltinESMExports();
+    return await run(calls);
+  } finally {
+    for (const undo of restore.reverse()) undo();
+    syncBuiltinESMExports();
+  }
+}
+
 function rpc(socketPath, token, method, params, id = uuidV7()) {
   return new Promise((resolve, reject) => {
     const req = request(
@@ -167,6 +275,2629 @@ function rpc(socketPath, token, method, params, id = uuidV7()) {
   });
 }
 
+async function mcp(base, actor, token) {
+  const url = `${base}/mcp/${actor}`;
+  const headers = {
+    authorization: `Bearer ${token}`,
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+  };
+  const post = (body) =>
+    new Promise((resolve, reject) => {
+      const req = request(
+        url,
+        { method: "POST", headers, agent: false },
+        async (res) => {
+          try {
+            let text = "";
+            for await (const chunk of res) text += String(chunk);
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              json: () => JSON.parse(text),
+            });
+          } catch (error) {
+            reject(error);
+          }
+        },
+      );
+      req.on("error", reject);
+      req.end(JSON.stringify(body));
+    });
+  const send = (method, params = {}) =>
+    post({ jsonrpc: "2.0", id: 1, method, params });
+  const init = await send("initialize", {
+    protocolVersion: "2025-11-25",
+    capabilities: {},
+    clientInfo: { name: "application-fixture", version: "1" },
+  });
+  assert.equal(init.status, 200);
+  const sessionId = init.headers["mcp-session-id"];
+  assert.ok(sessionId);
+  await init.json();
+  headers["mcp-session-id"] = sessionId;
+  headers["mcp-protocol-version"] = "2025-11-25";
+  const ready = await post({
+    jsonrpc: "2.0",
+    method: "notifications/initialized",
+  });
+  assert.equal(ready.status, 202);
+  return async (method, params) => (await send(method, params)).json();
+}
+
+function channel(socketPath, token, path, accept, method, params) {
+  return new Promise((resolve, reject) => {
+    const req = request(
+      {
+        socketPath,
+        path,
+        method: "POST",
+        agent: false,
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept,
+          "content-type": "application/json",
+        },
+      },
+      resolve,
+    );
+    req.on("error", reject);
+    req.setTimeout(20_000, () =>
+      req.destroy(new Error("channel fixture timed out")),
+    );
+    req.end(JSON.stringify({ jsonrpc: "2.0", id: uuidV7(), method, params }));
+  });
+}
+
+async function* versionEvents(response) {
+  let pending = "";
+  for await (const chunk of response) {
+    pending += String(chunk);
+    for (let end; (end = pending.indexOf("\n\n")) >= 0;) {
+      const frame = pending.slice(0, end);
+      pending = pending.slice(end + 2);
+      if (frame.startsWith(":")) continue;
+      const [event, data] = frame.split("\n");
+      yield { event: event.slice(7), data: JSON.parse(data.slice(6)) };
+    }
+  }
+}
+
+test("application uses real Core for positional batch reads and atomic failures", async () => {
+  await fixture(async (home, stateDir) => {
+    const daemon = await startDaemon({
+      home,
+      publication: {
+        homeId,
+        initialize: true,
+        host: factories,
+        core: { abiVersion, SilvermoonCore },
+      },
+      recover: async () => {},
+      stopExecutions: async () => {},
+      report,
+    });
+    try {
+      const issue = (squadIds) =>
+        daemon.grants.issue({
+          actor: "Assistant",
+          principalId: "application-fixture",
+          squadIds,
+          methods: [
+            "squad.create",
+            "squad.get",
+            "squad.setName",
+            "squad.setDescription",
+            "batch",
+            "bulletin.list",
+            "bulletin.post",
+            "bulletin.remove",
+            "runtime.status",
+            "runtime.subscribe",
+            "policy.put",
+          ],
+          expiresAt: Date.now() + 60_000,
+        }).token;
+      const created = await rpc(
+        daemon.addresses.ipc,
+        issue([]),
+        "squad.create",
+        {
+          name: "before",
+          description: "",
+        },
+      );
+      assert.ok(created.result, JSON.stringify(created));
+      const {
+        generation,
+        value: { id: squadId },
+      } = created.result;
+      const token = issue([squadId]);
+      const request = (method, params) =>
+        rpc(daemon.addresses.ipc, token, method, { squadId, ...params });
+      assert.ok(
+        (
+          await request("policy.put", {
+            expectedVersion: 0,
+            concurrency: 2,
+            defaultBinding: null,
+            roleBindings: {},
+          })
+        ).result,
+      );
+      const status = await request("runtime.status", { scope: [] });
+      assert.equal(status.result.concurrencyLimit, 2);
+      assert.equal(status.result.version.executionRev, 1);
+      assert.equal(status.result.version.runtimeId, daemon.addresses.bootId);
+      const mode = { kind: "write", generation };
+      const rename = { method: "squad.setName", params: { name: "after" } };
+      const read = { method: "squad.get", params: {} };
+      const mixed = await request("batch", {
+        mode,
+        operations: [
+          read,
+          rename,
+          {
+            method: "squad.setDescription",
+            params: { description: "Core description" },
+          },
+          read,
+        ],
+      });
+      assert.ok(mixed.result, JSON.stringify(mixed));
+      assert.equal(mixed.result.results[0].name, "before");
+      assert.equal(mixed.result.results[1], null);
+      assert.equal(mixed.result.results[2], null);
+      assert.equal(mixed.result.results[3].name, "after");
+      assert.equal(mixed.result.results[3].description, "Core description");
+      const rejected = await request("batch", {
+        mode,
+        operations: [
+          { ...rename, params: { name: "must not publish" } },
+          { method: "bulletin.remove", params: { bulletinId: "bul-999" } },
+        ],
+      });
+      assert.equal(rejected.error?.data?.code, "NOT_FOUND");
+      assert.equal(rejected.error?.data?.details?.index, 1);
+      const after = await request("squad.get", {});
+      assert.equal(after.result.name, "after");
+      assert.equal(after.result.rev, mixed.result.rev);
+      const expired = await rpc(
+        daemon.addresses.ipc,
+        token,
+        "squad.setName",
+        { squadId, generation, name: "expired" },
+        uuidV7(Date.now() - 172_800_000),
+      );
+      assert.equal(expired.error.data.code, "REQUEST_EXPIRED");
+      const staleId = uuidV7();
+      const stalePolicy = () =>
+        rpc(
+          daemon.addresses.ipc,
+          token,
+          "policy.put",
+          {
+            squadId,
+            expectedVersion: 0,
+            concurrency: 3,
+            defaultBinding: null,
+            roleBindings: {},
+          },
+          staleId,
+        );
+      const stale = await stalePolicy();
+      assert.deepEqual(stale.error.data.details, {
+        version: 1,
+        reason: "policy-version",
+      });
+      assert.deepEqual(await stalePolicy(), stale);
+      for (const text of ["first", "second"])
+        assert.ok(
+          (await request("bulletin.post", { generation, text })).result,
+        );
+      const list = (cursor) =>
+        request("bulletin.list", { page: { limit: 1, cursor } });
+      const first = (await list(null)).result.value;
+      assert.equal(first.items[0].text, "first");
+      assert.equal(
+        (await list(first.next)).result.value.items[0].text,
+        "second",
+      );
+      const anotherPrincipal = daemon.grants.issue({
+        actor: "Assistant",
+        principalId: "another-reader",
+        squadIds: [squadId],
+        methods: ["bulletin.list"],
+        expiresAt: Date.now() + 60_000,
+      }).token;
+      assert.equal(
+        (
+          await rpc(daemon.addresses.ipc, anotherPrincipal, "bulletin.list", {
+            squadId,
+            page: { limit: 1, cursor: first.next },
+          })
+        ).error.data.code,
+        "CURSOR_STALE",
+      );
+      const truncated = await request("batch", {
+        mode,
+        operations: [
+          { ...rename, params: { name: "must not survive pagination" } },
+          {
+            method: "bulletin.list",
+            params: { page: { limit: 1, cursor: null } },
+          },
+        ],
+      });
+      assert.deepEqual(truncated.error.data.details, {
+        index: 1,
+        code: "INVALID_ARGUMENT",
+      });
+      assert.equal((await request("squad.get", {})).result.name, "after");
+      assert.ok(
+        (await request("squad.setName", { generation, name: "cursor update" }))
+          .result,
+      );
+      assert.equal((await list(first.next)).error.data.code, "CURSOR_STALE");
+      const snapshot = (await request("runtime.status", { scope: [] })).result
+        .version;
+      const open = () =>
+        channel(
+          daemon.addresses.ipc,
+          token,
+          "/events",
+          "text/event-stream",
+          "runtime.subscribe",
+          { squadId },
+        );
+      const stream = await open();
+      assert.equal(stream.statusCode, 200);
+      const events = versionEvents(stream);
+      try {
+        assert.deepEqual((await events.next()).value, {
+          event: "bundle",
+          data: { cid: snapshot.bundleCid },
+        });
+        assert.deepEqual((await events.next()).value, {
+          event: "runtime",
+          data: { runtimeId: snapshot.runtimeId, rev: 1 },
+        });
+        assert.ok(
+          (
+            await request("policy.put", {
+              expectedVersion: 1,
+              concurrency: 3,
+              defaultBinding: null,
+              roleBindings: {},
+            })
+          ).result,
+        );
+        assert.deepEqual((await events.next()).value, {
+          event: "runtime",
+          data: { runtimeId: snapshot.runtimeId, rev: 2 },
+        });
+        assert.ok(
+          (
+            await request("squad.setName", {
+              generation,
+              name: "subscriber update",
+            })
+          ).result,
+        );
+        const latest = (await request("runtime.status", { scope: [] })).result
+          .version;
+        assert.notEqual(latest.bundleCid, snapshot.bundleCid);
+        assert.deepEqual((await events.next()).value, {
+          event: "bundle",
+          data: { cid: latest.bundleCid },
+        });
+      } finally {
+        stream.destroy();
+        await events.return();
+      }
+      const reconnect = await open();
+      const latest = versionEvents(reconnect);
+      try {
+        assert.equal((await latest.next()).value.event, "bundle");
+        assert.deepEqual((await latest.next()).value, {
+          event: "runtime",
+          data: { runtimeId: snapshot.runtimeId, rev: 2 },
+        });
+      } finally {
+        reconnect.destroy();
+        await latest.return();
+      }
+      const observer = daemon.grants.issue({
+        actor: "Observer",
+        principalId: "subscription-observer",
+        squadIds: [squadId],
+        methods: ["runtime.subscribe", "runtime.status"],
+        expiresAt: Date.now() + 60_000,
+      });
+      const subscribe = () =>
+        channel(
+          daemon.addresses.ipc,
+          observer.token,
+          "/events",
+          "text/event-stream",
+          "runtime.subscribe",
+          { squadId },
+        );
+      const observed = await subscribe();
+      const updates = versionEvents(observed);
+      try {
+        assert.equal(observed.statusCode, 200);
+        assert.equal((await updates.next()).value.event, "bundle");
+        assert.equal((await updates.next()).value.event, "runtime");
+        daemon.grants.revoke(observer.grant.id);
+        assert.ok(
+          (await request("squad.setName", { generation, name: "after revoke" }))
+            .result,
+        );
+        const closed = await updates.next().catch((error) => {
+          assert.equal(error.code, "ECONNRESET");
+          return { done: true };
+        });
+        assert.equal(closed.done, true);
+        const denied = await subscribe();
+        try {
+          assert.equal(denied.statusCode, 401);
+        } finally {
+          denied.destroy();
+        }
+      } finally {
+        observed.destroy();
+        await updates.return();
+      }
+      const external = await open();
+      const externalEvents = versionEvents(external);
+      try {
+        const head = await externalEvents.next();
+        assert.equal(head.value.event, "bundle");
+        assert.equal((await externalEvents.next()).value.event, "runtime");
+        const host = factories.createClient(stateDir).localContent.private;
+        const path = `/homes/${homeId}/squads/${squadId}`;
+        const second = await rpc(
+          daemon.addresses.ipc,
+          issue([]),
+          "squad.create",
+          { name: "Separate squad", description: "" },
+        );
+        assert.ok(second.result, JSON.stringify(second));
+        const other = second.result.value.id;
+        const otherPath = `/homes/${homeId}/squads/${other}`;
+        const otherRoot = async () =>
+          (
+            await host.content.inspect({
+              target: { root: null, path: otherPath },
+            })
+          ).cid;
+        const original = await otherRoot();
+        const renamed = await rpc(
+          daemon.addresses.ipc,
+          issue([other]),
+          "squad.setName",
+          {
+            squadId: other,
+            generation: second.result.generation,
+            name: "Other version",
+          },
+        );
+        assert.ok(renamed.result, JSON.stringify(renamed));
+        await host.content.commit({
+          expectedHead: null,
+          changes: [
+            {
+              path: otherPath,
+              kind: "bind",
+              expect: { kind: "equal", cid: await otherRoot() },
+              cid: original,
+            },
+          ],
+        });
+        const fence = await request("policy.put", {
+          expectedVersion: 2,
+          concurrency: 4,
+          defaultBinding: null,
+          roleBindings: {},
+        });
+        assert.ok(fence.result, JSON.stringify(fence));
+        assert.deepEqual((await externalEvents.next()).value, {
+          event: "runtime",
+          data: { runtimeId: daemon.addresses.bootId, rev: 3 },
+        });
+        await host.content.commit({
+          expectedHead: null,
+          changes: [
+            {
+              path,
+              kind: "bind",
+              expect: { kind: "equal", cid: head.value.data.cid },
+              cid: snapshot.bundleCid,
+            },
+          ],
+        });
+        assert.deepEqual((await externalEvents.next()).value, {
+          event: "bundle",
+          data: { cid: snapshot.bundleCid },
+        });
+      } finally {
+        external.destroy();
+        await externalEvents.return();
+      }
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+test("application scopes diagnostics and lists loaded squads without loading others", async () => {
+  await fixture(async (home) => {
+    const daemon = await startDaemon({
+      home,
+      squadModule: fileURLToPath(
+        new URL(
+          "../packages/runtime-daemon/test/fixtures/squad.mjs",
+          import.meta.url,
+        ),
+      ),
+      publication: {
+        homeId,
+        initialize: true,
+        host: factories,
+        core: { abiVersion, SilvermoonCore },
+        validatePolicy: () => true,
+      },
+      recover: async () => {},
+      stopExecutions: async () => {},
+      report,
+    });
+    try {
+      const issue = (squadIds, actor = "Assistant", taskIds) =>
+        daemon.grants.issue({
+          actor,
+          squadIds,
+          taskIds,
+          principalId: actor.toLowerCase(),
+          methods: [
+            "squad.create",
+            "squad.list",
+            "task.create",
+            "runtime.status",
+            "execution.get",
+            "policy.put",
+            "policy.get",
+            "runtime.subscribe",
+          ],
+          expiresAt: Date.now() + 120_000,
+        }).token;
+      const send = async (token, method, params) => {
+        const reply = await rpc(daemon.addresses.ipc, token, method, params);
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const creator = issue([]);
+      const first = await send(creator, "squad.create", {
+        name: "Loaded",
+        description: "",
+      });
+      const second = await send(creator, "squad.create", {
+        name: "Unloaded",
+        description: "",
+      });
+      const squadId = first.value.id;
+      const generation = first.generation;
+      const other = second.value.id;
+      const token = issue([squadId, other]);
+      const squads = async (grant = token) =>
+        Object.fromEntries(
+          (await send(grant, "squad.list", { page: all })).items.map(
+            ({ id, runtimeStatus }) => [id, runtimeStatus],
+          ),
+        );
+      assert.deepEqual(await squads(), {
+        [squadId]: "unloaded",
+        [other]: "unloaded",
+      });
+      const loaded = await channel(
+        daemon.addresses.ipc,
+        token,
+        "/events",
+        "text/event-stream",
+        "runtime.subscribe",
+        { squadId },
+      );
+      assert.equal(loaded.statusCode, 200);
+      const initial = versionEvents(loaded);
+      assert.equal((await initial.next()).value.event, "bundle");
+      loaded.destroy();
+      await initial.return();
+      const stageId = "build";
+      for (const taskId of ["a", "b"]) {
+        await send(token, "task.create", {
+          squadId,
+          generation,
+          identity: { kind: "specified", taskId },
+          title: taskId,
+          description: "",
+          priority: "normal",
+          workspace: "",
+          plan: {
+            kind: "inline",
+            stages: [
+              {
+                stageId,
+                proposer: "dev",
+                contract: { text: "Build", attachments: [] },
+                gates: [],
+              },
+            ],
+          },
+          activate: true,
+        });
+      }
+      const bad = { kind: "error", code: "CHECK_EXIT" };
+      for (const [label, result] of [
+        ["pass", { kind: "check", outcome: "pass" }],
+        ["fail", { kind: "check", outcome: "fail" }],
+        ["error", bad],
+      ]) {
+        const id = `check-${label}`;
+        const live = label === "error";
+        await daemon.recordExecution(squadId, {
+          id,
+          generation,
+          taskId: "b",
+          stageId,
+          kind: "check",
+          status: live ? "cancelling" : "finished",
+          startedAt: Date.now(),
+          finishedAt: live ? null : Date.now(),
+          result,
+          diagnostics: [],
+        });
+        assert.deepEqual(
+          (await send(token, "execution.get", { squadId, executionId: id }))
+            .result,
+          result,
+        );
+      }
+      const status = (grant, taskId) =>
+        send(grant, "runtime.status", {
+          squadId,
+          scope: taskId ? [{ field: "taskId", value: taskId }] : [],
+        });
+      const observerA = issue([squadId, other], "Observer", {
+        [squadId]: ["a"],
+      });
+      const observerB = issue([squadId], "Observer", { [squadId]: ["b"] });
+      for (const value of [await status(token, "a"), await status(observerA)]) {
+        assert.equal(value.squadStatus, "blocked");
+        assert.equal(value.activeExecutions, 0);
+      }
+      assert.equal((await status(token, "missing")).squadStatus, "idle");
+      for (const value of [await status(token, "b"), await status(observerB)]) {
+        assert.equal(value.squadStatus, "degraded");
+        assert.equal(value.activeExecutions, 1);
+      }
+      assert.deepEqual(await squads(), {
+        [squadId]: "degraded",
+        [other]: "unloaded",
+      });
+      assert.deepEqual(await squads(observerA), {
+        [squadId]: "blocked",
+        [other]: "unloaded",
+      });
+      const defaultBinding = {
+        adapter: "fixture",
+        model: "default",
+        options: {},
+      };
+      const roleBindings = {
+        dev: {
+          ...defaultBinding,
+          model: "specific",
+          options: { enabled: true },
+        },
+      };
+      const configured = await send(token, "policy.put", {
+        squadId,
+        expectedVersion: 0,
+        concurrency: 2,
+        defaultBinding,
+        roleBindings,
+      });
+      assert.deepEqual(configured, {
+        version: 1,
+        concurrency: 2,
+        defaultBinding,
+        roleBindings,
+      });
+      const replaced = await send(token, "policy.put", {
+        squadId,
+        expectedVersion: 1,
+        concurrency: 1,
+        defaultBinding,
+        roleBindings: {},
+      });
+      assert.deepEqual(await send(token, "policy.get", { squadId }), replaced);
+      assert.deepEqual(replaced.roleBindings, {});
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+test("application moves Wiki subtrees and typed tags in one published root", async ({
+  mock,
+}) => {
+  await fixture(async (home, stateDir) => {
+    let allowedCid;
+    let authorizations = 0;
+    let drafts = 0;
+    let migrationFault = false;
+    let interrupted = false;
+    let revokeAtPin = false;
+    let allowed = true;
+    const imported = [];
+    const daemon = await startDaemon({
+      home,
+      publication: {
+        homeId,
+        initialize: true,
+        host: {
+          ...factories,
+          createClient(dir) {
+            const ipc = factories.createClient(dir);
+            const route = ipc.localContent.private;
+            const download = route.downloadCar;
+            route.downloadCar = async (input) => {
+              imported.push(input.target.root);
+              return download(input);
+            };
+            const publish = route.content.commit;
+            route.content.commit = async (input) => {
+              const answer = await publish(input);
+              if (
+                revokeAtPin &&
+                input.changes.some(
+                  ({ path, kind }) =>
+                    kind === "bind" && path.includes("/pins/"),
+                )
+              )
+                allowed = false;
+              return answer;
+            };
+            const create = route.createTemporaryRoot;
+            route.createTemporaryRoot = async (input) => {
+              drafts++;
+              const capability = await create(input);
+              const commit = capability.client.content.commit;
+              const upload = capability.client.uploadFile;
+              let migratedTags = 0;
+              capability.client.uploadFile = async (body) => {
+                if (migrationFault === "tag" && ++migratedTags === 2) {
+                  interrupted = true;
+                  throw new Error("failed while staging migrated Wiki tags");
+                }
+                return upload(body);
+              };
+              capability.client.content.commit = async (request) => {
+                if (
+                  migrationFault === "ack" &&
+                  request.changes.some(({ path }) => path === "/wiki/c/d")
+                ) {
+                  assert.ok(
+                    request.changes.some(({ path }) => path === "/wiki/a/b"),
+                  );
+                  assert.ok(
+                    request.changes.some(
+                      ({ path }) => path === "/tags/count.json",
+                    ),
+                  );
+                  await commit(request);
+                  interrupted = true;
+                  throw new Error(
+                    "temporary Wiki/Tag commit acknowledgement lost",
+                  );
+                }
+                return commit(request);
+              };
+              return capability;
+            };
+            return ipc;
+          },
+        },
+        core: { abiVersion, SilvermoonCore },
+        authorizeSource: (_call, source, fixed) => {
+          if (!fixed) authorizations++;
+          return (
+            allowed &&
+            (source.kind === "cid"
+              ? source.cid === allowedCid
+              : ["/fixture-readable", "/fixture-missing"].includes(
+                  source.path,
+                ) &&
+                (!fixed || fixed.cid === allowedCid))
+          );
+        },
+      },
+      recover: async () => {},
+      stopExecutions: async () => {},
+      report,
+    });
+    try {
+      const host = factories.createClient(stateDir).localContent.private;
+      const { cid } = await host.uploadFile(Buffer.from("document"));
+      allowedCid = cid;
+      const sourcePath = "/fixture-readable";
+      await host.content.commit({
+        expectedHead: null,
+        changes: [
+          { path: sourcePath, kind: "bind", expect: { kind: "absent" }, cid },
+        ],
+      });
+      const issue = (squadIds) =>
+        daemon.grants.issue({
+          actor: "Assistant",
+          principalId: "wiki-fixture",
+          squadIds,
+          methods: [
+            "squad.create",
+            "squad.get",
+            "batch",
+            "wiki.put",
+            "wiki.list",
+            "wiki.move",
+            "wiki.remove",
+            "tag.create",
+            "tag.set",
+            "tag.unset",
+            "tag.get",
+            "tag.update",
+            "task.create",
+            "task.setWorkspace",
+          ],
+          expiresAt: Date.now() + 60_000,
+        }).token;
+      const created = await rpc(
+        daemon.addresses.ipc,
+        issue([]),
+        "squad.create",
+        { name: "wiki", description: "" },
+      );
+      assert.ok(created.result, JSON.stringify(created));
+      const {
+        generation,
+        value: { id: squadId },
+      } = created.result;
+      const token = issue([squadId]);
+      const request = async (method, params) => {
+        const reply = await rpc(daemon.addresses.ipc, token, method, {
+          squadId,
+          ...params,
+        });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const writeId = uuidV7();
+      const put = () =>
+        rpc(
+          daemon.addresses.ipc,
+          token,
+          "wiki.put",
+          {
+            squadId,
+            generation,
+            path: "a/b/doc",
+            source: { kind: "ipab", path: sourcePath },
+            expectedRef: null,
+          },
+          writeId,
+        );
+      const published = await put();
+      assert.ok(published.result, JSON.stringify(published));
+      const { cid: newer } = await host.uploadFile(
+        Buffer.from("replacement source"),
+      );
+      const beforeDenied = imported.length;
+      const deniedSource = await rpc(daemon.addresses.ipc, token, "wiki.put", {
+        squadId,
+        generation,
+        path: "denied",
+        expectedRef: null,
+        source: { kind: "cid", cid: newer },
+      });
+      assert.equal(deniedSource.error.data.code, "FORBIDDEN");
+      assert.equal(imported.length, beforeDenied);
+      await host.content.commit({
+        expectedHead: null,
+        changes: [
+          {
+            path: sourcePath,
+            kind: "bind",
+            expect: { kind: "equal", cid },
+            cid: newer,
+          },
+        ],
+      });
+      const sampled = authorizations;
+      assert.deepEqual(await put(), published);
+      assert.equal(authorizations, sampled);
+      await request("wiki.put", {
+        generation,
+        path: "a/bc/doc",
+        source: { kind: "cid", cid },
+        expectedRef: null,
+      });
+      const page = { limit: 20, cursor: null };
+      const listed = await request("wiki.list", {
+        snapshot: { kind: "latest" },
+        path: "",
+        recursive: true,
+        filter: [],
+        page,
+      });
+      const source = listed.value.items.find(({ path }) => path === "a/b");
+      assert.ok(source);
+      const putOp = (path, source) => ({
+        method: "wiki.put",
+        params: { path, source, expectedRef: null },
+      });
+      const batch = (operations) =>
+        rpc(daemon.addresses.ipc, token, "batch", {
+          squadId,
+          mode: { kind: "write", generation },
+          operations,
+        });
+      const write = putOp("not-published", { kind: "cid", cid });
+      const missing = await batch([
+        write,
+        putOp("missing", { kind: "ipab", path: "/fixture-missing" }),
+      ]);
+      assert.deepEqual(missing.error.data.details, {
+        index: 1,
+        code: "NOT_FOUND",
+      });
+      revokeAtPin = true;
+      try {
+        const revoked = await batch([
+          {
+            method: "wiki.list",
+            params: { path: "", recursive: true, filter: [], page },
+          },
+          write,
+        ]);
+        assert.deepEqual(revoked.error.data.details, {
+          index: 1,
+          code: "FORBIDDEN",
+        });
+      } finally {
+        revokeAtPin = false;
+        allowed = true;
+      }
+      assert.deepEqual(
+        await request("wiki.list", {
+          snapshot: latest,
+          path: "",
+          recursive: true,
+          filter: [],
+          page,
+        }),
+        listed,
+      );
+      const target = { kind: "wiki", path: "a/b/doc" };
+      const tags = [
+        ["count", "number", [], 0],
+        ["present", "flag", [], true],
+        ["text", "string", [], ""],
+        ["choice", "enum", ["accepted", "alternative"], "accepted"],
+        ["date", "date", [], "2024-02-29"],
+      ];
+      await request("batch", {
+        mode: { kind: "write", generation },
+        operations: tags.flatMap(([tagId, type, options, value]) => [
+          {
+            method: "tag.create",
+            params: {
+              tagId,
+              type,
+              description: "",
+              options,
+            },
+          },
+          { method: "tag.set", params: { tagId, target, value } },
+        ]),
+      });
+      const tagReads = tags.map(([tagId]) => ({ tagId, filter: [], page }));
+      const readTags = () =>
+        Promise.all(tagReads.map((tag) => request("tag.get", tag)));
+      const before = await readTags();
+      const moveParams = {
+        squadId,
+        generation,
+        fromPath: "a/b",
+        toPath: "c/d",
+        expectedRef: source.ref,
+      };
+      for (const [changes, code] of [
+        [{ toPath: "a/b" }, "INVALID_ARGUMENT"],
+        [{ toPath: "a/b/down" }, "INVALID_ARGUMENT"],
+        [{ toPath: "a/bc" }, "STALE"],
+        [{ toPath: "a/bc/doc/down" }, "INVALID_ARGUMENT"],
+        [{ fromPath: "" }, "INVALID_ARGUMENT"],
+        [
+          {
+            expectedRef: listed.value.items.find(({ path }) => path === "a/bc")
+              .ref,
+          },
+          "STALE",
+        ],
+      ]) {
+        const reply = await rpc(daemon.addresses.ipc, token, "wiki.move", {
+          ...moveParams,
+          ...changes,
+        });
+        assert.ok(
+          reply.error?.data?.code === code ||
+            (code === "INVALID_ARGUMENT" && reply.error?.code === -32602),
+          JSON.stringify(reply),
+        );
+      }
+      assert.deepEqual(await readTags(), before);
+      const move = {
+        mode: { kind: "write", generation },
+        operations: [
+          {
+            method: "wiki.move",
+            params: { fromPath: "a/b", toPath: "c/d", expectedRef: source.ref },
+          },
+          ...tagReads.map((params) => ({ method: "tag.get", params })),
+        ],
+      };
+      for (const fault of ["tag", "ack"]) {
+        migrationFault = fault;
+        interrupted = false;
+        const failed = await rpc(daemon.addresses.ipc, token, "batch", {
+          squadId,
+          ...move,
+        });
+        migrationFault = false;
+        assert.equal(interrupted, true);
+        assert.equal(failed.error.data.code, "UNAVAILABLE");
+        assert.deepEqual(await readTags(), before);
+        assert.deepEqual(
+          (
+            await request("wiki.list", {
+              snapshot: { kind: "latest" },
+              path: "",
+              recursive: true,
+              filter: [],
+              page,
+            })
+          ).value,
+          listed.value,
+        );
+      }
+      const changed = await request("batch", move);
+      for (const [index, tag] of tags.entries())
+        assert.deepEqual(changed.results[index + 1].bindings.items, [
+          { target: { kind: "wiki", path: "c/d/doc" }, value: tag[3] },
+        ]);
+      const after = await request("wiki.list", {
+        snapshot: { kind: "latest" },
+        path: "",
+        recursive: true,
+        filter: [],
+        page,
+      });
+      assert.equal(after.bundleCid, changed.bundleCid);
+      assert.ok(after.value.items.some(({ path }) => path === "a/bc/doc"));
+      assert.ok(after.value.items.some(({ path }) => path === "c/d/doc"));
+      assert.ok(!after.value.items.some(({ path }) => path === "a/b/doc"));
+      const moved = after.value.items.find(({ path }) => path === "c/d");
+      assert.equal(
+        (
+          await host.content.inspect({
+            target: { root: changed.bundleCid, path: "/wiki/c/d/doc" },
+          })
+        ).cid,
+        cid,
+      );
+      await request("wiki.remove", {
+        generation,
+        path: "c/d",
+        expectedRef: moved.ref,
+      });
+      for (const tag of await readTags())
+        assert.deepEqual(tag.value.bindings.items, []);
+      await request("wiki.put", {
+        generation,
+        path: "c/d/doc",
+        source: { kind: "cid", cid },
+        expectedRef: null,
+      });
+      for (const tag of await readTags())
+        assert.deepEqual(tag.value.bindings.items, []);
+      const old = await request("wiki.list", {
+        snapshot: { kind: "fixed", bundleCid: changed.bundleCid },
+        path: "c/d",
+        recursive: true,
+        filter: [],
+        page,
+      });
+      assert.deepEqual(
+        old.value.items.map(({ path }) => path),
+        ["c/d/doc"],
+      );
+      const beforeRead = drafts;
+      const fixed = await request("batch", {
+        mode: {
+          kind: "read",
+          snapshot: { kind: "fixed", bundleCid: changed.bundleCid },
+        },
+        operations: [{ method: "tag.get", params: tagReads[0] }],
+      });
+      assert.deepEqual(fixed.results, [changed.results[1]]);
+      assert.equal(drafts, beforeRead);
+      const unauthorized = await rpc(daemon.addresses.ipc, token, "wiki.put", {
+        squadId,
+        generation,
+        path: "outside",
+        expectedRef: null,
+        source: { kind: "ipab", path: "/fixture/C:/caller/private.txt" },
+      });
+      assert.equal(unauthorized.error.data.code, "INVALID_ARGUMENT");
+      const caller = `caller-${randomUUID()}`;
+      const callerDir = join(home, caller);
+      await fs.promises.mkdir(callerDir);
+      const sentinel = join(callerDir, "sentinel.txt");
+      const payload = randomUUID();
+      await writeFile(sentinel, payload);
+      const workspace = [callerDir, "missing", "..", "new-workspace"].join(sep);
+      const outside = join(callerDir, "new-workspace");
+      assert.equal((await request("squad.get", {})).rev, created.result.rev);
+      const beforeLocal = { authorizations, drafts };
+      await observeCallerFiles(mock, caller, async (calls) => {
+        assert.equal(await readFile(sentinel, "utf8"), payload);
+        assert.equal(fs.statSync(sentinel).isFile(), true);
+        assert.deepEqual(calls.splice(0), ["readFile", "statSync"]);
+        for (const [path, code] of [
+          [sentinel, sep === "\\" ? -32602 : "FORBIDDEN"],
+          [
+            `${callerDir.replaceAll("\\", "/")}/../${caller}/sentinel.txt`,
+            -32602,
+          ],
+        ]) {
+          const reply = await rpc(daemon.addresses.ipc, token, "wiki.put", {
+            squadId,
+            generation,
+            path: "outside",
+            expectedRef: null,
+            source: { kind: "ipab", path },
+          });
+          assert.equal(reply.error?.data?.code ?? reply.error?.code, code);
+          assert.ok(!JSON.stringify(reply).includes(payload));
+        }
+        assert.deepEqual(
+          { authorizations, drafts },
+          {
+            ...beforeLocal,
+            authorizations: beforeLocal.authorizations + (sep === "\\" ? 0 : 1),
+          },
+        );
+        const taskId = "workspace-fixture";
+        await request("task.create", {
+          generation,
+          identity: { kind: "specified", taskId },
+          title: "Caller workspace",
+          description: "",
+          priority: "normal",
+          workspace,
+          plan: { kind: "none" },
+          activate: false,
+        });
+        const readWorkspace = async () => {
+          const { core } = await fixedCore(host, squadId);
+          return (await core.query({ type: "task.get", taskId })).workspace;
+        };
+        assert.equal(await readWorkspace(), workspace);
+        await request("task.setWorkspace", {
+          generation,
+          taskId,
+          workspace: outside,
+        });
+        assert.equal(await readWorkspace(), outside);
+        assert.deepEqual(calls, []);
+      });
+      await assert.rejects(access(outside), { code: "ENOENT" });
+      const beforeMixedRev = (await request("squad.get", {})).rev;
+      const beforeMixed = { authorizations, drafts };
+      const mixed = await rpc(daemon.addresses.ipc, token, "batch", {
+        squadId,
+        mode: { kind: "write", generation },
+        operations: [
+          {
+            method: "wiki.put",
+            params: {
+              path: "outside",
+              expectedRef: null,
+              source: { kind: "cid", cid },
+            },
+          },
+          { method: "squad.get", params: {} },
+        ],
+      });
+      assert.ok(mixed.error);
+      assert.deepEqual({ authorizations, drafts }, beforeMixed);
+      assert.equal(
+        (
+          await request("wiki.list", {
+            snapshot: { kind: "latest" },
+            path: "",
+            recursive: true,
+            filter: [],
+            page,
+          })
+        ).value.items.some(({ path }) => path === "outside"),
+        false,
+      );
+      assert.equal((await request("squad.get", {})).rev, beforeMixedRev);
+      const tagged = { kind: "wiki", path: "a/bc/doc" };
+      const roundTrip = await request("batch", {
+        mode: { kind: "write", generation },
+        operations: tags.flatMap(([tagId, , , value]) => [
+          { method: "tag.set", params: { tagId, value, target: tagged } },
+          { method: "tag.get", params: { tagId, filter: [], page } },
+        ]),
+      });
+      for (const [index, tag] of tags.entries())
+        assert.deepEqual(roundTrip.results[index * 2 + 1].bindings.items, [
+          { target: tagged, value: tag[3] },
+        ]);
+      const invalid = await rpc(daemon.addresses.ipc, token, "tag.set", {
+        squadId,
+        generation,
+        tagId: "date",
+        value: "2023-02-29",
+        target: tagged,
+      });
+      assert.equal(invalid.error.data.code, "INVALID_ARGUMENT");
+      const shrink = await rpc(daemon.addresses.ipc, token, "tag.update", {
+        squadId,
+        generation,
+        tagId: "choice",
+        changes: [{ field: "options", value: ["alternative"] }],
+      });
+      assert.equal(shrink.error.data.code, "INVALID_ARGUMENT");
+      const choice = await request("tag.get", {
+        tagId: "choice",
+        filter: [],
+        page,
+      });
+      assert.equal(choice.bundleCid, roundTrip.bundleCid);
+      assert.deepEqual(choice.value.bindings.items, [
+        { target: tagged, value: "accepted" },
+      ]);
+      const unset = { generation, tagId: "choice", target: tagged };
+      const cleared = await request("tag.unset", unset);
+      assert.equal(
+        (await request("tag.unset", unset)).bundleCid,
+        cleared.bundleCid,
+      );
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+test("application imports SDK assets and keeps in-use Checker content after removal", async () => {
+  await fixture(async (home, stateDir) => {
+    const sources = new Set();
+    const daemon = await startDaemon({
+      home,
+      publication: {
+        homeId,
+        initialize: true,
+        host: factories,
+        core: { abiVersion, SilvermoonCore },
+        authorizeSource: (_call, source) =>
+          source.kind === "cid" && sources.has(source.cid),
+      },
+      recover: async () => {},
+      stopExecutions: async () => {},
+      report,
+    });
+    try {
+      const { token } = daemon.grants.issue({
+        actor: "Assistant",
+        principalId: "asset-fixture",
+        squadIds: [],
+        methods: ["squad.create"],
+        expiresAt: Date.now() + 120_000,
+      });
+      const created = await rpc(daemon.addresses.ipc, token, "squad.create", {
+        name: "assets",
+        description: "",
+      });
+      assert.ok(created.result, JSON.stringify(created));
+      const {
+        generation,
+        value: { id: squadId },
+      } = created.result;
+      const scoped = daemon.grants.issue({
+        actor: "Assistant",
+        principalId: "asset-fixture",
+        squadIds: [squadId],
+        methods: [
+          "batch",
+          "role.put",
+          "role.get",
+          "role.remove",
+          "checker.put",
+          "checker.get",
+          "checker.remove",
+          "template.put",
+          "template.get",
+          "template.remove",
+          "task.create",
+          "task.get",
+          "task.activate",
+          "task.close",
+          "task.setTitle",
+          "task.setDescription",
+          "task.setPriority",
+          "task.setWorkspace",
+          "task.directive.post",
+          "task.directive.list",
+          "task.stage.list",
+          "task.stage.insert",
+          "task.stage.setContract",
+          "task.stage.setProposer",
+          "task.stage.reopen",
+          "task.stage.remove",
+          "task.stage.gate.add",
+          "task.stage.gate.remove",
+          "tag.create",
+          "tag.set",
+          "tag.get",
+        ],
+        expiresAt: Date.now() + 120_000,
+      }).token;
+      const client = createClient({
+        transport: {
+          binding: { home: homeId, principal: "asset-fixture", dispatch: null },
+          rpc: ({ method, params, id }) =>
+            rpc(daemon.addresses.ipc, scoped, method, params, id),
+          file: () => {
+            throw new Error("unexpected file request");
+          },
+          subscribe: () => {
+            throw new Error("unexpected subscription");
+          },
+        },
+      });
+      const host = factories.createClient(stateDir).localContent.private;
+      const bytes = Buffer.from("body");
+      const entries = [
+        {
+          key: "role:dev",
+          id: "dev",
+          title: "Developer",
+          kind: "role",
+          description: "",
+          promptPath: "prompt.md",
+          skills: [],
+          files: [{ path: "prompt.md", size: bytes.length }],
+        },
+        {
+          key: "checker:verify",
+          id: "verify",
+          title: "Verifier",
+          kind: "checker",
+          entry: "check.wasm",
+          parameters: [],
+          files: [{ path: "check.wasm", size: bytes.length }],
+        },
+        {
+          key: "template:flow",
+          id: "flow",
+          title: "Workflow",
+          kind: "template",
+          files: [],
+          stages: [
+            {
+              stageId: "build",
+              proposer: "role:dev",
+              contract: { text: "Frozen contract", attachments: [] },
+              gates: [{ kind: "check", checker: "checker:verify", params: {} }],
+            },
+          ],
+        },
+      ];
+      const prepareSource = async ({ entry, files }) => {
+        const path = `/fixture-assets/${randomUUID()}`;
+        const changes = [];
+        for (const [file, body] of [
+          ...files,
+          ["asset.json", Buffer.from(JSON.stringify(entry))],
+        ]) {
+          const { cid } = await host.uploadFile(body);
+          changes.push({
+            path: `${path}/${file}`,
+            kind: "bind",
+            expect: { kind: "absent" },
+            cid,
+          });
+        }
+        await host.content.commit({ expectedHead: null, changes });
+        const { cid } = await host.content.inspect({
+          target: { root: null, path },
+        });
+        sources.add(cid);
+        return { kind: "cid", cid };
+      };
+      const imported = await client.importPreset({
+        target: { kind: "existing", squadId, generation },
+        preset: {
+          manifest: { format: 1, entries },
+          files: entries.flatMap(({ key, files }) =>
+            files.map(({ path }) => ({
+              key,
+              path,
+              kind: "file",
+              read: () => [bytes],
+            })),
+          ),
+        },
+        limits: {
+          maxFiles: 10,
+          maxFileBytes: 1024,
+          maxBytes: 4096,
+          maxOperations: 10,
+          maxRequestBytes: 16384,
+          maxDepth: 8,
+        },
+        prepareSource,
+      });
+      const [oldRole, checkerRef, templateRef] = imported.result.results;
+      const expected = { squadId, generation };
+      await client.call("batch", {
+        squadId,
+        mode: { kind: "write", generation },
+        operations: [
+          {
+            method: "tag.create",
+            params: {
+              tagId: "asset",
+              type: "flag",
+              description: "",
+              options: [],
+            },
+          },
+          ...entries.map(({ kind, id }) => ({
+            method: "tag.set",
+            params: { tagId: "asset", target: { kind, id }, value: true },
+          })),
+        ],
+      });
+      const bindings = async () =>
+        (
+          await client.call("tag.get", {
+            squadId,
+            tagId: "asset",
+            filter: [],
+            page: { limit: 10, cursor: null },
+          })
+        ).value.bindings.items.map(({ target }) => target.kind);
+      const roleBefore = await client.call("role.get", {
+        squadId,
+        snapshot: { kind: "latest" },
+        ref: oldRole,
+        read: { kind: "info" },
+      });
+      assert.equal(roleBefore.value.title, "Developer");
+      const replacement = await prepareSource({
+        entry: { ...entries[0], title: "Updated" },
+        files: new Map([["prompt.md", bytes]]),
+      });
+      const roleAfter = await client.call("role.put", {
+        ...expected,
+        id: "dev",
+        expectedRef: oldRole,
+        source: replacement,
+      });
+      assert.notEqual(roleAfter.value, oldRole);
+      const currentRole = await daemon.resolveRole(
+        squadId,
+        "dev",
+        new AbortController().signal,
+      );
+      assert.equal(currentRole.ref, roleAfter.value);
+      await client.call("checker.remove", {
+        ...expected,
+        id: "verify",
+        expectedRef: checkerRef,
+      });
+      assert.deepEqual(await bindings(), ["role", "template"]);
+      const taskParams = {
+        ...expected,
+        identity: { kind: "auto" },
+        title: "Template instance",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        plan: { kind: "template", ref: templateRef },
+        activate: true,
+      };
+      const intent = uuidV7();
+      const createTask = () =>
+        rpc(daemon.addresses.ipc, scoped, "task.create", taskParams, intent);
+      const started = await createTask();
+      assert.ok(started.result, JSON.stringify(started));
+      assert.deepEqual(await createTask(), started);
+      const task = started.result;
+      const stages = await client.call("task.stage.list", {
+        squadId,
+        taskId: task.value.taskId,
+      });
+      assert.equal(stages.value[0].proposer, "dev");
+      assert.equal(stages.value[0].gates[0].spec.checkerRef, checkerRef);
+      assert.ok(stages.value[0].contractRev > 0);
+      const taskId = task.value.taskId;
+      const stageId = "build";
+      const checker = await prepareSource({
+        entry: entries[1],
+        files: new Map([["check.wasm", bytes]]),
+      });
+      const rebuilt = await client.call("checker.put", {
+        ...expected,
+        id: "verify",
+        expectedRef: null,
+        source: checker,
+      });
+      assert.deepEqual(await bindings(), ["role", "template"]);
+      const attachment = {
+        kind: "cid",
+        cid: (await host.uploadFile(Buffer.from("attachment"))).cid,
+      };
+      sources.add(attachment.cid);
+      const contract = { text: "Replaced contract", attachments: [attachment] };
+      const gate = { kind: "check", checkerRef: rebuilt.value, params: {} };
+      const rejectedTask = async (id, plan, activate) => {
+        await assert.rejects(
+          client.call("task.create", {
+            ...taskParams,
+            identity: { kind: "specified", taskId: id },
+            plan,
+            activate,
+          }),
+        );
+        await assert.rejects(client.call("task.get", { squadId, taskId: id }), {
+          message: "NOT_FOUND",
+        });
+      };
+      await rejectedTask("no-plan", { kind: "none" }, true);
+      await rejectedTask(
+        "cyclic",
+        {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: "dev",
+              contract,
+              gates: [
+                {
+                  kind: "dependency",
+                  taskId: "cyclic",
+                  statuses: ["completed"],
+                },
+              ],
+            },
+          ],
+        },
+        false,
+      );
+      const terminal = { ...expected, taskId: "lifecycle" };
+      await client.call("task.create", {
+        ...taskParams,
+        identity: { kind: "specified", taskId: terminal.taskId },
+        plan: { kind: "none" },
+        activate: false,
+      });
+      const lifecycleStage = { ...terminal, stageId };
+      await client.call("task.stage.insert", {
+        ...lifecycleStage,
+        position: { kind: "start" },
+        proposer: "dev",
+        contract,
+        gates: [gate],
+      });
+      const stageState = async () =>
+        (
+          await client.call("task.stage.list", {
+            squadId,
+            taskId: terminal.taskId,
+          })
+        ).value[0];
+      const originalStage = await stageState();
+      assert.equal(originalStage.gates[0].spec.checkerRef, rebuilt.value);
+      const frozenContract = async () => {
+        const { cid, core } = await fixedCore(host, squadId);
+        const task = await core.query({
+          type: "task.get",
+          taskId: terminal.taskId,
+        });
+        const { contractPath, contractDigest } = task.stages[0];
+        const manifest = await host.downloadFile({
+          target: { root: cid, path: `/${contractPath}/contract.json` },
+        });
+        const body = [];
+        for await (const chunk of manifest.stream) body.push(chunk);
+        const file = await host.content.inspect({
+          target: { root: cid, path: `/${contractPath}/attachments/0` },
+        });
+        return {
+          contractDigest,
+          ...JSON.parse(Buffer.concat(body)),
+          file: file.cid,
+        };
+      };
+      const frozenBefore = await frozenContract();
+      assert.equal(frozenBefore.text, contract.text);
+      assert.deepEqual(frozenBefore.attachments, [attachment.cid]);
+      assert.equal(frozenBefore.file, attachment.cid);
+      await client.call("task.stage.setContract", {
+        ...lifecycleStage,
+        contract: { ...contract, text: "New bytes" },
+      });
+      assert.ok((await stageState()).contractRev > originalStage.contractRev);
+      const frozenAfter = await frozenContract();
+      assert.equal(frozenAfter.text, "New bytes");
+      assert.equal(frozenAfter.file, attachment.cid);
+      assert.notEqual(frozenAfter.contractDigest, frozenBefore.contractDigest);
+      await client.call("task.stage.setProposer", {
+        ...lifecycleStage,
+        proposer: "other-role",
+      });
+      assert.equal((await stageState()).proposer, "other-role");
+      const added = await client.call("task.stage.gate.add", {
+        ...lifecycleStage,
+        gate,
+      });
+      await client.call("task.stage.gate.remove", {
+        ...lifecycleStage,
+        gateId: added.value.gateId,
+      });
+      const directive = await client.call("task.directive.post", {
+        ...terminal,
+        text: "Use the frozen contract",
+      });
+      const directives = await client.call("task.directive.list", {
+        squadId,
+        taskId: terminal.taskId,
+        page: all,
+      });
+      assert.equal(directives.value.items[0].id, directive.value.directiveId);
+      await client.call("task.activate", {
+        ...terminal,
+        plan: { kind: "none" },
+      });
+      await assert.rejects(client.call("task.stage.remove", lifecycleStage), {
+        message: "INVALID_ARGUMENT",
+      });
+      await client.call("task.stage.reopen", {
+        ...lifecycleStage,
+        reason: "repeat",
+      });
+      await client.call("task.close", {
+        ...terminal,
+        resolution: { kind: "obsolete" },
+        reason: "fixture done",
+      });
+      for (const [method, changes] of [
+        ["task.setTitle", { title: "late" }],
+        ["task.setDescription", { description: "late" }],
+        ["task.setPriority", { priority: "high" }],
+        ["task.setWorkspace", { workspace: "C:\\not-accessed" }],
+      ])
+        await assert.rejects(client.call(method, { ...terminal, ...changes }), {
+          message: "INVALID_ARGUMENT",
+        });
+      await client.call("role.remove", {
+        ...expected,
+        id: "dev",
+        expectedRef: roleAfter.value,
+      });
+      assert.deepEqual(await bindings(), ["template"]);
+      await client.call("template.remove", {
+        ...expected,
+        id: "flow",
+        expectedRef: templateRef,
+      });
+      assert.deepEqual(await bindings(), []);
+      await client.call("tag.set", {
+        ...expected,
+        tagId: "asset",
+        target: { kind: "task", id: terminal.taskId },
+        value: true,
+      });
+      assert.deepEqual(await bindings(), ["task"]);
+      await assert.rejects(
+        daemon.resolveRole(squadId, "dev", new AbortController().signal),
+        { code: "NOT_FOUND" },
+      );
+      assert.deepEqual(
+        (
+          await client.call("task.stage.list", {
+            squadId,
+            taskId,
+          })
+        ).value,
+        stages.value,
+      );
+      await client.call("task.create", {
+        ...taskParams,
+        identity: { kind: "specified", taskId: "hidden" },
+        workspace: "C:\\not-accessed",
+        plan: { kind: "none" },
+        activate: false,
+      });
+      const observer = daemon.grants.issue({
+        actor: "Observer",
+        principalId: "scoped-observer",
+        squadIds: [squadId],
+        taskIds: { [squadId]: [task.value.taskId] },
+        methods: ["task.list", "task.get"],
+        expiresAt: Date.now() + 60_000,
+      }).token;
+      const listed = await rpc(daemon.addresses.ipc, observer, "task.list", {
+        squadId,
+        scope: [],
+        filter: [],
+        page: { cursor: null, limit: 1 },
+      });
+      assert.deepEqual(
+        listed.result.value.items.map(({ id }) => id),
+        [task.value.taskId],
+      );
+      assert.equal(listed.result.value.next, null);
+      const denied = await rpc(daemon.addresses.ipc, observer, "task.get", {
+        squadId,
+        taskId: "hidden",
+      });
+      assert.equal(denied.error.data.code, "FORBIDDEN");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
+test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
+  await fixture(async (home, stateDir) => {
+    let deliveryCid;
+    const roleCids = new Set();
+    let officialPath;
+    let publicationBarrier;
+    let coreResolutions = 0;
+    class ObservedCore extends SilvermoonCore {
+      batch(input) {
+        coreResolutions += input.operations.filter(
+          (op) => op.kind === "apply" && op.action.type === "task.resolveAndon",
+        ).length;
+        return super.batch(input);
+      }
+    }
+    const daemon = await startDaemon({
+      home,
+      publication: {
+        homeId,
+        initialize: true,
+        host: {
+          ...factories,
+          createClient(dir) {
+            const ipc = factories.createClient(dir);
+            const route = ipc.localContent.private;
+            const commit = route.content.commit;
+            route.content.commit = async (input) => {
+              const barrier = publicationBarrier;
+              if (
+                barrier &&
+                input.changes.some(({ path }) => path === officialPath)
+              ) {
+                publicationBarrier = undefined;
+                barrier.entered.resolve(true);
+                await barrier.release.promise;
+              }
+              return commit(input);
+            };
+            return ipc;
+          },
+        },
+        core: { abiVersion, SilvermoonCore: ObservedCore },
+        authorizeSource: (_call, source) =>
+          source.kind === "cid" &&
+          (source.cid === deliveryCid || roleCids.has(source.cid)),
+      },
+      admitWorker: () => true,
+      recover: async () => {},
+      stopExecutions: async () => {},
+      report,
+    });
+    try {
+      const issue = (squadIds) =>
+        daemon.grants.issue({
+          actor: "Assistant",
+          principalId: "andon-fixture",
+          squadIds,
+          methods: [
+            "squad.create",
+            "batch",
+            "task.create",
+            "task.activate",
+            "task.deactivate",
+            "task.close",
+            "task.stage.insert",
+            "task.stage.list",
+            "task.stage.gate.add",
+            "task.resolveAndon",
+            "runtime.attention",
+            "runtime.status",
+            "task.stage.submission.review",
+            "task.stage.submission.get",
+            "artifact.read",
+            "artifact.diff",
+            "artifact.list",
+            "task.setTitle",
+            "tag.create",
+            "tag.get",
+            "role.put",
+            "role.remove",
+          ],
+          expiresAt: Date.now() + 60_000,
+        }).token;
+      const created = await rpc(
+        daemon.addresses.ipc,
+        issue([]),
+        "squad.create",
+        { name: "andon", description: "" },
+      );
+      assert.ok(created.result, JSON.stringify(created));
+      const {
+        generation,
+        value: { id: squadId },
+      } = created.result;
+      officialPath = `/homes/${homeId}/squads/${squadId}`;
+      const token = issue([squadId]);
+      const invoke = (token, method, params) =>
+        rpc(daemon.addresses.ipc, token, method, { squadId, ...params });
+      const assistantMcp = await mcp(daemon.addresses.mcp, "assistant", token);
+      const assistantTools = (await assistantMcp("tools/list")).result.tools;
+      assert.ok(
+        assistantTools.some(
+          ({ name }) => name === "task.stage.submission.review",
+        ),
+      );
+      assert.ok(
+        assistantTools.some(({ name }) => name === "task.resolveAndon"),
+      );
+      const taskId = "test-task";
+      const stageId = "reviewable";
+      const dev = "dev";
+      const task = await invoke(token, "task.create", {
+        generation,
+        identity: { kind: "specified", taskId },
+        title: "Work",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: dev,
+              contract: { text: "A contract", attachments: [] },
+              gates: [
+                { kind: "review", reviewer: "user" },
+                { kind: "review", reviewer: "user" },
+                { kind: "review", reviewer: "dev" },
+              ],
+            },
+          ],
+        },
+        activate: true,
+      });
+      assert.ok(task.result, JSON.stringify(task));
+      const stages = await invoke(token, "task.stage.list", { taskId });
+      assert.equal(stages.result.value[0].stageId, stageId);
+      const { gates } = stages.result.value[0];
+      const userGate = gates.find(({ spec }) => spec.reviewer === "user");
+      const workerGate = gates.find(({ spec }) => spec.reviewer === dev);
+      assert.ok(userGate);
+      assert.ok(workerGate);
+      const host = factories.createClient(stateDir).localContent.private;
+      const { cid: document } = await host.uploadFile(
+        Buffer.from("proposal bytes"),
+      );
+      await host.content.commit({
+        expectedHead: null,
+        changes: [
+          {
+            path: "/fixture-delivery/result.md",
+            kind: "bind",
+            expect: { kind: "absent" },
+            cid: document,
+          },
+          {
+            path: "/fixture-delivery/retired.md",
+            kind: "bind",
+            expect: { kind: "absent" },
+            cid: document,
+          },
+        ],
+      });
+      ({ cid: deliveryCid } = await host.content.inspect({
+        target: { root: null, path: "/fixture-delivery" },
+      }));
+      const observed = async (id = taskId) => {
+        const { core } = await fixedCore(host, squadId);
+        return {
+          task: await core.query({ type: "task.get", taskId: id }),
+          squad: await core.query({ type: "squad.get" }),
+        };
+      };
+      const before = await observed();
+      assert.notEqual(before.task.rev, before.squad.rev);
+      const executionId = uuidV7();
+      const dispatchId = uuidV7();
+      const execution = {
+        id: executionId,
+        dispatchId,
+        generation,
+        taskId,
+        stageId,
+        role: dev,
+        kind: "worker",
+        status: "running",
+        startedAt: Date.now(),
+        finishedAt: null,
+        result: { kind: "pending" },
+        diagnostics: [],
+      };
+      await assert.rejects(daemon.recordExecution(squadId, execution), {
+        code: "NOT_FOUND",
+      });
+      const registerRole = async (title, expectedRef) => {
+        const source = await roleSource(host, dev, title);
+        roleCids.add(source.cid);
+        const reply = await invoke(token, "role.put", {
+          generation,
+          id: dev,
+          source,
+          expectedRef,
+        });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result.value;
+      };
+      const firstRole = await registerRole("Developer v1", null);
+      assert.equal(
+        (await daemon.recordExecution(squadId, execution))?.ref,
+        firstRole,
+      );
+      const nextRole = await registerRole("Developer v2", firstRole);
+      const issueWorker = (
+        expectedTaskRev,
+        binding = execution,
+        assignment = { kind: "proposal" },
+      ) =>
+        daemon.grants.issue({
+          actor: "Worker",
+          principalId: "dev",
+          squadIds: [squadId],
+          methods: [
+            "task.raiseAndon",
+            "task.resolveAndon",
+            "task.stage.submission.propose",
+            "task.stage.submission.review",
+            "task.create",
+            "task.setTitle",
+            "task.setDescription",
+            "tag.set",
+            "batch",
+            "note.save",
+          ],
+          expiresAt: Date.now() + 60_000,
+          dispatch: {
+            squadId,
+            generation,
+            taskId: binding.taskId,
+            stageId,
+            role: dev,
+            executionId: binding.id,
+            dispatchId: binding.dispatchId,
+            runtimeId: daemon.addresses.bootId,
+            expectedTaskRev,
+            active: true,
+            assignment,
+            createdBacklogIds: new Set(),
+          },
+        }).token;
+      const competing = async (first, secondToken, second) => {
+        const barrier = {
+          entered: Promise.withResolvers(),
+          release: Promise.withResolvers(),
+        };
+        const secondGrant = daemon.grants.resolve(`Bearer ${secondToken}`);
+        assert.ok(secondGrant);
+        const authenticated = Promise.withResolvers();
+        const valid = daemon.grants.valid.bind(daemon.grants);
+        let checks = 0;
+        publicationBarrier = barrier;
+        const write = first();
+        try {
+          assert.equal(
+            await Promise.race([
+              barrier.entered.promise,
+              write.then((reply) => {
+                throw new Error(JSON.stringify(reply));
+              }),
+            ]),
+            true,
+          );
+          daemon.grants.valid = (grant) => {
+            const allowed = valid(grant);
+            // The second check happens after the transport has read the RPC body.
+            if (grant === secondGrant && ++checks === 2)
+              authenticated.resolve(allowed);
+            return allowed;
+          };
+          const other = second(secondToken);
+          assert.equal(
+            await Promise.race([
+              authenticated.promise,
+              other.then((reply) => {
+                throw new Error(JSON.stringify(reply));
+              }),
+            ]),
+            true,
+          );
+          barrier.release.resolve();
+          return await Promise.all([write, other]);
+        } finally {
+          daemon.grants.valid = valid;
+          barrier.release.resolve();
+          publicationBarrier = undefined;
+        }
+      };
+      const propose = (worker, expectedTaskRev) =>
+        invoke(worker, "task.stage.submission.propose", {
+          generation,
+          expectedTaskRev,
+          summary: "reviewable",
+          source: { kind: "cid", cid: deliveryCid },
+        });
+      const raise = (worker, expectedTaskRev) =>
+        invoke(worker, "task.raiseAndon", {
+          generation,
+          expectedTaskRev,
+          reason: "needs isolation",
+        });
+      const firstWorker = issueWorker(before.task.rev);
+      const [proposed, staleRaise] = await competing(
+        () => propose(firstWorker, before.task.rev),
+        issueWorker(before.task.rev),
+        (worker) => raise(worker, before.task.rev),
+      );
+      assert.ok(proposed.result, JSON.stringify(proposed));
+      assert.equal(staleRaise.error.data.code, "STALE");
+      const { submissionId } = proposed.result.value;
+      assert.equal(submissionId, before.squad.rev + 1);
+      const diff = (
+        toSubmissionId,
+        base = { kind: "previous" },
+        selectedStage = stageId,
+      ) =>
+        invoke(token, "artifact.diff", {
+          taskId,
+          stageId: selectedStage,
+          path: "",
+          page: all,
+          base,
+          toSubmissionId,
+        });
+      assert.deepEqual((await diff(submissionId)).result.value.items, [
+        { path: "result.md", kind: "added" },
+        { path: "retired.md", kind: "added" },
+      ]);
+      assert.deepEqual(
+        (
+          await invoke(token, "artifact.list", {
+            taskId,
+            stageId,
+            submissionId,
+            path: "",
+            page: all,
+          })
+        ).result.value.items.map(({ path }) => path),
+        ["result.md", "retired.md"],
+      );
+      const delivery = await channel(
+        daemon.addresses.ipc,
+        token,
+        "/file",
+        "application/octet-stream",
+        "artifact.read",
+        {
+          squadId,
+          taskId,
+          stageId,
+          submissionId,
+          path: "result.md",
+          range: { kind: "bytes", offset: 2, length: 4 },
+        },
+      );
+      assert.equal(
+        delivery.headers["content-type"],
+        "application/octet-stream",
+      );
+      const chunks = [];
+      for await (const chunk of delivery) chunks.push(chunk);
+      const frame = Buffer.concat(chunks);
+      const headerEnd = 4 + frame.readUInt32BE();
+      assert.deepEqual(JSON.parse(frame.subarray(4, headerEnd)), {
+        path: "result.md",
+        size: 14,
+        offset: 2,
+        length: 4,
+      });
+      assert.equal(frame.subarray(headerEnd).toString(), "opos");
+      const review = await assistantMcp("tools/call", {
+        name: "task.stage.submission.review",
+        arguments: {
+          squadId,
+          generation,
+          taskId,
+          stageId,
+          submissionId,
+          gateId: userGate.gateId,
+          decision: { kind: "approve", comment: "read the result" },
+          reviewAs: { kind: "user", confirmation: "confirmed by user fixture" },
+        },
+      });
+      assert.equal(
+        review.result.structuredContent?.value.submissionStatus,
+        "pending",
+        JSON.stringify(review),
+      );
+      const afterReview = await observed();
+      const worker = issueWorker(afterReview.task.rev);
+      const draftTask = {
+        generation,
+        identity: { kind: "auto" },
+        title: "Worker follow-up",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        plan: { kind: "none" },
+        activate: false,
+      };
+      const followUp = await invoke(worker, "task.create", draftTask);
+      assert.equal(followUp.result.value.status, "backlog");
+      const own = followUp.result.value.taskId;
+      const ownTarget = { kind: "task", id: own };
+      const ownDescription = await invoke(worker, "task.setDescription", {
+        generation,
+        taskId: own,
+        description: "Own backlog description",
+      });
+      assert.ok(ownDescription.result, JSON.stringify(ownDescription));
+      assert.ok(
+        (
+          await invoke(worker, "task.setTitle", {
+            generation,
+            taskId: own,
+            title: "Own backlog",
+          })
+        ).result,
+      );
+      assert.equal(
+        (
+          await invoke(worker, "task.setTitle", {
+            generation,
+            taskId,
+            title: "Not mine",
+          })
+        ).error.data.code,
+        "FORBIDDEN",
+      );
+      assert.equal(
+        (
+          await invoke(worker, "task.create", {
+            ...draftTask,
+            workspace: "not allowed",
+          })
+        ).error.data.code,
+        "FORBIDDEN",
+      );
+      assert.ok(
+        (
+          await invoke(token, "tag.create", {
+            generation,
+            tagId: "followup",
+            type: "string",
+            description: "",
+            options: [],
+          })
+        ).result,
+      );
+      assert.ok(
+        (
+          await invoke(worker, "tag.set", {
+            generation,
+            tagId: "followup",
+            target: ownTarget,
+            value: "backlog",
+          })
+        ).result,
+      );
+      assert.equal(
+        (
+          await invoke(worker, "batch", {
+            mode: { kind: "write", generation },
+            operations: [
+              {
+                method: "task.setTitle",
+                params: { taskId: own, title: "rollback" },
+              },
+              {
+                method: "task.setTitle",
+                params: { taskId, title: "not allowed" },
+              },
+            ],
+          })
+        ).error.data.code,
+        "FORBIDDEN",
+      );
+      const activateOwn = await invoke(token, "task.activate", {
+        generation,
+        taskId: own,
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: dev,
+              contract: { text: "Follow-up contract", attachments: [] },
+              gates: [],
+            },
+          ],
+        },
+      });
+      assert.equal(
+        activateOwn.result?.value.status,
+        "active",
+        JSON.stringify(activateOwn),
+      );
+      const ownBefore = (await observed(own)).task;
+      assert.equal(ownBefore.title, "Own backlog");
+      assert.equal(ownBefore.description, "Own backlog description");
+      const readTag = async (tagId) => {
+        const reply = await invoke(token, "tag.get", {
+          tagId,
+          filter: [],
+          page: all,
+        });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const tagsBefore = await readTag("followup");
+      assert.deepEqual(tagsBefore.value.bindings.items, [
+        { target: ownTarget, value: "backlog" },
+      ]);
+      for (const [method, params] of [
+        ["task.setTitle", { taskId: own, title: "Not backlog" }],
+        ["task.setDescription", { taskId: own, description: "Not backlog" }],
+        ["tag.set", { tagId: "followup", target: ownTarget, value: "active" }],
+      ]) {
+        const reply = await invoke(worker, method, { generation, ...params });
+        assert.equal(
+          reply.error?.data?.code,
+          "FORBIDDEN",
+          JSON.stringify(reply),
+        );
+      }
+      assert.deepEqual((await observed(own)).task, ownBefore);
+      assert.deepEqual(await readTag("followup"), tagsBefore);
+      const noteId = uuidV7();
+      const note = (token, id) =>
+        rpc(
+          daemon.addresses.ipc,
+          token,
+          "note.save",
+          {
+            squadId,
+            text: "saved during the dispatch",
+          },
+          id,
+        );
+      const runtimeStatus = async () => {
+        const reply = await invoke(token, "runtime.status", { scope: [] });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const beforeNote = await runtimeStatus();
+      assert.deepEqual((await note(worker, noteId)).result, { version: 1 });
+      assert.deepEqual(await runtimeStatus(), beforeNote);
+      const denied = await invoke(worker, "task.resolveAndon", {
+        generation,
+        taskId,
+        expectedAndonRev: 0,
+        reason: "forbidden",
+      });
+      assert.equal(denied.error.data.code, "FORBIDDEN");
+      const workerMcp = await mcp(daemon.addresses.mcp, "worker", worker);
+      assert.ok(
+        !(await workerMcp("tools/list")).result.tools.some(
+          ({ name }) => name === "task.resolveAndon",
+        ),
+      );
+      assert.equal(
+        (
+          await workerMcp("tools/call", {
+            name: "task.resolveAndon",
+            arguments: {
+              squadId,
+              generation,
+              taskId,
+              expectedAndonRev: 0,
+              reason: "forbidden",
+            },
+          })
+        ).error.code,
+        -32602,
+      );
+      const [raised, lateProposal] = await competing(
+        () => raise(worker, afterReview.task.rev),
+        issueWorker(afterReview.task.rev),
+        (worker) => propose(worker, afterReview.task.rev),
+      );
+      assert.ok(raised.result, JSON.stringify(raised));
+      assert.equal(
+        lateProposal.error?.data?.code,
+        "FORBIDDEN",
+        JSON.stringify(lateProposal),
+      );
+      assert.equal((await note(worker, uuidV7())).httpStatus, 401);
+      assert.equal((await note(worker, noteId)).httpStatus, 401);
+      assert.throws(() => issueWorker(afterReview.task.rev), {
+        message: "WORKER_ISOLATION_UNAVAILABLE",
+      });
+      const expectedAndonRev = raised.result.value.andonRev;
+      const resolve = (rev) =>
+        invoke(token, "task.resolveAndon", {
+          generation,
+          taskId,
+          expectedAndonRev: rev,
+          reason: "verified",
+        });
+      const assertBusyBeforeCore = async () => {
+        const before = coreResolutions;
+        assert.equal((await resolve(expectedAndonRev)).error.data.code, "BUSY");
+        assert.equal(coreResolutions, before);
+      };
+      await assertBusyBeforeCore();
+      const database = new DatabaseSync(join(home, "runtime.sqlite"));
+      try {
+        const key = [squadId, executionId];
+        const latestFact = database
+          .prepare(
+            "SELECT version,value FROM executions WHERE scope=? AND key=? ORDER BY version DESC LIMIT 1",
+          )
+          .get(...key);
+        assert.ok(latestFact);
+        const overwrite = database.prepare(
+          "UPDATE executions SET value=? WHERE scope=? AND key=? AND version=?",
+        );
+        overwrite.run("{}", ...key, latestFact.version);
+        try {
+          assert.equal(
+            (await resolve(expectedAndonRev)).error.data.code,
+            "UNAVAILABLE",
+          );
+          assert.equal(
+            (await invoke(token, "runtime.status", { scope: [] })).error.data
+              .code,
+            "UNAVAILABLE",
+          );
+        } finally {
+          overwrite.run(latestFact.value, ...key, latestFact.version);
+        }
+      } finally {
+        database.close();
+      }
+      const titleDuringAndon = await invoke(token, "task.setTitle", {
+        generation,
+        taskId,
+        title: "Still stopped",
+      });
+      assert.ok(titleDuringAndon.result, JSON.stringify(titleDuringAndon));
+      const insertedDuringAndon = await invoke(token, "task.stage.insert", {
+        generation,
+        taskId,
+        stageId: "follow-up",
+        position: { kind: "end" },
+        proposer: dev,
+        contract: { text: "Follow-up", attachments: [] },
+        gates: [],
+      });
+      assert.ok(
+        insertedDuringAndon.result,
+        JSON.stringify(insertedDuringAndon),
+      );
+      const assertStopped = async (id, status, rev, stoppedWorker) => {
+        const { task } = await observed(id);
+        assert.equal(task.status, status);
+        assert.equal(task.andon?.atRev, rev);
+        assert.equal((await note(stoppedWorker, uuidV7())).httpStatus, 401);
+      };
+      await assertStopped(taskId, "active", expectedAndonRev, worker);
+      const attention = await invoke(token, "runtime.attention", {
+        scope: [],
+        page: { limit: 10, cursor: null },
+      });
+      assert.deepEqual(attention.result.items[0].executionIds, [executionId]);
+      assert.equal(attention.result.items[0].andonRev, expectedAndonRev);
+      const finished = {
+        ...execution,
+        status: "finished",
+        finishedAt: Date.now(),
+        result: { kind: "cancelled" },
+      };
+      for (const facts of [
+        finished,
+        { ...finished, isolated: true },
+        { ...finished, isolated: true, reusable: true },
+      ]) {
+        await daemon.recordExecution(squadId, facts);
+        await assertBusyBeforeCore();
+      }
+      const verified = {
+        ...finished,
+        isolated: true,
+        reusable: true,
+        sideEffectsVerified: true,
+      };
+      await daemon.recordExecution(squadId, verified);
+      assert.equal(
+        (
+          await invoke(token, "task.stage.submission.get", {
+            taskId,
+            stageId,
+            submissionId,
+          })
+        ).result.value.status,
+        "pending",
+      );
+      const beforeDuplicate = await runtimeStatus();
+      await daemon.recordExecution(squadId, verified);
+      assert.deepEqual(await runtimeStatus(), beforeDuplicate);
+      assert.equal(
+        (await resolve(expectedAndonRev - 1)).error.data.code,
+        "STALE",
+      );
+      const resumed = await assistantMcp("tools/call", {
+        name: "task.resolveAndon",
+        arguments: {
+          squadId,
+          generation,
+          taskId,
+          expectedAndonRev,
+          reason: "verified",
+        },
+      });
+      assert.equal(resumed.result.structuredContent.value.status, "active");
+      assert.equal(coreResolutions, 2);
+      const history = await invoke(token, "task.stage.submission.get", {
+        taskId,
+        stageId,
+        submissionId,
+      });
+      assert.equal(history.result.value.status, "invalidated");
+      assert.equal(history.result.value.reviews[0].outcome, "approved");
+      const closeExecution = {
+        ...execution,
+        taskId: own,
+        id: uuidV7(),
+        dispatchId: uuidV7(),
+      };
+      await daemon.recordExecution(squadId, closeExecution);
+      const ownRev = (await observed(own)).task.rev;
+      const closeWorker = issueWorker(ownRev, closeExecution);
+      const closeAndon = await raise(closeWorker, ownRev);
+      assert.ok(closeAndon.result, JSON.stringify(closeAndon));
+      const closeAndonRev = closeAndon.result.value.andonRev;
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      const gateDuringAndon = await invoke(token, "task.stage.gate.add", {
+        generation,
+        taskId: own,
+        stageId,
+        gate: { kind: "review", reviewer: "user" },
+      });
+      assert.ok(gateDuringAndon.result, JSON.stringify(gateDuringAndon));
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      const batchDuringAndon = await invoke(token, "batch", {
+        mode: { kind: "write", generation },
+        operations: [
+          {
+            method: "task.setTitle",
+            params: { taskId: own, title: "Batch while stopped" },
+          },
+        ],
+      });
+      assert.deepEqual(
+        batchDuringAndon.result?.results,
+        [null],
+        JSON.stringify(batchDuringAndon),
+      );
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      assert.equal((await observed(own)).task.title, "Batch while stopped");
+      const deactivated = await invoke(token, "task.deactivate", {
+        generation,
+        taskId: own,
+        reason: "Stop without clearing the light",
+      });
+      assert.equal(
+        deactivated.result?.value.status,
+        "backlog",
+        JSON.stringify(deactivated),
+      );
+      await assertStopped(own, "backlog", closeAndonRev, closeWorker);
+      const reactivated = await invoke(token, "task.activate", {
+        generation,
+        taskId: own,
+        plan: { kind: "none" },
+      });
+      assert.equal(
+        reactivated.result?.value.status,
+        "active",
+        JSON.stringify(reactivated),
+      );
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      const restartClosedWork = () =>
+        daemon.recordExecution(squadId, {
+          ...closeExecution,
+          id: uuidV7(),
+          dispatchId: uuidV7(),
+        });
+      await assert.rejects(restartClosedWork(), { code: "FORBIDDEN" });
+      const beforeClose = coreResolutions;
+      const closed = await invoke(token, "task.close", {
+        generation,
+        taskId: own,
+        resolution: { kind: "obsolete" },
+        reason: "Terminate stopped work without resuming",
+      });
+      assert.equal(
+        closed.result?.value.status,
+        "closed",
+        JSON.stringify(closed),
+      );
+      const closedTask = (await observed(own)).task;
+      assert.equal(closedTask.status, "closed");
+      assert.equal(closedTask.andon, null);
+      assert.equal(coreResolutions, beforeClose);
+      assert.equal((await note(closeWorker, uuidV7())).httpStatus, 401);
+      await assert.rejects(restartClosedWork(), { code: "FORBIDDEN" });
+      const replacement = {
+        ...execution,
+        id: uuidV7(),
+        dispatchId: uuidV7(),
+        startedAt: Date.now(),
+      };
+      assert.equal(
+        (await daemon.recordExecution(squadId, replacement))?.ref,
+        nextRole,
+      );
+      const nextWorker = issueWorker((await observed()).task.rev, replacement);
+      const { cid: amended } = await host.uploadFile(
+        Buffer.from("updated proposal"),
+      );
+      await host.content.commit({
+        expectedHead: null,
+        changes: [
+          {
+            path: "/fixture-delivery/result.md",
+            kind: "bind",
+            expect: { kind: "equal", cid: document },
+            cid: amended,
+          },
+          {
+            path: "/fixture-delivery/extra.md",
+            kind: "bind",
+            expect: { kind: "absent" },
+            cid: document,
+          },
+          {
+            path: "/fixture-delivery/retired.md",
+            kind: "remove",
+            expect: { kind: "equal", cid: document },
+          },
+        ],
+      });
+      ({ cid: deliveryCid } = await host.content.inspect({
+        target: { root: null, path: "/fixture-delivery" },
+      }));
+      const revised = await propose(nextWorker, (await observed()).task.rev);
+      assert.ok(revised.result, JSON.stringify(revised));
+      const secondSubmission = revised.result.value.submissionId;
+      assert.deepEqual(
+        (
+          await diff(secondSubmission, {
+            kind: "specified",
+            fromSubmissionId: submissionId,
+          })
+        ).result.value.items,
+        [
+          { path: "extra.md", kind: "added" },
+          { path: "result.md", kind: "modified" },
+          { path: "retired.md", kind: "removed" },
+        ],
+      );
+      assert.ok(
+        (await diff(secondSubmission, { kind: "previous" }, "other")).error,
+      );
+      const { gateId } = workerGate;
+      const roleReviewer = issueWorker(
+        (await observed()).task.rev,
+        replacement,
+        {
+          kind: "review",
+          taskId,
+          stageId,
+          submissionId: secondSubmission,
+          gateId,
+        },
+      );
+      const signed = await invoke(
+        roleReviewer,
+        "task.stage.submission.review",
+        {
+          generation,
+          taskId,
+          stageId,
+          submissionId: secondSubmission,
+          gateId,
+          decision: { kind: "approve", comment: "role review" },
+          reviewAs: { kind: "worker" },
+        },
+      );
+      assert.ok(signed.result, JSON.stringify(signed));
+      const removed = await invoke(token, "role.remove", {
+        generation,
+        id: dev,
+        expectedRef: nextRole,
+      });
+      assert.ok(removed.result, JSON.stringify(removed));
+      await assert.rejects(
+        daemon.recordExecution(squadId, {
+          ...replacement,
+          id: uuidV7(),
+          dispatchId: uuidV7(),
+        }),
+        { code: "NOT_FOUND" },
+      );
+      assert.equal((await note(worker, uuidV7())).httpStatus, 401);
+      assert.deepEqual((await note(nextWorker, uuidV7())).result, {
+        version: 2,
+      });
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
 function attached(host) {
   return {
     ...factories,
@@ -177,6 +2908,212 @@ function attached(host) {
     }),
   };
 }
+
+test("application reconciles a lost publication ACK after restart and rejects a real Host CAS conflict", async (t) => {
+  for (const fault of ["ack", "cas"]) {
+    await t.test(fault, () =>
+      fixture(async (home, stateDir) => {
+        let squadId;
+        let currentFault;
+        let publications = 0;
+        let sourceResolutions = 0;
+        const entered = Promise.withResolvers();
+        const proceed = Promise.withResolvers();
+        const sourcePath = "/fixture-source";
+        const official = () => `/homes/${homeId}/squads/${squadId}`;
+        const config = {
+          home,
+          publication: {
+            homeId,
+            initialize: true,
+            core: { abiVersion, SilvermoonCore },
+            host: {
+              ...factories,
+              createClient(dir) {
+                const ipc = factories.createClient(dir);
+                const route = ipc.localContent.private;
+                const commit = route.content.commit;
+                route.content.commit = async (input) => {
+                  if (!input.changes.some(({ path }) => path === official()))
+                    return commit(input);
+                  publications++;
+                  if (currentFault === "ack") {
+                    entered.resolve(true);
+                    await proceed.promise;
+                  }
+                  if (currentFault === "cas") {
+                    const fence = input.changes.find(
+                      ({ path }) =>
+                        path === `/homes/${homeId}/control/${squadId}/fence`,
+                    );
+                    assert.ok(fence);
+                    const { cid } = await host.uploadFile(
+                      Buffer.from("competing fence"),
+                    );
+                    await host.content.commit({
+                      expectedHead: null,
+                      changes: [{ ...fence, cid }],
+                    });
+                  }
+                  const result = await commit(input);
+                  if (currentFault === "ack")
+                    throw new Error(
+                      "official publication acknowledgement lost",
+                    );
+                  return result;
+                };
+                return ipc;
+              },
+            },
+            authorizeSource(_call, source, fixed) {
+              if (!fixed) sourceResolutions++;
+              return source.kind === "ipab" && source.path === sourcePath;
+            },
+          },
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        };
+        let daemon = await startDaemon(config);
+        const host = factories.createClient(stateDir).localContent.private;
+        const issue = (squadIds) =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "application-recovery",
+            squadIds,
+            methods: [
+              "squad.create",
+              "wiki.put",
+              "wiki.list",
+              "runtime.status",
+            ],
+            expiresAt: Date.now() + 120_000,
+          }).token;
+        try {
+          const created = await rpc(
+            daemon.addresses.ipc,
+            issue([]),
+            "squad.create",
+            {
+              name: "publication recovery",
+              description: "",
+            },
+          );
+          assert.ok(created.result, JSON.stringify(created));
+          squadId = created.result.value.id;
+          let token = issue([squadId]);
+          const root = async () =>
+            (
+              await host.content.inspect({
+                target: { root: null, path: official() },
+              })
+            ).cid;
+          const before = await root();
+          const source = async (bytes, prior) => {
+            const { cid } = await host.uploadFile(Buffer.from(bytes));
+            await host.content.commit({
+              expectedHead: null,
+              changes: [
+                {
+                  path: sourcePath,
+                  kind: "bind",
+                  cid,
+                  expect: prior
+                    ? { kind: "equal", cid: prior }
+                    : { kind: "absent" },
+                },
+              ],
+            });
+            return cid;
+          };
+          const original = await source("original source content");
+          const id = uuidV7();
+          const params = {
+            squadId,
+            generation: created.result.generation,
+            path: "result.md",
+            expectedRef: null,
+            source: { kind: "ipab", path: sourcePath },
+          };
+          const writeWiki = (requestId = id, payload = params) =>
+            rpc(daemon.addresses.ipc, token, "wiki.put", payload, requestId);
+          assert.equal(
+            (await writeWiki(uuidV7(Date.now() + 120_000))).error.data.code,
+            "INVALID_ARGUMENT",
+          );
+          currentFault = fault;
+          const pending = writeWiki();
+          if (fault === "ack") {
+            try {
+              assert.equal(
+                await Promise.race([
+                  entered.promise,
+                  pending.then((reply) => {
+                    throw new Error(JSON.stringify(reply));
+                  }),
+                ]),
+                true,
+              );
+              assert.equal((await writeWiki()).error.data.code, "BUSY");
+              assert.equal(
+                (await writeWiki(id, { ...params, path: "other.md" })).error
+                  .data.code,
+                "INVALID_ARGUMENT",
+              );
+              assert.equal(await root(), before);
+            } finally {
+              proceed.resolve();
+            }
+          }
+          const failed = await pending;
+          currentFault = undefined;
+          assert.equal(
+            failed.error.data.code,
+            fault === "ack" ? "COMMIT_UNKNOWN" : "STALE",
+          );
+          assert.equal(publications, 1);
+          assert.equal(sourceResolutions, 1);
+          const after = await root();
+          if (fault === "cas") {
+            assert.equal(after, before);
+            return;
+          }
+          assert.notEqual(after, before);
+          assert.equal(
+            (await writeWiki(uuidV7())).error.data.code,
+            "COMMIT_UNKNOWN",
+          );
+          await source("replacement source content", original);
+          const oldBoot = daemon.addresses.bootId;
+          await daemon.stop();
+          daemon = await startDaemon({
+            ...config,
+            publication: { ...config.publication, initialize: false },
+          });
+          assert.notEqual(daemon.addresses.bootId, oldBoot);
+          token = issue([squadId]);
+          const replay = await writeWiki();
+          assert.ok(replay.result, JSON.stringify(replay));
+          assert.equal(replay.result.bundleCid, after);
+          assert.deepEqual(await writeWiki(), replay);
+          assert.equal(publications, 1);
+          assert.equal(sourceResolutions, 1);
+          assert.equal(await root(), after);
+          assert.equal(
+            (
+              await host.content.inspect({
+                target: { root: after, path: "/wiki/result.md" },
+              })
+            ).cid,
+            original,
+          );
+        } finally {
+          await daemon.stop();
+        }
+      }),
+    );
+  }
+});
 
 async function fixedHost(home, stateDir, fn) {
   await ensureSecureDirectory(stateDir);

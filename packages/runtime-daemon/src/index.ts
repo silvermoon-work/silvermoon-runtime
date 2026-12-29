@@ -31,10 +31,12 @@ export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
 export { routeServices } from "./services.js";
 export type { PublicationConfig, Rollback } from "./managed-publication.js";
+export type { CoreModule } from "./application-core.js";
+export type { ExecutionFact } from "./application.js";
 
 type Options = {
   home: string;
-  application:
+  application?:
     | Application
     | ((runtime: {
         squads: SquadRouter;
@@ -64,17 +66,18 @@ export async function startDaemon(options: Options) {
     (dispatch) =>
       (!publication ||
         (!blocked(dispatch.squadId) &&
-          publication.generation(dispatch.squadId) === dispatch.generation)) &&
+          publication.generation(dispatch.squadId) === dispatch.generation &&
+          publication.workerCurrent(dispatch))) &&
       (options.admitWorker?.(dispatch) ?? false),
   );
+  const revokeExecution = (executionId: string) =>
+    grants.revokeWhere(
+      (grant) =>
+        grant.actor === "Worker" && grant.dispatch.executionId === executionId,
+    );
   const executions = new Executions(
     resources,
-    (executionId) =>
-      grants.revokeWhere(
-        (grant) =>
-          grant.actor === "Worker" &&
-          grant.dispatch.executionId === executionId,
-      ),
+    revokeExecution,
     () => options.report("DEPENDENCY_FAILURE"),
     blocked,
     (squadId) => squads.available(squadId),
@@ -123,12 +126,16 @@ export async function startDaemon(options: Options) {
         options.report,
         owner.verify,
         owner.bootId,
+        (id) => executions.cancel(id),
+        revokeExecution,
+        (id) => squads.loaded(id),
       );
     } else await options.recover(owner.home, owner.bootId);
     const application =
       typeof options.application === "function"
         ? options.application({ squads, executions })
-        : options.application;
+        : (options.application ?? publication?.application);
+    if (!application) throw new BusinessError("UNAVAILABLE");
     const activeGateway = new Gateway({
       grants,
       application,
@@ -160,6 +167,19 @@ export async function startDaemon(options: Options) {
       resources,
       executions,
       addresses,
+      resolveRole: (squadId: string, roleId: string, signal: AbortSignal) => {
+        if (!publication || stopped || stopping)
+          throw new BusinessError("UNAVAILABLE");
+        return publication.resolveRole(squadId, roleId, signal);
+      },
+      recordExecution: (
+        squadId: string,
+        fact: import("./application.js").ExecutionFact,
+      ) => {
+        if (!publication || stopped || stopping)
+          throw new BusinessError("UNAVAILABLE");
+        return publication.recordExecution(squadId, fact);
+      },
       rollback: async (intent: Rollback) => {
         if (!publication || stopped || stopping)
           throw new BusinessError("UNAVAILABLE");
