@@ -386,34 +386,70 @@ export function startWorker(
       );
       current();
       phase = "authority";
-      grant = await authority.prepare(
-        plan.executionId,
-        plan.key,
-        plan.scope,
-        cancellation.signal,
-      );
+      const prepare = () =>
+        authority.prepare(
+          plan.executionId,
+          plan.key,
+          plan.scope,
+          cancellation.signal,
+        );
+      grant = await prepare();
       current();
       phase = "setup";
-      const recovery =
+      const historyId =
         grant.refreshed && plan.history?.compatibility === compatibility
-          ? caps.load
-            ? "session/load"
-            : caps.resume
-              ? "session/resume"
-              : null
+          ? plan.history.sessionId
+          : undefined;
+      const recovery = caps.load
+        ? "session/load"
+        : caps.resume
+          ? "session/resume"
           : null;
-      const setup = await conn.call(recovery ?? "session/new", {
-        cwd,
-        mcpServers: [endpoint(grant)],
-        systemPrompt: {
-          mode: "append",
-          content: [{ type: "text", text: plan.rolePrompt }],
-        },
-        ...(recovery ? { sessionId: plan.history?.sessionId } : {}),
-      });
-      const selected = recovery
-        ? plan.history?.sessionId
-        : setup.value.sessionId;
+      const setupSession = (
+        access: Grant,
+        method: string,
+        sessionId?: string,
+      ) =>
+        conn!.call(method, {
+          cwd,
+          mcpServers: [endpoint(access)],
+          systemPrompt: {
+            mode: "append",
+            content: [{ type: "text", text: plan.rolePrompt }],
+          },
+          ...(sessionId ? { sessionId } : {}),
+        });
+      let selected: unknown;
+      let setup;
+      if (recovery && text(historyId)) {
+        try {
+          setup = await setupSession(grant, recovery, historyId);
+          selected = historyId;
+        } catch (error) {
+          if (diagnostic(error, "ACP_ERROR") !== "HISTORY_MISSING") throw error;
+          // The setup grant has never been activated; retire it before retrying.
+          const previous = grant;
+          closeGate();
+          if (!gateSafe) fail("REVOKE");
+          const revoked = await bounded(
+            (signal) => previous.revoke(signal).then(() => true),
+            1000,
+            false,
+          ).catch(() => false);
+          if (!revoked) fail("REVOKE");
+          grant = undefined;
+          grantClosed = false;
+          buffered = undefined;
+          current();
+          emit({ phase: "history-missing" });
+          grant = await prepare();
+          current();
+        }
+      }
+      if (!setup) {
+        setup = await setupSession(grant, "session/new");
+        selected = setup.value.sessionId;
+      }
       if (!text(selected)) fail("PROTOCOL");
       session = selected;
       snapshot(setup.value.configOptions, setup.seq);

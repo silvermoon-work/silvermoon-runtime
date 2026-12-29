@@ -4,7 +4,11 @@ import type { ManagedProcess } from "./process.ts";
 const frameLimit = 1024 * 1024;
 type Id = string | number;
 type Reply = { value: Record<string, unknown>; seq: number };
-type Pending = { resolve(reply: Reply): void; reject(error: Fault): void };
+type Pending = {
+  resolve(reply: Reply): void;
+  reject(error: Fault): void;
+  recoverySession: string | undefined;
+};
 const idValue = (x: unknown): x is Id =>
   typeof x === "string" || (typeof x === "number" && Number.isSafeInteger(x));
 
@@ -84,7 +88,16 @@ export class AcpConnection {
         fail("PROTOCOL");
       this.pending.delete(frame.id);
       pending.reject(
-        new Fault(frame.error.code === -32000 ? "AUTH_REQUIRED" : "ACP_ERROR"),
+        new Fault(
+          frame.error.code === -32000
+            ? "AUTH_REQUIRED"
+            : frame.error.code === -32002 &&
+                pending.recoverySession !== undefined &&
+                record(frame.error.data) &&
+                frame.error.data.sessionId === pending.recoverySession
+              ? "HISTORY_MISSING"
+              : "ACP_ERROR",
+        ),
       );
     } else {
       // Some methods have empty results; their callers validate method-specific requirements.
@@ -108,9 +121,15 @@ export class AcpConnection {
     if (this.pending.size >= 32) fail("LIMIT");
     const id = ++this.rpcId;
     this.#send({ id, method, params });
-    return new Promise((resolve, reject) =>
-      this.pending.set(id, { resolve, reject }),
-    );
+    const recoverySession =
+      (method === "session/load" || method === "session/resume") &&
+      record(params) &&
+      text(params.sessionId)
+        ? params.sessionId
+        : undefined;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, recoverySession });
+    });
   }
 
   notify(method: string, params: object) {

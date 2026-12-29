@@ -41,6 +41,11 @@ let mcp;
 let prompt;
 let initialized = false;
 let permission = 0;
+const missing = [
+  "missing-history",
+  "other-missing",
+  "uncertain-history",
+].includes(mode);
 const incoming = new Map();
 const respond = (id, result) => {
   wire(incoming.get(id), result, true);
@@ -84,13 +89,22 @@ for await (const line of createInterface({
   input: process.stdin,
   crlfDelay: Infinity,
 })) {
-  const { id, method, params, result } = JSON.parse(line);
+  const { id, method, params, result, error } = JSON.parse(line);
   if (method) {
     wire(method, params);
     if (id !== undefined) incoming.set(id, method);
   }
   if (!method) {
+    if (mode === "routing" && id === 98) {
+      if (error?.code !== -32601) process.exit(76);
+      continue;
+    }
     wire("session/request_permission", result, true);
+    if (mode === "routing" && id === 99) {
+      if (result.outcome.outcome !== "cancelled") process.exit(77);
+      requestPermission("allow_once", 100);
+      continue;
+    }
     if (id !== permission) process.exit(61);
     if (mode === "cancel") {
       if (result.outcome.outcome !== "cancelled") process.exit(62);
@@ -125,7 +139,7 @@ for await (const line of createInterface({
       protocolVersion: mode === "version" ? 2 : 1,
       agentInfo: { name: "controlled", version: "1" },
       agentCapabilities: {
-        loadSession: mode === "load",
+        loadSession: mode === "load" || missing,
         mcpCapabilities: { http: mode !== "http" },
         ...(mode === "auth" ? { auth: { status: {} } } : {}),
         sessionCapabilities: {
@@ -160,6 +174,20 @@ for await (const line of createInterface({
     )
       process.exit(69);
     [mcp] = params.mcpServers;
+    if (missing && method !== "session/new") {
+      send({
+        id,
+        error: {
+          code: mode === "uncertain-history" ? -32603 : -32002,
+          message: "Recovery fixture",
+          data: {
+            sessionId:
+              mode === "other-missing" ? "another-session" : params.sessionId,
+          },
+        },
+      });
+      continue;
+    }
     if (
       !(
         await call("initialize", {
@@ -188,7 +216,12 @@ for await (const line of createInterface({
     await writeFile(stateFile, sessionId);
     respond(id, {
       ...(method === "session/new" ? { sessionId } : {}),
-      configOptions: options,
+      ...(mode === "fixed"
+        ? {}
+        : {
+            configOptions:
+              mode === "ambiguous" ? [...options, options[1]] : options,
+          }),
     });
   } else if (method === "session/set_config_option") {
     const option = options.find((o) => o.id === params.configId);
@@ -197,7 +230,11 @@ for await (const line of createInterface({
       (typeof params.value === "boolean" && params.type !== "boolean")
     )
       process.exit(72);
-    if (mode !== "option") option.currentValue = params.value;
+    if (
+      mode !== "option" &&
+      (mode !== "stuck-option" || option.category === "model")
+    )
+      option.currentValue = params.value;
     respond(id, { configOptions: options });
   } else if (method === "session/prompt") {
     prompt = id;
@@ -207,15 +244,34 @@ for await (const line of createInterface({
     }
     if (mode === "exit") process.exit(17);
     if (mode === "timeout") continue;
+    if (mode === "drift") {
+      options[1].currentValue = "low";
+      update({ sessionUpdate: "config_option_update", configOptions: options });
+      continue;
+    }
     if (!params.prompt[0].text.includes("directive")) process.exit(74);
     update({
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: "done" },
     });
+    if (mode === "routing") {
+      const current = sessionId;
+      sessionId = "wrong-session";
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "wrong session" },
+      });
+      process.stdout.write(
+        '{"jsonrpc":"2.0","id":98,"method":"unsupported/test","params":{}}\n',
+      );
+      requestPermission("allow_once", 99);
+      sessionId = current;
+      continue;
+    }
     requestPermission("allow_once", 100);
   } else if (
     method === "session/cancel" &&
-    mode === "cancel" &&
+    ["cancel", "drift"].includes(mode) &&
     id === undefined
   ) {
     respond(prompt, { stopReason: "cancelled" });

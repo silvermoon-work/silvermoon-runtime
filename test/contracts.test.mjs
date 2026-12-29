@@ -1,20 +1,36 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, writeFile, rm } from "node:fs/promises";
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  writeFile,
+  rm,
+  rename,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import wabtFactory from "wabt";
-import { checkRequest, checkResponse } from "@silvermoon-ai/runtime-protocol";
+import {
+  checkRequest,
+  checkResponse,
+  checkCaller,
+  checkFile,
+  responseChannel,
+} from "@silvermoon-ai/runtime-protocol";
 
 const requestId = "01952cb3-4272-7fc2-8000-000000000001";
-function responseCheck(method, params, result) {
-  const request = checkRequest({
+function requestCheck(method, params) {
+  return checkRequest({
     jsonrpc: "2.0",
     id: requestId,
     method,
     params,
   });
+}
+function responseCheck(method, params, result) {
+  const request = requestCheck(method, params);
   assert.equal(request.ok, true);
   return checkResponse(request.value, { jsonrpc: "2.0", id: requestId, result })
     .ok;
@@ -49,6 +65,20 @@ test("G8: local discovery results conform to upstream public Adapter schemas", a
   const directory = new AdapterDirectory(home, linuxSupervisor);
   const page = { limit: 1, cursor: null };
   const list = await directory.list(page);
+  const homeCall = requestCheck("adapter.list", { page });
+  assert.equal(
+    checkCaller(homeCall.value, { actor: "Assistant", authorize: () => true })
+      .ok,
+    true,
+  );
+  assert.equal(
+    checkCaller(homeCall.value, { actor: "Worker", authorize: () => true }).ok,
+    false,
+  );
+  assert.equal(
+    requestCheck("adapter.list", { page, squadId: requestId }).ok,
+    false,
+  );
   assert.equal(responseCheck("adapter.list", { page }, list), true);
   assert.equal(list.items[0].status, "unprobed");
   assert.equal(typeof list.next, "string");
@@ -87,6 +117,59 @@ test("G8: local discovery results conform to upstream public Adapter schemas", a
   assert.equal(failure.diagnostics[0].code, "SPAWN");
 });
 
+test("G8: Checker file and info routes and scoped execution list use upstream validators", () => {
+  const ref = "checker:fixture";
+  const snapshot = { kind: "latest" };
+  const info = { ref, read: { kind: "info" } };
+  const readFile = { ref, read: { kind: "file", path: "check.wasm" } };
+  const scope = { squadId: requestId };
+  const batch = (method, params) =>
+    requestCheck("batch", {
+      ...scope,
+      mode: { kind: "read", snapshot },
+      operations: [{ method, params }],
+    });
+  assert.equal(batch("checker.get", info).ok, true);
+  assert.equal(batch("checker.get", readFile).ok, false);
+  assert.equal(batch("adapter.get", { id: "local", model: null }).ok, false);
+  assert.equal(batch("execution.get", { executionId: "e" }).ok, false);
+  const file = requestCheck("checker.get", { ...scope, snapshot, ...readFile });
+  assert.equal(file.ok, true);
+  assert.equal(responseChannel(file.value), "file");
+  const metadata = { path: "check.wasm", size: 12, offset: 0, length: 12 };
+  assert.equal(checkFile(file.value, metadata).ok, true);
+  assert.equal(
+    checkFile(file.value, { ...metadata, path: "other.wasm" }).ok,
+    false,
+  );
+  assert.equal(
+    requestCheck("checker.get", {
+      ...scope,
+      snapshot,
+      ...info,
+      ref: "role:fixture",
+    }).ok,
+    false,
+  );
+  const page = { limit: 1, cursor: null };
+  const params = { ...scope, scope: [], filter: [], page };
+  for (const status of ["starting", "running", "cancelling", "finished"]) {
+    assert.equal(
+      responseCheck("execution.list", params, {
+        items: [
+          { id: "e", taskId: "task", stageId: "verify", kind: "check", status },
+        ],
+        next: null,
+      }),
+      true,
+    );
+  }
+  assert.equal(
+    requestCheck("execution.list", { scope: [], filter: [], page }).ok,
+    false,
+  );
+});
+
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const wabt = await wabtFactory();
 const compile = (source) => {
@@ -107,10 +190,21 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   const home = await mkdtemp(join(tmpdir(), "sm-adapters-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const args = [fixture("./agent.mjs").pathname, "probe"];
+  const launcher = join(home, "agent");
+  const launch = async (label) => {
+    const next = join(home, "agent-next");
+    await writeFile(
+      next,
+      `#!/bin/sh\n# ${label}\nexec "${process.execPath}" "$@"\n`,
+      { mode: 0o700 },
+    );
+    await rename(next, launcher);
+  };
+  await launch("original");
   const adapter = {
     id: "alpha",
     name: "same",
-    command: process.execPath,
+    command: launcher,
     args,
     startDir: home,
   };
@@ -176,6 +270,27 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   assert.deepEqual(
     (await trusted.probe("alpha", "model-b")).options,
     proof.options,
+  );
+  const contradicting = new AdapterDirectory(home, linuxSupervisor, [
+    { ...proof, options: [...proof.options, ...proof.options] },
+  ]);
+  assert.equal(
+    (await contradicting.probe("alpha", "model-b")).diagnostic,
+    "OPTION_MISMATCH",
+  );
+  const duplicate = new AdapterDirectory(home, linuxSupervisor, [proof, proof]);
+  assert.equal(
+    (await duplicate.probe("alpha", "model-b")).diagnostic,
+    "OPTIONS_UNVERIFIED",
+  );
+  await launch("replacement");
+  assert.equal(
+    (await directory.list({ limit: 1, cursor: null })).items[0].status,
+    "unprobed",
+  );
+  assert.equal(
+    (await trusted.probe("alpha", "model-b")).diagnostic,
+    "OPTIONS_UNVERIFIED",
   );
   assert.deepEqual(await readFile(configFile), original);
   await config([{ ...adapter, name: "renamed" }]);
@@ -255,7 +370,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
         ${body} i64.const ${(16n << 32n) | BigInt(raw.length)}))`);
   };
   const manifest = Buffer.from(
-    '{"version":1,"entry":"check.wasm","parameters":{"strict":{"type":"boolean","required":true}}}',
+    '{"version":1,"entry":"check.wasm","parameters":{"strict":{"type":"boolean","required":true},"style":{"type":"string","required":true,"enum":["short","long"]}}}',
   );
   const start = (module, changes = {}, supervisor) => {
     const checker = [
@@ -291,7 +406,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
         timeoutMs: 2000,
         verifyArtifact: (files) =>
           digest(files[0].bytes) === binding.artifactDigest,
-        parameters: { strict: true },
+        parameters: { strict: true, style: "short" },
         isCurrent: () => true,
         ...changes,
       },
@@ -323,6 +438,15 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
       responseCheck("execution.get", executionParams, execution),
       true,
     );
+    const request = requestCheck("execution.get", executionParams);
+    assert.equal(checkCaller(request.value, { actor: "Observer" }).ok, false);
+    assert.equal(
+      checkCaller(request.value, {
+        actor: "Observer",
+        authorize: (_, params) => params.squadId === requestId,
+      }).ok,
+      true,
+    );
     assert.equal(
       responseCheck("execution.get", executionParams, {
         ...execution,
@@ -351,6 +475,18 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     evidence: outcome.evidence,
   });
   assert.deepEqual(executionResult(failed), { kind: "check", outcome: "fail" });
+  const accepted = [];
+  const sign = async (result, target = binding) => {
+    const candidate = await result;
+    if (
+      candidate.kind === "decision" &&
+      target.submissionId === binding.submissionId &&
+      target.gateId === binding.gateId
+    )
+      accepted.push([target.submissionId, target.gateId, candidate.verdict]);
+  };
+  await sign(failed, { ...binding, gateId: "other" });
+  await sign(failed);
   const [workdirFiles, hostEnvironment] = await isolation;
   assert.deepEqual(workdirFiles, []);
   assert.equal(hostEnvironment.length, 0);
@@ -366,8 +502,21 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   const errors = [
     [fail, { authorized: () => false }, "CHECK_UNAUTHORIZED"],
     [fail, { parameters: {} }, "CHECK_PARAMETERS"],
-    [fail, { parameters: { strict: "true" } }, "CHECK_PARAMETERS"],
-    [fail, { parameters: { strict: true, extra: true } }, "CHECK_PARAMETERS"],
+    [
+      fail,
+      { parameters: { strict: "true", style: "short" } },
+      "CHECK_PARAMETERS",
+    ],
+    [
+      fail,
+      { parameters: { strict: true, style: "short", extra: true } },
+      "CHECK_PARAMETERS",
+    ],
+    [
+      fail,
+      { parameters: { strict: true, style: "other" } },
+      "CHECK_PARAMETERS",
+    ],
     [
       fail,
       {
@@ -411,6 +560,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     ],
     [compile('(module (memory (export "memory") 1))'), {}, "ISOLATION"],
     [code(""), {}, "CHECK_OUTPUT"],
+    [code("", "i64.const 65537 return"), {}, "LIMIT"],
     [code(`${JSON.stringify(outcome)} {}`), {}, "CHECK_OUTPUT"],
     [
       code(JSON.stringify(outcome).replace('"line":1', '"line":1,"line":2')),
@@ -434,8 +584,19 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     ],
   ];
   for (const [module, changes, diagnostic] of errors) {
-    assert.deepEqual(await run(module, changes), { kind: "error", diagnostic });
+    const result = await run(module, changes);
+    assert.deepEqual(result, { kind: "error", diagnostic });
+    await sign(result);
   }
+  let current = true;
+  const stale = await run(fail, {
+    isCurrent: () => current,
+    observe(event) {
+      if (event.state === "running") current = false;
+    },
+  });
+  assert.deepEqual(stale, { kind: "error", diagnostic: "BINDING_MISMATCH" });
+  await sign(stale);
   const nonzeroHost = {
     start: (spec) =>
       linuxSupervisor.start({
@@ -467,6 +628,9 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   );
   await running;
   stopped.cancel();
-  assert.deepEqual(executionResult(await stopped.done), { kind: "cancelled" });
+  const cancelled = await stopped.done;
+  assert.deepEqual(executionResult(cancelled), { kind: "cancelled" });
+  await sign(cancelled);
+  assert.deepEqual(accepted, [[binding.submissionId, binding.gateId, "fail"]]);
   assert.equal((await run(fail)).verdict, "fail");
 });
