@@ -1,4 +1,5 @@
 {
   "extends": "../tsconfig.json",
-  "include": ["consume.mts"]
+  "compilerOptions": { "allowImportingTsExtensions": true },
+  "include": ["consume.mts", "../examples/*.mts"]
 }

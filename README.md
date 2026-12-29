@@ -1,7 +1,8 @@
 # Silvermoon Runtime
 
 独立的 Runtime 协议工程。当前只提供私有 workspace 包
-[`@silvermoon-ai/runtime-protocol`](packages/runtime-protocol/README.md)，不依赖旧 Silvermoon 主仓、Core 或 IPAB 的实现，也不部署 Runtime 服务。
+[`@silvermoon-ai/runtime-protocol`](packages/runtime-protocol/README.md) 和
+[`@silvermoon-ai/runtime-client`](docs/runtime-client.md)，不依赖旧 Silvermoon 主仓、Core 或 IPAB 的实现，也不部署 Runtime 服务。
 
 使用 `.node-version` 指定的 Node.js **24.14.0** 和 `package.json` 指定的 npm **11.9.0**。用本机版本管理器切换到固定版本后，在干净工作树执行：
 
@@ -25,4 +26,4 @@ npm run check
 
 失败时先看输出中的脚本名和首个诊断；可单独重跑该脚本。若包名导入失败，先确认 `npm ci` 成功，再查 `dist` 和 `package.json` 出口；不要改用仓外链接。覆盖率摘要位于 `coverage/coverage-summary.json`。
 
-设计参考：[Runtime Protocol](docs/silvermoon-runtime-protocol.md) · [ACP Profile](docs/silvermoon-acp-profile.md)。本仓没有 CLI、安装器、自动发布或标签操作流程。
+设计参考：[Runtime Protocol](docs/silvermoon-runtime-protocol.md) · [ACP Profile](docs/silvermoon-acp-profile.md)。本仓只有 CLI / Widget 接入样例，没有产品 CLI、安装器、自动发布或标签操作流程。
