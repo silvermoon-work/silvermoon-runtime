@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 import { lstat, open } from "node:fs/promises";
+import { constants } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { checkDirectory, errorCode } from "./home.js";
 import { abortable } from "./supervisor.js";
@@ -19,11 +21,20 @@ export type HeldLaunch = {
   ): Promise<void>;
   evidence?: TreeEvidence;
   signal?: AbortSignal;
+  business?: { cwd: string; env: Readonly<Record<string, string>> };
 };
 
 export class HeldStartRejected extends Error {
   constructor(cause: unknown) {
     super("PROCESS_START_NOT_RELEASED", { cause });
+  }
+}
+
+export class ProcessCleanupUnconfirmed extends Error {
+  readonly code = "PROCESS_CLEANUP_UNCONFIRMED";
+
+  constructor(cause?: unknown) {
+    super("PROCESS_CLEANUP_UNCONFIRMED", { cause });
   }
 }
 
@@ -80,6 +91,7 @@ export async function startControlled(
 ) {
   if (
     !isAbsolute(command) ||
+    (options?.business && !isAbsolute(options.business.cwd)) ||
     (process.platform !== "win32" && process.platform !== "linux")
   )
     throw new Error("PROCESS_ISOLATION_UNAVAILABLE");
@@ -104,16 +116,26 @@ export async function startControlled(
   if (options?.signal?.aborted)
     throw new HeldStartRejected(options.signal.reason);
   const windows = process.platform === "win32";
+  const business = options?.business;
   const native = spawn(
     windows ? windowsHelper : linuxHelper,
     [
       ...(windows
-        ? [options?.evidence ? "proved-job" : options ? "held-job" : "job"]
-        : options?.evidence
-          ? ["--proved"]
-          : options
-            ? ["--held"]
-            : []),
+        ? [
+            options?.evidence
+              ? business
+                ? "proved-business"
+                : "proved-job"
+              : business
+                ? "held-business"
+                : options
+                  ? "held-job"
+                  : "job",
+          ]
+        : [
+            ...(business ? ["--business"] : []),
+            ...(options?.evidence ? ["--proved"] : options ? ["--held"] : []),
+          ]),
       ...(options?.evidence
         ? [options.evidence.directory, options.evidence.id]
         : []),
@@ -124,26 +146,56 @@ export async function startControlled(
       windowsHide: true,
       // The Windows monitor must survive Node's child Job to verify tree cleanup.
       detached: windows && options !== undefined,
-      env: windows
-        ? {
-            SystemRoot: process.env["SystemRoot"],
-            WINDIR: process.env["WINDIR"],
-          }
-        : {},
-      stdio: ["pipe", "pipe", "ignore"],
+      cwd: business?.cwd,
+      env:
+        business?.env ??
+        (windows
+          ? {
+              SystemRoot: process.env["SystemRoot"],
+              WINDIR: process.env["WINDIR"],
+            }
+          : {}),
+      stdio: business
+        ? ["pipe", "pipe", "ignore", "pipe", "pipe", "pipe"]
+        : ["pipe", "pipe", "ignore"],
     },
   );
+  const { stdin: controlIn, stdout: controlOut } = native;
+  if (!controlIn || !controlOut) throw new Error("PROCESS_STDIO_UNAVAILABLE");
+  const descriptors: readonly (Readable | Writable | null | undefined)[] =
+    native.stdio;
+  const [, , , stdin, stdout, stderr] = descriptors;
+  const streams =
+    business &&
+    stdin instanceof Writable &&
+    stdout instanceof Readable &&
+    stderr instanceof Readable
+      ? { stdin, stdout, stderr }
+      : undefined;
+  for (const stream of streams
+    ? [streams.stdin, streams.stdout, streams.stderr]
+    : [])
+    stream.on("error", () => stream.destroy());
   const held = Promise.withResolvers<IsolationIdentity | null>();
   const ready = Promise.withResolvers<boolean>();
   const done = Promise.withResolvers<"empty" | "unknown">();
+  const exit = Promise.withResolvers<{
+    code: number | null;
+    signal: NodeJS.Signals | null;
+  }>();
+  const unknownExit = { code: null, signal: null };
+  const linuxSignals = Object.entries(constants.signals) as [
+    NodeJS.Signals,
+    number,
+  ][];
   let transcript = "";
   let releaseSent = false;
   const heldLine = /^held ([1-9]\d{0,9}) ([1-9]\d{0,19})\n/;
-  native.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+  controlOut.setEncoding("utf8").on("data", (chunk: string) => {
     if (transcript.length > 80) return;
     transcript += chunk.replaceAll("\r", "");
     if (transcript.length > 80) {
-      native.stdin.end();
+      controlIn.end();
       return;
     }
     const match = options ? heldLine.exec(transcript) : null;
@@ -153,12 +205,13 @@ export async function startControlled(
       : transcript;
     if (afterHold && afterHold.startsWith("ready\n")) ready.resolve(true);
   });
-  native.stdin.on("error", () => {
-    native.stdin.destroy();
+  controlIn.on("error", () => {
+    controlIn.destroy();
   });
   native.on("error", () => {
     held.resolve(null);
     ready.resolve(false);
+    exit.resolve(unknownExit);
     done.resolve("unknown");
   });
   native.on("close", (code) => {
@@ -166,10 +219,29 @@ export async function startControlled(
     const remaining = options
       ? match && transcript.slice(match[0].length)
       : transcript;
+    const result =
+      business && remaining
+        ? /^ready\nexit (-?\d{1,10})\nempty\n$/.exec(remaining)
+        : null;
     const empty =
       releaseSent || !options
-        ? remaining === "ready\nempty\n"
+        ? business
+          ? result !== null
+          : remaining === "ready\nempty\n"
         : remaining === "empty\n";
+    const status = result && code === 0 ? Number(result[1]) : null;
+    exit.resolve(
+      status === null
+        ? unknownExit
+        : status >= 0
+          ? { code: status, signal: null }
+          : {
+              code: null,
+              signal:
+                linuxSignals.find(([, number]) => number === -status)?.[0] ??
+                null,
+            },
+    );
     done.resolve(code === 0 && empty ? "empty" : "unknown");
     held.resolve(null);
     ready.resolve(false);
@@ -178,6 +250,15 @@ export async function startControlled(
   const startup = options?.signal
     ? AbortSignal.any([deadline, options.signal])
     : deadline;
+  const treeEmpty = async (ms: number) => {
+    try {
+      if ((await abortable(done.promise, AbortSignal.timeout(ms))) === "empty")
+        return "empty" as const;
+    } catch (error) {
+      throw new ProcessCleanupUnconfirmed(error);
+    }
+    throw new ProcessCleanupUnconfirmed();
+  };
   try {
     if (options) {
       const identity = await abortable(held.promise, startup);
@@ -185,35 +266,33 @@ export async function startControlled(
       startup.throwIfAborted();
       await abortable(options.beforeRelease(identity, startup), startup);
       startup.throwIfAborted();
-      if (native.stdin.destroyed || native.stdin.writableEnded)
+      if (controlIn.destroyed || controlIn.writableEnded)
         throw new Error("PROCESS_START_UNCONFIRMED");
       releaseSent = true;
-      native.stdin.write("G");
+      controlIn.write("G");
     }
     if (!(await abortable(ready.promise, deadline)))
       throw new Error("PROCESS_START_UNCONFIRMED");
+    if (business && !streams) throw new Error("PROCESS_STDIO_UNAVAILABLE");
   } catch (error) {
-    native.stdin.end();
-    if ((await abortable(done.promise, AbortSignal.timeout(5_000))) !== "empty")
-      throw new Error("PROCESS_CLEANUP_UNCONFIRMED");
+    controlIn.end();
+    for (const stream of [stdin, stdout, stderr]) stream?.destroy();
+    if (native.pid === undefined) throw new HeldStartRejected(error);
+    await treeEmpty(5_000);
     if (options && !releaseSent) throw new HeldStartRejected(error);
     throw error;
   }
   let stopping: Promise<"empty"> | undefined;
   return {
     exited: done.promise,
+    business: streams && { ...streams, exit: exit.promise },
     stop: () =>
       (stopping ??= (async () => {
-        if (!native.stdin.destroyed) native.stdin.write("C");
+        if (!controlIn.destroyed) controlIn.write("C");
         try {
-          if (
-            (await abortable(done.promise, AbortSignal.timeout(8500))) !==
-            "empty"
-          )
-            throw new Error("PROCESS_CLEANUP_UNCONFIRMED");
-          return "empty" as const;
+          return await treeEmpty(8500);
         } finally {
-          native.stdin.end();
+          controlIn.end();
         }
       })()),
   };

@@ -218,7 +218,7 @@ internal static class WindowsHost
     private struct Startup
     {
         public uint Size;
-        public string Reserved, Desktop, Title;
+        public IntPtr Reserved, Desktop, Title;
         public uint X, Y, Width, Height, CharsX, CharsY, Fill, Flags;
         public ushort Show, ReservedSize;
         public IntPtr ReservedBytes, Input, Output, Error;
@@ -256,6 +256,10 @@ internal static class WindowsHost
     private static extern uint ResumeThread(IntPtr thread);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern void GetStartupInfo(out Startup startup);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateProcess(string app, StringBuilder command, IntPtr processAttrs,
         IntPtr threadAttrs, bool inherit, uint flags, IntPtr environment, string cwd,
@@ -282,6 +286,8 @@ internal static class WindowsHost
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetHandleInformation(SafeFileHandle handle, uint mask, uint flags);
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetFileType(SafeFileHandle handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeFileHandle GetStdHandle(int id);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string name, uint access, uint share,
@@ -307,17 +313,23 @@ internal static class WindowsHost
     private static ProcessInfo CreateHeld(SafeFileHandle job, string app, StringBuilder cmd, Startup startup)
     {
         var size = IntPtr.Zero;
-        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref size);
         if (size == IntPtr.Zero) throw new Win32Exception();
         var attributes = Marshal.AllocHGlobal(size);
         var initialized = false;
-        var handle = Marshal.AllocHGlobal(IntPtr.Size);
+        var handles = Marshal.AllocHGlobal(4 * IntPtr.Size);
         try
         {
-            initialized = InitializeProcThreadAttributeList(attributes, 1, 0, ref size);
-            Marshal.WriteIntPtr(handle, job.DangerousGetHandle());
+            initialized = InitializeProcThreadAttributeList(attributes, 2, 0, ref size);
+            Marshal.WriteIntPtr(handles, job.DangerousGetHandle());
+            Marshal.WriteIntPtr(handles, IntPtr.Size, startup.Input);
+            Marshal.WriteIntPtr(handles, 2 * IntPtr.Size, startup.Output);
+            Marshal.WriteIntPtr(handles, 3 * IntPtr.Size, startup.Error);
+            var handleCount = startup.Output == startup.Error ? 2 : 3;
             if (!initialized || !UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x0002000D),
-                handle, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
+                handles, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero) ||
+                !UpdateProcThreadAttribute(attributes, 0, new IntPtr(0x00020002),
+                IntPtr.Add(handles, IntPtr.Size), new IntPtr(handleCount * IntPtr.Size), IntPtr.Zero, IntPtr.Zero))
                 throw new Win32Exception();
             startup.Size = (uint)Marshal.SizeOf(typeof(StartupEx));
             var extended = new StartupEx { StartupInfo = startup, Attributes = attributes };
@@ -329,12 +341,37 @@ internal static class WindowsHost
         finally
         {
             if (initialized) DeleteProcThreadAttributeList(attributes);
-            Marshal.FreeHGlobal(handle);
+            Marshal.FreeHGlobal(handles);
             Marshal.FreeHGlobal(attributes);
         }
     }
 
-    private static void RunJob(string[] args, bool held, bool proved = false)
+    private static SafeFileHandle[] BusinessHandles()
+    {
+        Startup startup;
+        GetStartupInfo(out startup);
+        // Node/libuv writes its extra stdio handles in the Windows CRT descriptor table.
+        const int count = 6;
+        if (startup.ReservedBytes == IntPtr.Zero ||
+            startup.ReservedSize < 4 + count * (1 + IntPtr.Size) ||
+            Marshal.ReadInt32(startup.ReservedBytes) != count) throw new IOException();
+        var result = new SafeFileHandle[3];
+        var control = new[] { startup.Input, startup.Output, startup.Error };
+        for (var i = 3; i < count; i++)
+        {
+            var handle = Marshal.ReadIntPtr(startup.ReservedBytes, 4 + count + i * IntPtr.Size);
+            if (handle == IntPtr.Zero || handle == new IntPtr(-1) ||
+                Array.IndexOf(control, handle) >= 0) throw new IOException();
+            for (var previous = 0; previous < i - 3; previous++)
+                if (result[previous].DangerousGetHandle() == handle) throw new IOException();
+            result[i - 3] = new SafeFileHandle(handle, true);
+            if (GetFileType(result[i - 3]) != 3 ||
+                !SetHandleInformation(result[i - 3], 1, 1)) throw new IOException();
+        }
+        return result;
+    }
+
+    private static void RunJob(string[] args, bool held, bool proved = false, bool business = false)
     {
         var index = proved ? 3 : 1;
         var proofBase = proved ? Path.Combine(args[1], args[2]) : null;
@@ -350,6 +387,25 @@ internal static class WindowsHost
                 throw new Win32Exception();
             var cmd = new StringBuilder(Quote(args[index]));
             for (var i = index + 1; i < args.Length; i++) cmd.Append(' ').Append(Quote(args[i]));
+            if (business)
+            {
+                var pipes = BusinessHandles();
+                ProcessInfo proc;
+                try
+                {
+                    var startup = new Startup {
+                        Flags = 0x100, Input = pipes[0].DangerousGetHandle(),
+                        Output = pipes[1].DangerousGetHandle(), Error = pipes[2].DangerousGetHandle()
+                    };
+                    proc = CreateHeld(job, args[index], cmd, startup);
+                }
+                finally
+                {
+                    foreach (var pipe in pipes) pipe.Dispose();
+                }
+                Supervise(job, proc, null, true, proof, proofBase, proved ? args[2] : null, true);
+                return;
+            }
             var security = new SecurityAttributes {
                 Length = Marshal.SizeOf(typeof(SecurityAttributes)), Inherit = 1
             };
@@ -403,7 +459,7 @@ internal static class WindowsHost
     }
 
     private static void Supervise(SafeFileHandle job, ProcessInfo proc, SafeFileHandle controlWriter,
-        bool held, FileStream proof, string proofBase, string id)
+        bool held, FileStream proof, string proofBase, string id, bool business = false)
     {
             var assigned = false;
             try
@@ -438,8 +494,11 @@ internal static class WindowsHost
                         if (state != 258) throw new Win32Exception();
                         if (control.IsCompleted && control.Result == 'C' && cancel < 0)
                         {
-                            uint written;
-                            WriteFile(controlWriter, new byte[] { (byte)'C' }, 1, out written, IntPtr.Zero);
+                            if (controlWriter != null)
+                            {
+                                uint written;
+                                WriteFile(controlWriter, new byte[] { (byte)'C' }, 1, out written, IntPtr.Zero);
+                            }
                             cancel = timer.ElapsedMilliseconds + 3000;
                         }
                         if (cancel >= 0 && timer.ElapsedMilliseconds >= cancel) break;
@@ -465,6 +524,13 @@ internal static class WindowsHost
                     proof.Dispose();
                     if (!MoveFileEx(proofBase + ".pending", proofBase + ".empty", 8))
                         throw new Win32Exception();
+                }
+                if (business && release)
+                {
+                    uint code;
+                    if (!GetExitCodeProcess(proc.Process, out code)) throw new Win32Exception();
+                    if (!MonitorLine("exit " + code.ToString(CultureInfo.InvariantCulture)) && proof == null)
+                        throw new IOException();
                 }
                 if (!MonitorLine("empty") && proof == null) throw new IOException();
             }
@@ -511,6 +577,8 @@ internal static class WindowsHost
             else if (args.Length >= 2 && args[0] == "job") RunJob(args, false);
             else if (args.Length >= 2 && args[0] == "held-job") RunJob(args, true);
             else if (args.Length >= 4 && args[0] == "proved-job") RunJob(args, true, true);
+            else if (args.Length >= 2 && args[0] == "held-business") RunJob(args, true, false, true);
+            else if (args.Length >= 4 && args[0] == "proved-business") RunJob(args, true, true, true);
             else if (args.Length == 2 && args[0] == "home") CheckHome(args[1]);
             else return 2;
             return 0;

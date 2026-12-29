@@ -24,6 +24,66 @@ const command = `
   setInterval(() => {}, 1000);
 `;
 
+it("keeps held business stdio separate from the monitor and reports the business exit code", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sm-business-"));
+  const release = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const execution = startControlled(
+    process.execPath,
+    [
+      "-e",
+      `process.stdin.once("data", (bytes) => {
+        process.stdout.write("ready\\nempty\\n" + bytes.toString());
+        process.stderr.write(JSON.stringify([process.cwd(), process.env.SM_STDIO_TEST]));
+        process.exitCode = 17;
+        process.stdin.pause();
+      });`,
+    ],
+    {
+      business: { cwd: dir, env: { SM_STDIO_TEST: "isolated" } },
+      async beforeRelease() {
+        held.resolve();
+        await release.promise;
+      },
+    },
+  );
+  try {
+    await Promise.race([
+      held.promise,
+      execution.then(() => {
+        throw new Error("MONITOR_RELEASED_EARLY");
+      }),
+      delay(2500, undefined, { ref: false }).then(() => {
+        throw new Error("MONITOR_DID_NOT_HOLD");
+      }),
+    ]);
+    release.resolve();
+    const managed = await execution;
+    try {
+      expect(managed.business).toBeDefined();
+      const { stdin, stdout, stderr, exit } = managed.business!;
+      const output = async (stream: typeof stdout) => {
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        return Buffer.concat(chunks).toString("utf8");
+      };
+      const reply = output(stdout);
+      const diagnostics = output(stderr);
+      stdin.end("C\nG\n");
+      await expect(reply).resolves.toBe("ready\nempty\nC\nG\n");
+      const info: unknown = JSON.parse(await diagnostics);
+      expect(info).toEqual([dir, "isolated"]);
+      await expect(exit).resolves.toEqual({ code: 17, signal: null });
+      await expect(managed.exited).resolves.toBe("empty");
+    } finally {
+      await managed.stop();
+    }
+  } finally {
+    release.resolve();
+    await rmdir(dir);
+  }
+}, 12_000);
+
 it("keeps the business process suspended until the caller records the isolation identity", async () => {
   const dir = await mkdtemp(join(tmpdir(), "sm-held-"));
   const marker = join(dir, "started");

@@ -87,19 +87,25 @@ static int save_evidence(int dir, int proof, const char *id,
 int main(int argc, char **argv) {
     if (argc < 2 || prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
         return 2;
-    int proved = strcmp(argv[1], "--proved") == 0;
-    int held = proved || strcmp(argv[1], "--held") == 0;
-    int command = proved ? 4 : held ? 2 : 1;
+    int business = strcmp(argv[1], "--business") == 0;
+    int mode = 1 + business;
+    if (argc <= mode) return 2;
+    int proved = strcmp(argv[mode], "--proved") == 0;
+    int held = proved || strcmp(argv[mode], "--held") == 0;
+    int command = mode + (proved ? 3 : held ? 1 : 0);
+    if (business && (!held || fcntl(3, F_GETFD) < 0 ||
+        fcntl(4, F_GETFD) < 0 || fcntl(5, F_GETFD) < 0)) return 2;
     int dir = -1, proof = -1;
     char pending[48], empty[48];
     int setup[2], gate[2];
     if (argc <= command || pipe2(setup, O_CLOEXEC) != 0 ||
         (held && pipe2(gate, O_CLOEXEC) != 0)) return 2;
     if (proved) {
-        if (strlen(argv[3]) != 36 || strspn(argv[3], "0123456789abcdef-") != 36) return 2;
-        snprintf(pending, sizeof(pending), "%s.pending", argv[3]);
-        snprintf(empty, sizeof(empty), "%s.empty", argv[3]);
-        dir = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const char *id = argv[mode + 2];
+        if (strlen(id) != 36 || strspn(id, "0123456789abcdef-") != 36) return 2;
+        snprintf(pending, sizeof(pending), "%s.pending", id);
+        snprintf(empty, sizeof(empty), "%s.empty", id);
+        dir = open(argv[mode + 1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (dir < 0) return 2;
         proof = openat(dir, pending, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (proof < 0) return 2;
@@ -107,21 +113,31 @@ int main(int argc, char **argv) {
     pid_t leader = fork();
     if (leader < 0) return 2;
     if (leader == 0) {
-        int nil = open("/dev/null", O_RDWR);
+        int nil = business ? -1 : open("/dev/null", O_RDWR);
         close(setup[0]);
         if (proved) {
             close(proof);
             close(dir);
         }
         if (held) close(gate[1]);
-        if (nil >= 0 && setpgid(0, 0) == 0 && contain_group() == 0 &&
-            dup2(nil, 0) >= 0 && dup2(nil, 1) >= 0 && dup2(nil, 2) >= 0) {
-            close(nil);
+        if ((business || nil >= 0) && setpgid(0, 0) == 0 && contain_group() == 0 &&
+            dup2(business ? 3 : nil, 0) >= 0 && dup2(business ? 4 : nil, 1) >= 0 &&
+            dup2(business ? 5 : nil, 2) >= 0) {
+            if (business) {
+                close(3);
+                close(4);
+                close(5);
+            } else close(nil);
             if (held) {
                 char release;
                 if (write_byte(setup[1], 'H') != 1) _exit(2);
                 if (read_byte(gate[0], &release) != 1 || release != 'G') _exit(0);
                 close(gate[0]);
+            }
+            if (business) {
+                close(3);
+                close(4);
+                close(5);
             }
             execv(argv[command], argv + command);
         }
@@ -144,7 +160,8 @@ int main(int argc, char **argv) {
                 pid_t waited;
                 do { waited = waitpid(leader, &exit_status, 0); } while (waited < 0 && errno == EINTR);
                 if (waited != leader || !WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0 ||
-                    save_evidence(dir, proof, argv[3], pending, empty, leader, created) != 0) return 2;
+                    save_evidence(dir, proof, proved ? argv[mode + 2] : NULL,
+                        pending, empty, leader, created) != 0) return 2;
                 return puts("empty") == EOF || fflush(stdout) == EOF ? 2 : 0;
             }
             status = write_byte(gate[1], 'G') == 1 ? read_byte(setup[0], &ch) : -1;
@@ -166,14 +183,23 @@ int main(int argc, char **argv) {
     long long deadline = 0;
     int fd = STDIN_FILENO;
     int leader_done = 0;
+    int leader_status = 0;
     for (;;) {
         pid_t finished;
         do {
-            finished = waitpid(-1, NULL, WNOHANG);
-            if (finished == leader) leader_done = 1;
+            int child_status;
+            finished = waitpid(-1, &child_status, WNOHANG);
+            if (finished == leader) {
+                leader_done = 1;
+                leader_status = child_status;
+            }
         } while (finished > 0);
         if (finished < 0 && errno == ECHILD) {
-            if (save_evidence(dir, proof, proved ? argv[3] : NULL, pending, empty, leader, created) != 0) return 2;
+            if (save_evidence(dir, proof, proved ? argv[mode + 2] : NULL,
+                pending, empty, leader, created) != 0) return 2;
+            if (business && (!leader_done ||
+                printf("exit %d\n", WIFEXITED(leader_status)
+                    ? WEXITSTATUS(leader_status) : -WTERMSIG(leader_status)) < 0)) return 2;
             if (puts("empty") == EOF || fflush(stdout) == EOF) return 2;
             return 0;
         }

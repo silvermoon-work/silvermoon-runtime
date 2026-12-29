@@ -11,12 +11,18 @@ type Managed = {
   launch: AbortController;
 };
 
-type Launch = Pick<HeldLaunch, "evidence"> & {
+type Launch = Pick<HeldLaunch, "evidence" | "business"> & {
   beforeRelease(
     identity: Parameters<HeldLaunch["beforeRelease"]>[0],
     leaseId: string,
     signal: AbortSignal,
   ): Promise<void>;
+};
+type BusinessSpec = {
+  command: string;
+  args: readonly string[];
+  cwd: string;
+  env?: Readonly<Record<string, string>>;
 };
 
 export class Executions {
@@ -79,6 +85,7 @@ export class Executions {
           this.report(id, "PROCESS_CLEANUP_UNCONFIRMED");
         }
       });
+      return child;
     } catch (reason) {
       if (reason instanceof HeldStartRejected) {
         confirmed();
@@ -95,6 +102,39 @@ export class Executions {
       }
       throw reason;
     }
+  }
+
+  async startBusiness(
+    squadId: string,
+    id: string,
+    keys: readonly string[],
+    spec: BusinessSpec,
+    launch: Omit<Launch, "business"> & Required<Pick<Launch, "evidence">>,
+  ) {
+    const managed = await this.start(
+      squadId,
+      id,
+      keys,
+      spec.command,
+      spec.args,
+      {
+        ...launch,
+        business: { cwd: spec.cwd, env: spec.env ?? {} },
+      },
+    );
+    const { stdin, stdout, stderr, exit } = managed.business!;
+    stderr.resume();
+    return {
+      child: { stdin, stdout, stderr },
+      instance: launch.evidence.id,
+      exit,
+      stop: async () => {
+        this.revoke(id);
+        stdin.end();
+        await managed.stop();
+        return "exited" as const;
+      },
+    };
   }
 
   async cancel(id: string) {
