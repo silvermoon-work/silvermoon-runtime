@@ -20,6 +20,6 @@ Linux 进程组监管器仅供受控、合作式 Agent 与固定 Checker Host；
 
 ## 离线复跑
 
-Ubuntu 与 Windows x64 使用 `.node-version` 指定的 Node 和仓库指定的 npm：预置锁定依赖后执行 `npm run check`，与本仓 Runtime CI 共用入口。末尾的 `npm run conformance` 在不同临时 Home 下无凭证地启动两轮套件，只使用子进程和回环 HTTP，并比较去除耗时的结果。Linux 保留进程组监管与 `/proc` 检查；Windows 夹具通过 Windows PowerShell 在放行子进程代码前将其加入 Job Object，确认整个 Job 已退出后才返回终止证明。Windows 的 Checker 检查只允许 Node 启动所需的 `SystemRoot`，不继承 Home、PATH 或凭证。该监管器仅供受控夹具，不是生产隔离端口。受控 Agent 用官方 ACP `schema-v1.39.1` 的报文定义验证实际交互，线协议版本为 `1`。用例不认证真实厂商、不会调用付费模型，也不证明 Runtime 存储或 Daemon 已实现。
+Ubuntu 与 Windows x64 使用 `.node-version` 指定的 Node 和仓库指定的 npm：预置锁定依赖后执行 `npm run check`，与本仓 Runtime CI 共用入口。末尾的 `npm run conformance` 在不同临时 Home 下无凭证地启动两轮套件，只使用子进程和回环 HTTP，并比较去除耗时的结果。Linux 保留进程组监管与 `/proc` 检查；Windows 夹具在放行前加入 Job Object，确认整个 Job 已退出后才返回终止证明。Windows Checker 启动器通过 `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 仅继承三条标准管道，拒绝包含额外配置句柄或套接字的列表。`SystemRoot` 仅用于 Node 引导，加载 Checker 前必须清除并验证环境为空。该监管器仅供受控夹具，不是生产隔离端口。受控 Agent 用官方 ACP `schema-v1.39.1` 的报文定义验证实际交互，线协议版本为 `1`。用例不认证真实厂商、不会调用付费模型，也不证明 Runtime 存储或 Daemon 已实现。
 
 Schema 源：[上游发布版本](https://github.com/agentclientprotocol/agent-client-protocol/tree/5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd/schema/v1)，以 Apache-2.0 原样存放在 `test/vendor/acp-v1.39.1/`，SHA-256 为 `4bf14eeff3828526f8024a0eb6f008bda50133858bea238450102286d6a61c94`。

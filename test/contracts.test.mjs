@@ -17,6 +17,7 @@ import { test } from "node:test";
 import wabtFactory from "wabt";
 import {
   agentPath,
+  getCheckerFixtureSupervisor,
   getFixtureSupervisor,
   windows,
   writeLauncher,
@@ -453,7 +454,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
 
 test("G5/G6: isolated Checker returns decisions only for bound, valid output", async (t) => {
   const { startCheck, projectCheckResult } = await import("../dist/checker.js");
-  const fixtureSupervisor = windows ? await getFixtureSupervisor() : undefined;
+  const fixtureSupervisor = await getCheckerFixtureSupervisor();
   const home = await mkdtemp(join(tmpdir(), "sm-check-input-"));
   const file = join(home, "index.md");
   await writeFile(file, "heading\n");
@@ -466,6 +467,27 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     await hostConfig.close();
     await rm(home, { recursive: true, force: true });
   });
+  if (windows) {
+    for (const extra of ["config", "socket"]) {
+      const supervisor = await getCheckerFixtureSupervisor({
+        extra,
+        config: configPath,
+      });
+      const entry = join(home, `${extra}-started`);
+      const managed = await supervisor.start({
+        command: process.execPath,
+        args: [
+          "-e",
+          `require("node:fs").writeFileSync(${JSON.stringify(entry)}, "")`,
+        ],
+        cwd: home,
+        env: {},
+      });
+      assert.deepEqual(await managed.exit, { code: 25, signal: null }, extra);
+      assert.equal(await managed.stop(), "exited");
+      await assert.rejects(readFile(entry), { code: "ENOENT" });
+    }
+  }
   const originalHome = process.env.HOME;
   const originalSentinel = process.env.SM_TEST_SENTINEL;
   process.env.HOME = home;
@@ -686,22 +708,13 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     async start(spec) {
       assert.deepEqual(spec.env, {});
       assert.notEqual(spec.cwd, home);
-      const supervisor = await getFixtureSupervisor();
+      const supervisor = fixtureSupervisor ?? (await getFixtureSupervisor());
       const proofFile = join(home, "checker-isolation.json");
       const windowsInspection = `
-        import { fstatSync, writeFileSync } from "node:fs";
-        const stats = (fd) => {
-          try { return fstatSync(fd); }
-          catch (error) { if (error.code !== "EBADF") throw error; }
-        };
+        import { writeFileSync } from "node:fs";
         writeFileSync(${JSON.stringify(proofFile)}, JSON.stringify({
-          envKeys: Object.keys(process.env).map((key) => key.toUpperCase()),
-          systemRootMatches: process.env.SystemRoot === ${JSON.stringify(process.env.SystemRoot)},
+          envKeys: Object.keys(process.env),
           cwd: process.cwd(),
-          stdio: [0, 1, 2].filter((fd) => stats(fd)),
-          config: stats(${hostConfig.fd})?.isFile() ?? false,
-          sockets: process.report.getReport().libuv.filter(({type}) =>
-            ["tcp", "udp"].includes(type)).length,
         }));
       `;
       const managed = await supervisor.start(
@@ -793,12 +806,8 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
       await readFile(join(home, "checker-isolation.json"), "utf8"),
     );
     assert.deepEqual(await isolation, []);
-    assert.deepEqual(proof.envKeys, ["SYSTEMROOT"]);
-    assert.equal(proof.systemRootMatches, true);
+    assert.deepEqual(proof.envKeys, []);
     assert.notEqual(proof.cwd, home);
-    assert.deepEqual(proof.stdio, [0, 1, 2]);
-    assert.equal(proof.config, false);
-    assert.equal(proof.sockets, 0);
   } else {
     const [workdirFiles, hostEnvironment, hostCwd, descriptors] =
       await isolation;
@@ -968,7 +977,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   assert.equal(sign(stale), false);
   const nonzeroHost = {
     start: async (spec) =>
-      (await getFixtureSupervisor()).start({
+      (fixtureSupervisor ?? (await getFixtureSupervisor())).start({
         ...spec,
         args: [
           "-e",

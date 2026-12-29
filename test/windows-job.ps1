@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+Add-Type -Path (Join-Path $PSScriptRoot 'windows-checker-launcher.cs') -OutputAssembly $args[0] -OutputType ConsoleApplication
 Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;

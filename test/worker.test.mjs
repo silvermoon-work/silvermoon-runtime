@@ -16,6 +16,7 @@ import wabtFactory from "wabt";
 import {
   agentPath,
   fixtureProcessLive,
+  getCheckerFixtureSupervisor,
   getFixtureSupervisor,
   windows,
   writeLauncher,
@@ -701,7 +702,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         if (event.diagnostic) checkRunning.reject(new Error(event.diagnostic));
       },
     },
-    windows ? fixtureSupervisor : undefined,
+    await getCheckerFixtureSupervisor(),
   );
   const other = run("load", undefined, {
     key: { ...key, taskId: "unrelated" },
