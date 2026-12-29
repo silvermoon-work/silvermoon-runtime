@@ -14,11 +14,15 @@ const linuxHelper = fileURLToPath(
 
 export function publicationKernel(binaryPath: string) {
   if (!isAbsolute(binaryPath)) throw new Error("PROCESS_ISOLATION_UNAVAILABLE");
-  if (process.platform !== "linux") return { binaryPath };
+  if (process.platform !== "linux" && process.platform !== "win32")
+    return { binaryPath };
   return {
-    binaryPath: fileURLToPath(
-      new URL("../dist/linux-publication-kernel", import.meta.url),
-    ),
+    binaryPath:
+      process.platform === "win32"
+        ? windowsHelper
+        : fileURLToPath(
+            new URL("../dist/linux-publication-kernel", import.meta.url),
+          ),
     env: {
       ...process.env,
       SM_PUBLICATION_KERNEL: binaryPath,

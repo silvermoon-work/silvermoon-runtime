@@ -257,6 +257,12 @@ internal static class WindowsHost
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForMultipleObjects(uint count, IntPtr[] handles, bool all, uint timeout);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeFileHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetExitCodeProcess(IntPtr process, out uint code);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern void GetStartupInfo(out Startup startup);
@@ -572,6 +578,86 @@ internal static class WindowsHost
         }
     }
 
+    private static void EnsureLaunchDirectory(string directory)
+    {
+        if (!Directory.Exists(directory))
+        {
+            CheckHome(Path.GetDirectoryName(directory));
+            var user = WindowsIdentity.GetCurrent().User;
+            var security = new DirectorySecurity();
+            security.SetOwner(user);
+            security.SetAccessRuleProtection(true, false);
+            security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+            Directory.CreateDirectory(directory, security);
+        }
+        CheckHome(directory);
+    }
+
+    private static long Created(IntPtr process)
+    {
+        long creation, exit, kernel, user;
+        if (!GetProcessTimes(process, out creation, out exit, out kernel, out user))
+            throw new Win32Exception();
+        return creation;
+    }
+
+    private static int RunPublicationKernel(string[] args)
+    {
+        var binary = Environment.GetEnvironmentVariable("SM_PUBLICATION_KERNEL");
+        uint ownerPid;
+        if (String.IsNullOrEmpty(binary) || !Path.IsPathRooted(binary) ||
+            !UInt32.TryParse(Environment.GetEnvironmentVariable("SM_PUBLICATION_OWNER"),
+                NumberStyles.None, CultureInfo.InvariantCulture, out ownerPid) || ownerPid == 0)
+            throw new IOException();
+        using (var owner = OpenProcess(0x00101000, false, ownerPid))
+        using (var job = CreateJobObject(IntPtr.Zero, null))
+        {
+            // Hold the original lifetime handle, never act on a recycled PID.
+            if (owner.IsInvalid || Created(owner.DangerousGetHandle()) >= Created(GetCurrentProcess()) ||
+                WaitForSingleObject(owner.DangerousGetHandle(), 0) != 258)
+                throw new IOException();
+            var limits = new JobLimits { Basic = new JobBasic { Flags = 0x2000 } };
+            if (job.IsInvalid || !SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(typeof(JobLimits))))
+                throw new Win32Exception();
+            var command = new StringBuilder(Quote(binary));
+            foreach (var arg in args) command.Append(' ').Append(Quote(arg));
+            var security = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)), Inherit = 1
+            };
+            using (var input = CreateFile("NUL", 0x80000000, 3, ref security, 3, 0, IntPtr.Zero))
+            using (var output = CreateFile("NUL", 0x40000000, 3, ref security, 3, 0, IntPtr.Zero))
+            using (var error = GetStdHandle(-12))
+            {
+                if (input.IsInvalid || output.IsInvalid || error.IsInvalid ||
+                    !SetHandleInformation(error, 1, 1)) throw new Win32Exception();
+                var proc = CreateHeld(job, binary, command, new Startup {
+                    Flags = 0x100, Input = input.DangerousGetHandle(),
+                    Output = output.DangerousGetHandle(), Error = error.DangerousGetHandle()
+                });
+                try
+                {
+                    if (WaitForSingleObject(owner.DangerousGetHandle(), 0) != 258) return 2;
+                    if (ResumeThread(proc.Thread) == UInt32.MaxValue) throw new Win32Exception();
+                    var state = WaitForMultipleObjects(2, new[] {
+                        owner.DangerousGetHandle(), proc.Process
+                    }, false, UInt32.MaxValue);
+                    if (state == 0) return 2;
+                    uint code;
+                    if (state != 1 || !GetExitCodeProcess(proc.Process, out code))
+                        throw new Win32Exception();
+                    return unchecked((int)code);
+                }
+                finally
+                {
+                    CloseHandle(proc.Process);
+                    CloseHandle(proc.Thread);
+                }
+            }
+        }
+    }
+
     private static int Main(string[] args)
     {
         try
@@ -583,6 +669,8 @@ internal static class WindowsHost
             else if (args.Length >= 2 && args[0] == "held-business") RunJob(args, true, false, true);
             else if (args.Length >= 4 && args[0] == "proved-business") RunJob(args, true, true, true);
             else if (args.Length == 2 && args[0] == "home") CheckHome(args[1]);
+            else if (args.Length == 2 && args[0] == "launch-directory") EnsureLaunchDirectory(args[1]);
+            else if (args.Length >= 2 && args[0] == "--state-dir") return RunPublicationKernel(args);
             else return 2;
             return 0;
         }

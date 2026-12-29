@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
 import { Gateway, Grants } from "./gateway.js";
 import type { Application, Receipts } from "./gateway.js";
-import { acquireHome } from "./home.js";
+import { acquireHome, ensureLaunchDirectory } from "./home.js";
 import { abortable, ResourcePool, SquadRouter } from "./supervisor.js";
 import { startTransport } from "./transport.js";
 import { bindWindowsPipe } from "./windows-pipe.js";
@@ -124,7 +123,7 @@ export async function startDaemon(options: Options) {
     const managed = publication;
     if (!managed) throw new BusinessError("UNAVAILABLE");
     const directory = managed.launchDirectory;
-    await mkdir(directory, { recursive: true, mode: 0o700 });
+    await ensureLaunchDirectory(directory);
     const monitorId = randomUUID();
     return executions.startBusiness(squadId, executionId, keys, spec, {
       evidence: { directory, id: monitorId },

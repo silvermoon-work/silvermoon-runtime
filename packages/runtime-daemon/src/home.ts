@@ -44,6 +44,19 @@ export async function checkDirectory(path: string) {
   }
 }
 
+export async function ensureLaunchDirectory(path: string) {
+  if (isWindows) {
+    const result = spawnSync(windowsHelper, ["launch-directory", path], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+    if (result.status !== 0) throw new Error("HOME_DIRECTORY_UNTRUSTED");
+  } else {
+    await mkdir(path, { mode: 0o700, recursive: true });
+    await checkDirectory(path);
+  }
+}
+
 async function checkFile(path: string, type: "file" | "socket") {
   try {
     const stat = await lstat(path);

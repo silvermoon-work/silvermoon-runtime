@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { publicationKernel } from "../packages/runtime-daemon/dist/index.js";
 
 export async function publicationKernelOptions(ipab) {
-  if (process.platform !== "linux") return {};
+  if (process.platform !== "linux" && process.platform !== "win32") return {};
   const { resolveKernelBinaryPath } = await import(
     pathToFileURL(
       join(

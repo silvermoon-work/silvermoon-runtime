@@ -275,13 +275,23 @@ async function checkRestrictedChecker() {
 async function fixture(fn) {
   const root = await mkdtemp(join(tmpdir(), "sm-host-"));
   const home = join(root, "home");
+  let failure;
   try {
     await ensureSecureDirectory(home);
     await ensureSecureDirectory(join(home, "run"));
     const physical = await realpath(home);
     await fn(physical, join(physical, "publication-host"));
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    await rm(root, { force: true, recursive: true });
+    try {
+      await rm(root, { force: true, recursive: true, maxRetries: 10 });
+    } catch (error) {
+      if (failure)
+        throw new AggregateError([failure, error], "Host fixture and cleanup failed");
+      throw error;
+    }
   }
 }
 
