@@ -12,6 +12,21 @@ const linuxHelper = fileURLToPath(
   new URL("../dist/linux-monitor", import.meta.url),
 );
 
+export function publicationKernel(binaryPath: string) {
+  if (!isAbsolute(binaryPath)) throw new Error("PROCESS_ISOLATION_UNAVAILABLE");
+  if (process.platform !== "linux") return { binaryPath };
+  return {
+    binaryPath: fileURLToPath(
+      new URL("../dist/linux-publication-kernel", import.meta.url),
+    ),
+    env: {
+      ...process.env,
+      SM_PUBLICATION_KERNEL: binaryPath,
+      SM_PUBLICATION_OWNER: String(process.pid),
+    },
+  };
+}
+
 export type IsolationIdentity = { pid: number; created: string };
 type TreeEvidence = { directory: string; id: string };
 export type HeldLaunch = {

@@ -12,6 +12,7 @@ on:
       - test/guarded-execution.mjs
       - test/publication-host.mjs
       - test/publication-crash.mjs
+      - test/publication-kernel.mjs
       - test/runner-crash-child.mjs
 permissions:
   contents: read

@@ -31,6 +31,7 @@ import { acquireHome } from "../packages/runtime-daemon/dist/home.js";
 import { openPrivatePublisher } from "../packages/runtime-daemon/dist/private-publisher.js";
 import { openPublication } from "../packages/runtime-daemon/dist/publication.js";
 import { readTreeEvidence } from "../packages/runtime-daemon/dist/process-host.js";
+import { publicationKernelOptions } from "./publication-kernel.mjs";
 import { getCheckerFixtureSupervisor } from "./execution-fixtures.mjs";
 
 async function load(env, ...path) {
@@ -70,7 +71,11 @@ const { SilvermoonCore, abiVersion } = await load(
 assert.equal(abiVersion, "0.2.0");
 const homeId = "fixture";
 const report = (code) => process.stderr.write(`${code}\n`);
-const options = { initTrust: true, maintenanceIntervalMs: 0 };
+const options = {
+  initTrust: true,
+  maintenanceIntervalMs: 0,
+  ...(await publicationKernelOptions(process.env.SM_IPAB)),
+};
 const factories = {
   createStateDirectory: ensureSecureDirectory,
   createHost: (stateDir) => new L1Host({ stateDir, ...options }),
@@ -2200,7 +2205,7 @@ test(
           source,
           expectedRef: null,
         });
-        await invoke("policy.put", {
+        const policy = await invoke("policy.put", {
           expectedVersion: 0,
           concurrency: 3,
           defaultBinding: { adapter: "fixture", model: "model-a", options: {} },
@@ -2283,6 +2288,16 @@ test(
               taskId === "parallel" && status === "finished",
           );
           assert.deepEqual(history.result, { kind: "completed" });
+          await invoke("policy.put", {
+            expectedVersion: policy.version,
+            concurrency: 1,
+            defaultBinding: {
+              adapter: "fixture",
+              model: "model-a",
+              options: {},
+            },
+            roleBindings: {},
+          });
           releaseReview.resolve();
           const attention = () =>
             invoke("runtime.attention", { scope: [], page: all });
@@ -2314,6 +2329,14 @@ test(
             "empty",
             "empty",
           ]);
+          assert.deepEqual(
+            executions().find(({ id }) =>
+              pending.some(
+                (entry) => entry.kind === "worker" && entry.id === id,
+              ),
+            ).result,
+            { kind: "completed" },
+          );
           const cancellationTrace = (
             await readFile(join(home, "parallel-agent-trace"), "utf8")
           )

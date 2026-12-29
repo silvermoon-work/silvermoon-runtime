@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { startDaemon } from "../packages/runtime-daemon/dist/index.js";
+import { publicationKernelOptions } from "./publication-kernel.mjs";
 
 const [home, scope, boundary] = process.argv.slice(2);
 const executionKind = boundary.startsWith("checker-") ? "check" : "worker";
@@ -18,6 +19,7 @@ const { L1IpcClient, ensureSecureDirectory } = await load(
   "host-client",
 );
 const { SilvermoonCore, abiVersion } = await load("SM_CORE", "core");
+const kernelOptions = await publicationKernelOptions(process.env.SM_IPAB);
 
 function cut(point) {
   writeSync(1, `${point}\n`);
@@ -84,6 +86,7 @@ await startDaemon({
           stateDir,
           initTrust: true,
           maintenanceIntervalMs: 0,
+          ...kernelOptions,
         }),
       createClient(stateDir) {
         const client = new L1IpcClient({ stateDir });

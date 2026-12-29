@@ -382,6 +382,10 @@ export async function managedPublication(
       if (!checked.success) throw new BusinessError("UNAVAILABLE");
       return checked.data;
     };
+    const bindingFor = (value: ReturnType<typeof policy>, role: string) =>
+      (Object.hasOwn(value.roleBindings, role)
+        ? value.roleBindings[role]
+        : null) ?? value.defaultBinding;
     const executionFacts = (scope: string): StoredExecution[] =>
       journal.facts("executions", scope).map(({ key, value }) => {
         if (!record(value)) throw new BusinessError("UNAVAILABLE");
@@ -506,7 +510,7 @@ export async function managedPublication(
       {
         scope: string;
         target: WorkerTarget;
-        policyVersion: number;
+        bindingKey: string;
         cancel: AbortController;
         active: boolean;
         roleCid?: string;
@@ -516,6 +520,9 @@ export async function managedPublication(
         done: Promise<void>;
       }
     >();
+    const bindingCurrent = (run: NonNullable<ReturnType<typeof workers.get>>) =>
+      canonical(bindingFor(policy(run.scope), run.target.role)) ===
+      run.bindingKey;
     const workerCurrent = (dispatch: WorkerDispatch) => {
       if (dispatch.runtimeId !== runtimeId) return false;
       if (!app) return true;
@@ -523,6 +530,7 @@ export async function managedPublication(
       const found = executionFacts(dispatch.squadId).find(
         ({ id }) => id === dispatch.executionId,
       );
+      const run = workers.get(dispatch.executionId);
       return (
         !!found &&
         found.status === "running" &&
@@ -532,9 +540,7 @@ export async function managedPublication(
         found.stageId === dispatch.stageId &&
         found.dispatchId === dispatch.dispatchId &&
         found.role === dispatch.role &&
-        (!workers.has(dispatch.executionId) ||
-          workers.get(dispatch.executionId)?.policyVersion ===
-            policy(dispatch.squadId).version)
+        (!run || bindingCurrent(run))
       );
     };
     const access = (grant: Grant) => {
@@ -610,11 +616,7 @@ export async function managedPublication(
       root: string,
       run: NonNullable<ReturnType<typeof workers.get>>,
     ) => {
-      if (
-        !app ||
-        run.cancel.signal.aborted ||
-        policy(run.scope).version !== run.policyVersion
-      )
+      if (!app || run.cancel.signal.aborted || !bindingCurrent(run))
         return false;
       const reader = host.reader(root);
       if (!(await app.workerCurrent(reader, run.target))) return false;
@@ -853,6 +855,7 @@ export async function managedPublication(
       const id = uuidV7(timestamp);
       const historyKey = workerHistoryKey(target);
       const currentPolicy = policy(scope);
+      const bound = bindingFor(currentPolicy, role);
       const value: ExecutionFact = {
         id,
         generation,
@@ -935,7 +938,7 @@ export async function managedPublication(
       const run: NonNullable<ReturnType<typeof workers.get>> = {
         scope,
         target,
-        policyVersion: currentPolicy.version,
+        bindingKey: canonical(bound),
         cancel: new AbortController(),
         active: false,
         done: Promise.resolve(),
@@ -947,7 +950,7 @@ export async function managedPublication(
       const isCurrent = () =>
         !run.cancel.signal.aborted &&
         !journal.blocked(scope) &&
-        policy(scope).version === run.policyVersion &&
+        bindingCurrent(run) &&
         activeExecutions(scope, generation).some(
           (entry) => entry.id === id && !entry.revoked,
         );
@@ -963,12 +966,7 @@ export async function managedPublication(
         const stopDeadline = AbortSignal.timeout(45_000);
         try {
           const history = decodeWorkerHistory(claimed["history"]);
-          const binding = worker.resolveBinding(
-            Object.hasOwn(currentPolicy.roleBindings, role)
-              ? (currentPolicy.roleBindings[role] ?? null)
-              : null,
-            currentPolicy.defaultBinding,
-          );
+          const binding = worker.resolveBinding(bound, null);
           const adapter = await adapters.resolve(binding.adapter);
           const signal = AbortSignal.any([run.cancel.signal, stopDeadline]);
           const reader = host.reader(root);

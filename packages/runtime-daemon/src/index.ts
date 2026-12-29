@@ -27,7 +27,7 @@ export type {
 export { BusinessError, NotDelivered } from "./rpc.js";
 export { ResourcePool, SquadRouter } from "./supervisor.js";
 export type { SquadInstance } from "./supervisor.js";
-export { startControlled } from "./process-host.js";
+export { publicationKernel, startControlled } from "./process-host.js";
 export { Executions } from "./executions.js";
 export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
