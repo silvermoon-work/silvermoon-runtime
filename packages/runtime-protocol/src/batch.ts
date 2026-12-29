@@ -3,6 +3,7 @@ import { defineBatch, ordinary } from "./actions.js";
 import type { ErrorCode } from "./actions.js";
 import { fail, pass, read, record, own } from "./check.js";
 import { checkBindingValues, checkTagValue } from "./tags.js";
+import { checkResultIdentity } from "./result-identity.js";
 import * as p from "./schema.js";
 import * as v from "./views.js";
 
@@ -215,13 +216,14 @@ export function checkBatchResult(params: BatchParams, input: unknown) {
     const checked = read(slot, value, path);
     if (!checked.ok) return checked;
     const payload = checked.value;
-    if (
-      item.method === "squad.get" &&
-      record(payload) &&
-      payload["id"] !== params.squadId
-    ) {
-      return fail("rpc.scope", `${path}/id`, "返回的小队与路由不一致");
-    }
+    const identity = checkResultIdentity(
+      item.method,
+      { ...item.params, squadId: params.squadId },
+      payload,
+      path,
+      "slot",
+    );
+    if (!identity.ok) return identity;
     if (
       params.mode.kind === "write" &&
       record(payload) &&

@@ -73,6 +73,252 @@ const writeBatch = (operations: unknown[]) => ({
 });
 const caseRoot = "../../../";
 
+const submission = (submissionId: number) => ({
+  submissionId,
+  previousSubmissionId: null,
+  summary: "",
+  status: "pending",
+  reviews: [],
+});
+const tagDetails = (id: string) => ({
+  definition: { id, type: "number", description: "", options: [] },
+  bindings: { items: [], next: null },
+});
+const coreVersion = { generation, rev: 1 };
+const extensionVersion = { generation, bundleCid: "bafy-result" };
+const submissionTarget = { taskId: "t1", stageId: "impl" };
+
+test.each([
+  {
+    method: "task.stage.submission.get",
+    input: { ...route, ...submissionTarget, submissionId: 1 },
+    good: { ...coreVersion, value: submission(1) },
+    bad: { ...coreVersion, value: submission(2) },
+    path: "/result/value/submissionId",
+  },
+  {
+    method: "tag.get",
+    input: params("tag.get"),
+    good: { ...extensionVersion, value: tagDetails("estimate") },
+    bad: { ...extensionVersion, value: tagDetails("other") },
+    path: "/result/value/definition/id",
+  },
+  {
+    method: "adapter.get",
+    input: params("adapter.get"),
+    good: value("adapter.get"),
+    bad: {
+      id: "a2",
+      status: "unprobed",
+      capabilities: [],
+      models: null,
+      options: null,
+      diagnostics: [],
+    },
+    path: "/result/id",
+  },
+  {
+    method: "execution.get",
+    input: params("execution.get"),
+    good: value("execution.get"),
+    bad: {
+      id: "e2",
+      ...submissionTarget,
+      kind: "worker",
+      status: "running",
+      startedAt: 1,
+      finishedAt: null,
+      result: { kind: "pending" },
+      diagnostics: [],
+    },
+    path: "/result/id",
+  },
+  {
+    method: "tag.create",
+    input: params("tag.create"),
+    good: value("tag.create"),
+    bad: { ...extensionVersion, value: { tagId: "other" } },
+    path: "/result/value/tagId",
+  },
+  {
+    method: "task.stage.insert",
+    input: params("task.stage.insert"),
+    good: value("task.stage.insert"),
+    bad: { ...coreVersion, value: { stageId: "other" } },
+    path: "/result/value/stageId",
+  },
+  {
+    method: "task.create",
+    input: {
+      ...params("task.create"),
+      identity: { kind: "specified", taskId: "t1" },
+    },
+    good: value("task.create"),
+    bad: { ...coreVersion, value: { taskId: "t2", status: "active" } },
+    path: "/result/value/taskId",
+  },
+  {
+    method: "task.get",
+    input: params("task.get"),
+    good: value("task.get"),
+    bad: {
+      ...coreVersion,
+      value: {
+        task: {
+          id: "t2",
+          title: "实现",
+          status: "active",
+          currentStageId: "impl",
+          priority: "normal",
+          tags: [],
+          blockers: [],
+        },
+        currentStageId: "impl",
+        blockers: [],
+        activeExecutions: [],
+      },
+    },
+    path: "/result/value/task/id",
+  },
+])(
+  "AC-3 复审: $method 拒绝形状合法但身份错配的独立结果",
+  ({ method, input, good, bad, path }) => {
+    const call = checked(method, input);
+    expect(checkResponse(call, result(good)).ok).toBe(true);
+    expect(checkResponse(call, result(bad))).toMatchObject({
+      ok: false,
+      issue: { rule: "result.identity", path },
+    });
+  },
+);
+
+test.each([
+  {
+    domain: "Core",
+    version: coreVersion,
+    operations: [1, 2].map((submissionId) =>
+      op("task.stage.submission.get", { ...submissionTarget, submissionId }),
+    ),
+    results: [submission(1), submission(2)],
+    path: "/result/results/0/submissionId",
+  },
+  {
+    domain: "扩展",
+    version: extensionVersion,
+    operations: ["a", "b"].map((tagId) =>
+      op("tag.get", { tagId, page, filter: [] }),
+    ),
+    results: [tagDetails("a"), tagDetails("b")],
+    path: "/result/results/0/definition/id",
+  },
+])(
+  "AC-7 复审: $domain 读批接受正序，拒绝同方法同形结果颠倒",
+  ({ version, operations, results, path }) => {
+    const call = checked("batch", readBatch(operations));
+    expect(checkResponse(call, result({ ...version, results })).ok).toBe(true);
+    expect(
+      checkResponse(
+        call,
+        result({ ...version, results: [...results].reverse() }),
+      ),
+    ).toMatchObject({
+      ok: false,
+      issue: { rule: "result.identity", path },
+    });
+  },
+);
+
+test.each([
+  {
+    method: "squad.setName",
+    input: params("squad.setName"),
+    output: coreVersion,
+  },
+  {
+    method: "tag.remove",
+    input: params("tag.remove"),
+    output: extensionVersion,
+  },
+  {
+    method: "batch",
+    input: writeBatch([op("squad.setName", { name: "研发" })]),
+    output: { ...coreVersion, results: [null] },
+  },
+  {
+    method: "batch",
+    input: writeBatch([op("tag.remove", { tagId: "estimate" })]),
+    output: { ...extensionVersion, results: [null] },
+  },
+])(
+  "AC-7 复审: $method 已有小队写入不能返回其他世代",
+  ({ method, input, output }) => {
+    const call = checked(method, input);
+    expect(checkResponse(call, result(output)).ok).toBe(true);
+    expect(
+      checkResponse(call, result({ ...output, generation: other })),
+    ).toMatchObject({
+      ok: false,
+      issue: { rule: "result.generation", path: "/result/generation" },
+    });
+    expect(
+      checkResponse(
+        call,
+        fault("STALE", { generation: other, rev: 1, reason: "世代已变化" }),
+      ).ok,
+    ).toBe(true);
+  },
+);
+
+test("AC-7 复审: Core 带值写槽可以为空，有值时仍核对身份", () => {
+  const { squadId, generation, ...child } = params("task.stage.insert");
+  expect(squadId).toBe(route.squadId);
+  expect(generation).toBe(coreVersion.generation);
+  const call = checked("batch", writeBatch([op("task.stage.insert", child)]));
+  for (const slot of [null, { stageId: "impl" }]) {
+    expect(
+      checkResponse(call, result({ ...coreVersion, results: [slot] })).ok,
+    ).toBe(true);
+  }
+  expect(
+    checkResponse(
+      call,
+      result({ ...coreVersion, results: [{ stageId: "other" }] }),
+    ),
+  ).toMatchObject({
+    ok: false,
+    issue: { rule: "result.identity", path: "/result/results/0/stageId" },
+  });
+});
+
+test("AC-7 复审: 读、新建及本机动作不套用写入世代约束", () => {
+  const read = checked(
+    "batch",
+    readBatch([
+      op("task.stage.submission.get", { ...submissionTarget, submissionId: 1 }),
+    ]),
+  );
+  expect(
+    checkResponse(
+      read,
+      result({ ...coreVersion, generation: other, results: [submission(1)] }),
+    ).ok,
+  ).toBe(true);
+  const create = checked("squad.create");
+  expect(
+    checkResponse(
+      create,
+      result({
+        ...coreVersion,
+        generation: other,
+        value: { id: squadId, name: "研发" },
+      }),
+    ).ok,
+  ).toBe(true);
+  expect(
+    checkResponse(checked("policy.put"), result(value("policy.put"))).ok,
+  ).toBe(true);
+});
+
 test.each(wireVectors)("$caseId ($source)", (vector) => {
   if (vector.kind === "event") {
     expect(vector.channel).toBe("sse");

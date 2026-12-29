@@ -37,6 +37,8 @@ checkRequest({ ...input, params: { page: { limit: 20 } } });
 5. `responseChannel` 选择 JSON、文件或 SSE。文件只校验独立元数据 `path/size/offset/length`（Wiki 另有 `ref`），字节不进入 JSON。`bytes` 候选要求请求范围完整匹配，不自动截短；`all` 允许零字节。相对路径按 `/` 分段，不接受绝对、盘符、UNC、空段、反斜杠、`.`、`..` 或 NUL；不替代服务端链接、权限和真实大小检查。
 6. `checkEvent` 校验已解帧的 `{event:"bundle",data:{cid}}` 或 `{event:"runtime",data:{runtimeId,rev}}`。`cid` 只比较相等；`rev` 对应同实例的 `executionRev`，换实例重新拉取。注释保活不产生事件；重连时两域各初始化一次；无跨域顺序、历史重放、订阅 ID 或 JSON 成功回执。`checkEvent` 不实现连接或重连。
 
+成功响应与批槽都会核对请求和返回中可直接对应的目标 ID；例如同一阶段读取提交 1、2 的批次不能按 2、1 返回。已有小队的协作/扩展写入（含写批）成功时须保留请求世代；`STALE` 错误仍可披露当前世代。
+
 ## 写入时间与幂等
 
 `uuidTime` 提取前 48 位 Unix 毫秒；`checkTime` 对写入使用调用方显式提供的 `nowMs/ttlMs/futureSkewMs`。未来差等于偏差可接受，年龄等于 TTL 即 `REQUEST_EXPIRED`；纯读忽略时效。无默认 TTL。以下是交由 Daemon 实现的状态契约，不是本包对持久状态的模拟：

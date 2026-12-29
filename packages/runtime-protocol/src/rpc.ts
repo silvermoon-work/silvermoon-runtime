@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { batchErrors, checkBatchResult } from "./batch.js";
+import { checkResultIdentity } from "./result-identity.js";
 import {
   arrayShape,
   checkData,
@@ -216,6 +217,35 @@ export function checkResponse<R extends Request>(
           )
         : read(actions[request.method].success, inputValue, "/result");
   if (!result.ok) return result;
+  const generation =
+    request.method === "batch"
+      ? request.params.mode.kind === "write"
+        ? request.params.mode.generation
+        : undefined
+      : actions[request.method].access === "write" &&
+          "generation" in request.params
+        ? request.params.generation
+        : undefined;
+  if (
+    generation !== undefined &&
+    (!record(result.value) ||
+      !("generation" in result.value) ||
+      result.value.generation !== generation)
+  ) {
+    return fail(
+      "result.generation",
+      "/result/generation",
+      "成功结果的世代与写入请求不一致",
+    );
+  }
+  const identity = checkResultIdentity(
+    request.method,
+    request.params,
+    result.value,
+    "/result",
+    "independent",
+  );
+  if (!identity.ok) return identity;
   if (request.method === "tag.list" || request.method === "tag.get") {
     const raw = result.value;
     const binding = checkBindingValues(
@@ -225,14 +255,6 @@ export function checkResponse<R extends Request>(
       "/result/value",
     );
     if (!binding.ok) return binding;
-  }
-  if (
-    request.method === "squad.get" &&
-    record(result.value) &&
-    "id" in result.value &&
-    result.value.id !== request.params.squadId
-  ) {
-    return fail("rpc.scope", "/result/id", "返回的小队与路由不一致");
   }
   if (
     "snapshot" in request.params &&
