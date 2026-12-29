@@ -272,6 +272,13 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
     items: [],
     next: null,
   });
+  assert.deepEqual(
+    await new AdapterDirectory(join(home, "absent-home"), supervisor).list({
+      limit: 1,
+      cursor: null,
+    }),
+    { items: [], next: null },
+  );
   await config([{ ...adapter, id: "beta" }, adapter]);
   const configFile = join(home, "adapters.json");
   const original = await readFile(configFile);
