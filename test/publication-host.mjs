@@ -2200,7 +2200,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "role.put",
             "role.remove",
           ],
-          expiresAt: Date.now() + 60_000,
+          expiresAt: Date.now() + 180_000,
         }).token;
       const created = await rpc(
         daemon.addresses.ipc,
