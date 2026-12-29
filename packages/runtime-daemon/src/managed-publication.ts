@@ -380,6 +380,7 @@ export async function managedPublication(
     const workerCurrent = (
       dispatch: Extract<Grant, { actor: "Worker" }>["dispatch"],
     ) => {
+      if (dispatch.runtimeId !== runtimeId) return false;
       if (!app) return true;
       const found = executionFacts(dispatch.squadId).find(
         ({ id }) => id === dispatch.executionId,

@@ -2191,6 +2191,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         expectedTaskRev,
         binding = execution,
         assignment = { kind: "proposal" },
+        runtimeId = daemon.addresses.bootId,
       ) =>
         daemon.grants.issue({
           actor: "Worker",
@@ -2217,13 +2218,23 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             role: dev,
             executionId: binding.id,
             dispatchId: binding.dispatchId,
-            runtimeId: daemon.addresses.bootId,
+            runtimeId,
             expectedTaskRev,
             active: true,
             assignment,
             createdBacklogIds: new Set(),
           },
         }).token;
+      assert.throws(
+        () =>
+          issueWorker(
+            before.task.rev,
+            execution,
+            { kind: "proposal" },
+            uuidV7(),
+          ),
+        { message: "WORKER_ISOLATION_UNAVAILABLE" },
+      );
       const competing = async (first, secondToken, second) => {
         const barrier = {
           entered: Promise.withResolvers(),
