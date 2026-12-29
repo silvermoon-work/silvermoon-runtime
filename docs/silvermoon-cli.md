@@ -32,7 +32,7 @@ silvermoon-cli review --squad <id> --generation <g> --task T --stage qa --submis
 silvermoon-cli artifact read --squad <id> --task T --stage qa --submission 3 --path report.md --offset 10 --length 20 --json
 ```
 
-多值参数逐次重复选项名，不使用逗号列表。`--scope all` 必须单独使用；否则每个 `--scope` 指向一份 JSON，如 `{"field":"taskId","value":"T"}`。`--filter` 同样使用一份 JSON 记录，例如 `{"field":"status","value":"active"}`；资产筛选 `--tag` 为标签存在。列表使用 SDK 分页，一次输出全部响应；可用 `--limit` 和 `--max-pages` 控制预算。支持快照的读可用 `--bundle-cid`；范围读取同时传 `--offset` 和 `--length`。`artifact diff` 默认对比上一个提交；`--from-submission` 可指定基准。
+多值参数逐次重复选项名，不使用逗号列表。只有字面选项 `--scope all` 表示全队，且必须单独使用；文件或 stdin 必须各提供一个 JSON 对象，如 `{"field":"taskId","value":"T"}`，不接受字符串 `"all"` 或数组。`--filter` 同样使用一份 JSON 记录，例如 `{"field":"status","value":"active"}`；资产筛选 `--tag` 为标签存在。列表使用 SDK 分页，一次输出全部响应；可用 `--limit` 和 `--max-pages` 控制预算。支持快照的读可用 `--bundle-cid`；范围读取同时传 `--offset` 和 `--length`。`artifact diff` 默认对比上一个提交；`--from-submission` 可指定基准。
 
 ### 文本与确认
 
@@ -104,6 +104,8 @@ const { child, finished } = launcher.launch({
 ## JSON、退出码与恢复
 
 `--json` 的 stdout 为一行 UTF-8 对象：`schemaVersion`（当前为 1）、`command`、`ok`、`squadId`、`requests`、`data`、`error`。`requests` 只列写尝试的原 `method` 和 SDK 请求 `id`。分页结果在 `data.pages`；文件结果为 `{meta,encoding:"base64",content}`；`wait` 返回原事实 `matched` 或正常 `timeout`。错误诊断另写 stderr，默认中文输出不会打印确认、策略正文或原始错误。JSON **成功**结果保留已授权正文，请按敏感数据处理。
+
+写失败时 stderr 保留已知小队 ID、失败请求的方法和原 ID、提交状态与恢复提示。新队 Preset 批次明确未提交时会提示保留已建空队；`error.preset.retainedEmptySquad` 为 `null` 表示 SDK 未确认保留空队，不表示小队非空。建队结果不明时不要推断队号或重新创建；用原请求 ID 对账。
 
 | 退出码        | 含义                                                                        |
 | ------------- | --------------------------------------------------------------------------- |

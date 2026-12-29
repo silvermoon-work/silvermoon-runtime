@@ -75,8 +75,7 @@ const range = (v: Values) => {
     ? { kind: "bytes", offset: v.get("offset"), length: v.get("length") }
     : { kind: "all" };
 };
-const getScope = (v: Values) =>
-  v.get("scope") === "all" ? [] : v.many("scope");
+const getScope = (v: Values) => v.many("scope");
 const getFilters = (v: Values) =>
   v.items.flatMap(({ name, value }) =>
     name === "tag"

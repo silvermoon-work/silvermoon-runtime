@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { fork, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import fs from "node:fs";
 import {
@@ -5496,6 +5497,80 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         ),
         [{ gateId, outcome: "approved", summary: "role review" }],
       );
+      const approvalTarget = [
+        "review",
+        "--task",
+        taskId,
+        "--stage",
+        stageId,
+        "--submission",
+        String(secondSubmission),
+        "--gate",
+        userGate.gateId,
+        "--generation",
+        generation,
+      ];
+      const reviewViaCli = (argv, input) =>
+        cliWithGrant(
+          home,
+          recoveredToken,
+          "andon-fixture",
+          [...argv, "--squad", squadId],
+          input,
+        );
+      const readSecond = async () => {
+        const reply = await invoke(
+          recoveredToken,
+          "task.stage.submission.get",
+          {
+            taskId,
+            stageId,
+            submissionId: secondSubmission,
+          },
+        );
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const blank = await reviewViaCli(
+        [...approvalTarget, "--decision", "approve", "--confirmation", "-"],
+        " \t\r\n",
+      );
+      const confirmation = join(home, "confirmed-rejection.txt");
+      await writeFile(confirmation, "PRIVATE_CONFIRMATION_FIXTURE");
+      const rejectionArgs = [
+        ...approvalTarget,
+        "--decision",
+        "reject",
+        "--confirmation",
+        confirmation,
+        "--reason",
+        "-",
+      ];
+      const blankReason = await reviewViaCli(rejectionArgs, " \t\r\n");
+      for (const invalid of [blank, blankReason]) {
+        assert.equal(invalid.exit, 2, JSON.stringify(invalid));
+        assert.deepEqual(invalid.requests, []);
+      }
+      assert.deepEqual(await readSecond(), retained.result);
+      const rejection = await reviewViaCli(
+        rejectionArgs,
+        "PRIVATE_REJECTION_FIXTURE",
+      );
+      assert.equal(rejection.exit, 0, JSON.stringify(rejection));
+      assert.deepEqual(
+        rejection.requests.map(({ method }) => method),
+        ["task.stage.submission.review"],
+      );
+      assert.equal(rejection.data.value.submissionStatus, "rejected");
+      assert.equal(rejection.data.value.consensusRev, null);
+      const afterRejection = (await readSecond()).value;
+      assert.equal(afterRejection.status, "rejected");
+      assert.equal(
+        afterRejection.reviews.find(
+          (review) => review.gateId === userGate.gateId,
+        )?.outcome,
+        "rejected",
+      );
     } finally {
       await daemon.stop();
     }
@@ -5615,12 +5690,14 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
         "role.get",
         "template.list",
         "template.get",
+        "template.remove",
         "checker.list",
         "checker.get",
         "wiki.get",
         "wiki.list",
         "runtime.status",
         "runtime.subscribe",
+        "runtime.attention",
         "task.create",
         "task.get",
         "task.close",
@@ -5649,6 +5726,9 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
           input = "",
           shell = false,
           principal = randomUUID(),
+          machine = true,
+          waitCheck,
+          expectedRpcCount,
         } = {},
       ) => {
         const token = daemon.grants.issue({
@@ -5659,8 +5739,15 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
           ...(bridge && !scope.length ? { allowPresetBootstrap: true } : {}),
           expiresAt: Date.now() + 120_000,
         }).token;
-        const stdio = ["pipe", "pipe", "pipe"];
-        const args = [...argv, "--json"];
+        const inject = windows && waitCheck === "cancel";
+        const stdio = ["pipe", "pipe", "pipe", ...(inject ? ["ipc"] : [])];
+        const args = machine ? [...argv, "--json"] : argv;
+        const preload = inject
+          ? [
+              "--import",
+              "data:text/javascript,process.once('message',()=>{process.disconnect();process.emit('SIGINT')})",
+            ]
+          : [];
         const bin = fileURLToPath(
           new URL("../packages/silvermoon-cli/dist/bin.js", import.meta.url),
         );
@@ -5677,7 +5764,7 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
                   ? windows
                     ? ["-NoProfile", "-NonInteractive", "-File", inputScript]
                     : [inputScript, ...args]
-                  : [bin, ...args],
+                  : [...preload, bin, ...args],
                 {
                   stdio,
                   windowsHide: true,
@@ -5698,12 +5785,63 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
         const stderr = [];
         child.stdout.on("data", (chunk) => stdout.push(chunk));
         child.stderr.on("data", (chunk) => stderr.push(chunk));
+        const eventClosed = Promise.withResolvers();
+        let watching = false;
+        let interrupted = false;
+        let rpcCount = 0;
+        const serverRequests = diagnosticsChannel("http.server.request.start");
+        const onRequest = ({ request, response }) => {
+          if (request.headers.authorization !== `Bearer ${token}`) return;
+          if (request.url === "/rpc") rpcCount++;
+          if (request.url === "/events") {
+            watching = true;
+            response.once("close", eventClosed.resolve);
+          } else if (
+            watching &&
+            request.url === "/rpc" &&
+            waitCheck === "cancel" &&
+            !interrupted
+          ) {
+            interrupted = true;
+            // Windows does not deliver SIGINT via child.kill; exercise the bin's handler in-process.
+            if (inject) child.send("interrupt");
+            else child.kill("SIGINT");
+          }
+        };
+        const track = waitCheck || expectedRpcCount !== undefined;
+        if (track) serverRequests.subscribe(onRequest);
         child.stdin.end(input);
-        const [exit] = await once(child, "close");
-        await finished;
-        const diagnostic = Buffer.concat(stderr).toString("utf8");
-        assert.ok(!diagnostic.includes(token));
-        return { exit, ...JSON.parse(Buffer.concat(stdout).toString("utf8")) };
+        try {
+          const [exit] = await once(
+            child,
+            "close",
+            waitCheck ? { signal: AbortSignal.timeout(15_000) } : {},
+          );
+          await finished;
+          if (expectedRpcCount !== undefined)
+            assert.equal(rpcCount, expectedRpcCount);
+          if (waitCheck) {
+            assert.equal(watching, true);
+            assert.equal(interrupted, waitCheck === "cancel");
+            await Promise.race([
+              eventClosed.promise,
+              delay(2_000, undefined, { ref: false }).then(() =>
+                assert.fail("CLI left the SSE stream open"),
+              ),
+            ]);
+          }
+          const diagnostic = Buffer.concat(stderr).toString("utf8");
+          const text = Buffer.concat(stdout).toString("utf8");
+          assert.ok(!diagnostic.includes(token));
+          assert.ok(!text.includes(token));
+          return machine
+            ? { exit, diagnostic, ...JSON.parse(text) }
+            : { exit, diagnostic, text };
+        } finally {
+          if (track) serverRequests.unsubscribe(onRequest);
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill();
+        }
       };
       const base = [
         "preset",
@@ -5777,6 +5915,30 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
       );
       assert.equal(idle.exit, 0, JSON.stringify(idle));
       assert.equal(idle.data.matched[0].condition, "squad-idle");
+      const wait = [
+        "wait",
+        ...team,
+        "--scope",
+        "all",
+        "--condition",
+        "andon",
+        "--timeout-ms",
+      ];
+      const timedOut = await cli([...wait, "500"], {
+        scope,
+        waitCheck: "timeout",
+      });
+      assert.equal(timedOut.exit, 0, JSON.stringify(timedOut));
+      assert.deepEqual(timedOut.data, { outcome: "timeout", matched: [] });
+      assert.deepEqual(timedOut.requests, []);
+      const cancelled = await cli([...wait, "60000"], {
+        scope,
+        waitCheck: "cancel",
+      });
+      assert.equal(cancelled.exit, 130, JSON.stringify(cancelled));
+      assert.equal(cancelled.data, null);
+      assert.match(cancelled.diagnostic, /本地操作已取消/);
+      assert.deepEqual(cancelled.requests, []);
       const task = await cli(
         [
           "task",
@@ -6145,66 +6307,174 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
           bytes,
         );
       }
+      const historical = (args, cid, scope) =>
+        [[], ["--path", "check.wasm"]].map((path) =>
+          cli(
+            [
+              "checker",
+              "get",
+              ...args,
+              "--ref",
+              oldRef,
+              "--bundle-cid",
+              cid,
+              ...path,
+            ],
+            { scope },
+          ),
+        );
+      const [oldInfo, oldFile] = await Promise.all(
+        historical(team, updated.data.bundleCid, scope),
+      );
+      assert.equal(oldInfo.exit, 0, JSON.stringify(oldInfo));
+      assert.equal(oldInfo.data.value.id, "quality");
+      assert.equal(oldFile.exit, 0, JSON.stringify(oldFile));
+      assert.deepEqual(Buffer.from(oldFile.data.content, "base64"), wasm[1]);
+      const withoutReference = await cli(
+        [
+          "template",
+          "remove",
+          ...team,
+          "--id",
+          "workflow",
+          "--expected-ref",
+          templateRef,
+          "--generation",
+          updated.data.generation,
+        ],
+        { scope },
+      );
+      assert.equal(withoutReference.exit, 0, JSON.stringify(withoutReference));
+      for (const reply of await Promise.all([
+        ...historical(team, withoutReference.data.bundleCid, scope),
+        ...historical(team, imported.data.result.bundleCid, scope),
+        ...historical(
+          roundTripTeam,
+          reimported.data.result.bundleCid,
+          roundTripScope,
+        ),
+      ])) {
+        assert.equal(reply.exit, 3, JSON.stringify(reply));
+        assert.equal(reply.error.code, "NOT_FOUND");
+        assert.equal(reply.data, null);
+        assert.deepEqual(reply.requests, []);
+      }
       for (const kind of ["reject", "batch-ack", "create-ack"]) {
-        const beforeStaging = staging;
-        const beforeRelease = released;
-        const fault = {
-          kind,
-          principal: randomUUID(),
-          publications: 0,
-          batchIds: new Set(),
-        };
-        presetFault = fault;
-        const result = await cli(
-          [
-            "preset",
-            "import",
-            "--squad",
-            "new",
-            "--name",
+        for (const machine of [true, false]) {
+          const beforeStaging = staging;
+          const beforeRelease = released;
+          const fault = {
             kind,
-            "--description",
-            "-",
-            "--from",
-            small,
-          ],
-          { bridge: true, principal: fault.principal },
-        );
-        presetFault = undefined;
-        assert.equal(
-          result.exit,
-          kind === "reject" ? 5 : 4,
-          JSON.stringify(result),
-        );
-        assert.deepEqual(
-          result.requests.map(({ method }) => method),
-          kind === "create-ack" ? ["squad.create"] : ["squad.create", "batch"],
-        );
-        assert.equal(result.error.id, result.requests.at(-1).id);
-        assert.equal(
-          result.error.code,
-          kind === "reject" ? "FORBIDDEN" : "COMMIT_UNKNOWN",
-        );
-        assert.equal(fault.publications, kind === "reject" ? 0 : 1);
-        assert.equal(staging - beforeStaging, 4);
-        assert.equal(released - beforeRelease, kind === "reject" ? 4 : 0);
-        if (kind === "create-ack") {
-          assert.equal(result.error.preset?.squadId ?? null, null);
-          assert.equal(fault.batchIds.size, 0);
-          continue;
-        }
-        assert.deepEqual([...fault.batchIds], [result.error.id]);
-        assert.equal(result.error.preset.squadId, fault.squadId);
-        assert.equal(result.error.preset.retainedEmptySquad, kind === "reject");
-        if (kind === "reject") {
-          const retained = await cli(
-            ["role", "list", "--squad", fault.squadId],
+            principal: randomUUID(),
+            publications: 0,
+            batchIds: new Set(),
+          };
+          presetFault = fault;
+          const result = await cli(
+            [
+              "preset",
+              "import",
+              "--squad",
+              "new",
+              "--name",
+              `${kind}-${machine}`,
+              "--description",
+              "-",
+              "--from",
+              small,
+            ],
             {
-              scope: [fault.squadId],
+              bridge: true,
+              principal: fault.principal,
+              machine,
+              input: "PRIVATE_PRESET_FIXTURE",
+              expectedRpcCount: kind === "create-ack" ? 1 : 2,
             },
           );
-          assert.equal(retained.exit, 0, JSON.stringify(retained));
-          assert.deepEqual(retained.data.pages[0].value.items, []);
+          presetFault = undefined;
+          assert.equal(
+            result.exit,
+            kind === "reject" ? 5 : 4,
+            JSON.stringify(result),
+          );
+          const expectedCode =
+            kind === "reject" ? "FORBIDDEN" : "COMMIT_UNKNOWN";
+          assert.match(result.diagnostic, new RegExp(expectedCode));
+          assert.match(
+            result.diagnostic,
+            new RegExp(
+              `提交状态：${kind === "reject" ? "rejected" : "unknown"}`,
+            ),
+          );
+          assert.ok(!JSON.stringify(result).includes("PRIVATE_PRESET_FIXTURE"));
+          assert.ok(!result.diagnostic.includes(small));
+          assert.equal(fault.publications, kind === "reject" ? 0 : 1);
+          assert.equal(staging - beforeStaging, 4);
+          assert.equal(released - beforeRelease, kind === "reject" ? 4 : 0);
+          if (!machine) {
+            assert.equal(result.text, "");
+            if (kind === "create-ack") {
+              assert.match(result.diagnostic, /方法：squad.create/);
+              assert.match(result.diagnostic, /请求 ID：[0-9a-f-]{36}/);
+              assert.match(result.diagnostic, /小队 ID 未知/);
+              assert.equal(fault.batchIds.size, 0);
+            } else {
+              assert.equal(fault.batchIds.size, 1);
+              assert.match(
+                result.diagnostic,
+                new RegExp(`请求 ID：${[...fault.batchIds][0]}`),
+              );
+              assert.match(result.diagnostic, /建队请求 ID：[0-9a-f-]{36}/);
+              assert.match(result.diagnostic, /方法：batch/);
+              assert.match(
+                result.diagnostic,
+                new RegExp(`小队：${fault.squadId}`),
+              );
+              assert.match(
+                result.diagnostic,
+                kind === "reject" ? /已保留新建空队/ : /不要以新请求重放/,
+              );
+            }
+            continue;
+          }
+          assert.deepEqual(
+            result.requests.map(({ method }) => method),
+            kind === "create-ack"
+              ? ["squad.create"]
+              : ["squad.create", "batch"],
+          );
+          assert.equal(result.error.id, result.requests.at(-1).id);
+          assert.equal(
+            result.error.code,
+            kind === "reject" ? "FORBIDDEN" : "COMMIT_UNKNOWN",
+          );
+          assert.equal(
+            result.error.commit,
+            kind === "reject" ? "rejected" : "unknown",
+          );
+          if (kind === "create-ack") {
+            assert.equal(result.squadId, null);
+            assert.equal(result.error.preset?.squadId ?? null, null);
+            assert.equal(fault.batchIds.size, 0);
+            continue;
+          }
+          assert.deepEqual([...fault.batchIds], [result.error.id]);
+          assert.equal(result.error.preset.squadId, fault.squadId);
+          assert.equal(result.squadId, fault.squadId);
+          assert.equal(
+            result.error.preset.retainedEmptySquad,
+            kind === "reject" ? true : null,
+          );
+          if (kind === "reject") {
+            const retained = await cli(
+              ["role", "list", "--squad", fault.squadId],
+              {
+                scope: [fault.squadId],
+              },
+            );
+            assert.equal(retained.exit, 0, JSON.stringify(retained));
+            assert.deepEqual(retained.data.pages[0].value.items, []);
+          }
         }
       }
       assert.deepEqual(issues, []);

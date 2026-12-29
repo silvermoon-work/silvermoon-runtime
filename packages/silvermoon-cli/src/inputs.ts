@@ -241,12 +241,9 @@ export async function materialize(
   const result: Values["items"] = [];
   for (const { name, value } of entries) {
     const { kind } = slots[name]!;
+    if (kind === "scope" && value === "all") continue;
     let decoded: unknown = value;
-    if (
-      typeof value === "string" &&
-      isInput({ kind }) &&
-      !(kind === "scope" && value === "all")
-    ) {
+    if (typeof value === "string" && isInput({ kind })) {
       try {
         const bytes =
           value === "-"
@@ -262,6 +259,10 @@ export async function materialize(
           `--${name} 必须是合规的 UTF-8 ${kind === "text" ? "文本" : "JSON"} 文件或 -。`,
         );
       }
+      if (kind === "scope" && !object(decoded))
+        throw new InputError(
+          "--scope 的每个文件或管道必须包含一个 JSON 作用域对象。",
+        );
     } else if (kind === "positive" || kind === "number")
       decoded = Number(value);
     result.push({ name, value: decoded });

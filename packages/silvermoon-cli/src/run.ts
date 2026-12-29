@@ -252,7 +252,7 @@ function failure(cause: unknown, signal: AbortSignal) {
       preset: preset
         ? {
             squadId: preset.squadId ?? null,
-            retainedEmptySquad: preset.retainedEmptySquad ?? false,
+            retainedEmptySquad: preset.retainedEmptySquad ?? null,
             entry: preset.entry ?? null,
           }
         : null,
@@ -262,7 +262,7 @@ function failure(cause: unknown, signal: AbortSignal) {
   };
 }
 
-function human(label: string, data: unknown) {
+function human(command: string | null, label: string, data: unknown) {
   if (
     object(data) &&
     data.encoding === "base64" &&
@@ -285,10 +285,14 @@ function human(label: string, data: unknown) {
     ["id", "ID"],
     ["squadId", "小队"],
     ["name", "名称"],
+    ["title", "标题"],
     ["taskId", "任务"],
     ["stageId", "阶段"],
+    ["currentStageId", "当前阶段"],
     ["gateId", "门禁"],
     ["submissionId", "提交"],
+    ["currentSubmissionId", "当前提交"],
+    ["previousSubmissionId", "上次提交"],
     ["executionId", "执行"],
     ["tagId", "标签"],
     ["bulletinId", "公告"],
@@ -297,16 +301,27 @@ function human(label: string, data: unknown) {
     ["bundleCid", "快照"],
     ["rev", "修订"],
     ["executionRev", "执行修订"],
+    ["runtimeId", "运行实例"],
     ["andonRev", "安灯修订"],
+    ["contractRev", "合同修订"],
+    ["consensusRev", "共识修订"],
     ["version", "版本"],
     ["path", "条目"],
+    ["entry", "入口"],
+    ["promptPath", "提示词路径"],
     ["ref", "引用"],
     ["squadStatus", "小队状态"],
     ["runtimeStatus", "运行状态"],
     ["status", "状态"],
+    ["submissionStatus", "提交状态"],
     ["outcome", "结果"],
     ["condition", "条件"],
     ["priority", "优先级"],
+    ["proposer", "提案角色"],
+    ["concurrency", "并发"],
+    ["concurrencyLimit", "并发上限"],
+    ["size", "字节数"],
+    ["type", "类型"],
   ]);
   const containers = [
     "pages",
@@ -320,20 +335,85 @@ function human(label: string, data: unknown) {
     "definition",
     "stages",
     "gates",
+    "reviews",
+    "models",
+    "files",
+    "tags",
+    "target",
+    "parameters",
+    "skills",
   ];
-  function collect(value: unknown) {
+  const scalar = (value: string | number) =>
+    visible(String(value)).replaceAll("\n", "\\n");
+  function collect(value: unknown, kindLabel?: string) {
     if (Array.isArray(value)) {
-      value.forEach(collect);
+      value.forEach((item) => collect(item, kindLabel));
       return;
     }
     if (!object(value)) return;
+    if (command === "artifact diff" && typeof value.path === "string") {
+      const { kind, path } = value;
+      if (kind === "added" || kind === "removed" || kind === "modified")
+        facts.push(
+          `${{ added: "新增", removed: "删除", modified: "修改" }[kind]}：${scalar(path)}`,
+        );
+      return;
+    }
     const row = [...columns].flatMap(([key, title]) => {
       const field = value[key];
       return typeof field === "string" || typeof field === "number"
-        ? [`${title}：${visible(String(field))}`]
+        ? [`${title}：${scalar(field)}`]
         : [];
     });
+    if (typeof value.kind === "string")
+      row.unshift(`${kindLabel ?? "种类"}：${scalar(value.kind)}`);
+    if (kindLabel === "阻塞" && typeof value.count === "number")
+      row.push(`数量：${value.count}`);
+    if (typeof value.activeExecutions === "number")
+      row.push(`在途执行：${value.activeExecutions}`);
+    if (
+      typeof value.submissionStatus === "string" &&
+      value.consensusRev === null
+    )
+      row.push("共识：未达成");
+    if (value.currentStageId === null) row.push("当前阶段：无");
+    if (value.task && object(value.task)) {
+      collect({
+        ...value.task,
+        currentStageId: value.currentStageId,
+        blockers: value.blockers,
+      });
+      collect(value.activeExecutions);
+      return;
+    }
+    if (Array.isArray(value.blockers) && !value.blockers.length)
+      row.push("阻塞：无");
     if (row.length) facts.push(row.join("  "));
+    collect(value.blockers, "阻塞");
+    if (command === "adapter get") {
+      if (Array.isArray(value.capabilities))
+        for (const capability of value.capabilities)
+          if (typeof capability === "string")
+            facts.push(`能力：${scalar(capability)}`);
+      collect(value.options);
+    }
+    if (command === "policy get" || command === "policy put") {
+      const binding = (title: string, value: unknown) => {
+        if (
+          object(value) &&
+          typeof value.adapter === "string" &&
+          typeof value.model === "string"
+        )
+          facts.push(
+            `${title}  适配器：${scalar(value.adapter)}  模型：${scalar(value.model)}`,
+          );
+      };
+      if (value.defaultBinding === null) facts.push("默认绑定：无");
+      else binding("默认绑定", value.defaultBinding);
+      if (object(value.roleBindings))
+        for (const [role, target] of Object.entries(value.roleBindings))
+          binding(`角色：${scalar(role)}`, target);
+    }
     for (const key of containers) collect(value[key]);
   }
   collect(data);
@@ -604,9 +684,26 @@ export async function run(
     }
   }
   if (output.error) {
-    await io.stderr(
-      `${output.error.message}${output.error.id ? ` 请求 ID：${output.error.id}。` : ""}\n`,
-    );
+    const { error } = output;
+    const facts = [error.message];
+    if (squadId) facts.push(`小队：${squadId}。`);
+    else if (
+      command === "preset import" &&
+      error.method === "squad.create" &&
+      error.commit === "unknown"
+    )
+      facts.push("小队 ID 未知；请先核对建队结果。");
+    if (error.id) facts.push(`请求 ID：${error.id}。`);
+    if (error.method) facts.push(`方法：${error.method}。`);
+    if (error.commit) facts.push(`提交状态：${error.commit}。`);
+    if (error.preset?.retainedEmptySquad === true)
+      facts.push("已保留新建空队；请核对该小队，不要再次新建。");
+    else if (error.preset && error.commit === "unknown")
+      facts.push("无法确认已建小队是否仍为空；请只读核对。");
+    if (command === "preset import" && error.method === "batch")
+      for (const { method, id } of writeRequests)
+        if (method === "squad.create") facts.push(`建队请求 ID：${id}。`);
+    await io.stderr(`${facts.join(" ")}\n`);
   }
   if (machine)
     await io.stdout(
@@ -621,6 +718,6 @@ export async function run(
       })}\n`,
     );
   else if (!output.error)
-    await io.stdout(human(output.label ?? "操作", output.data));
+    await io.stdout(human(command, output.label ?? "操作", output.data));
   return output.exit;
 }
