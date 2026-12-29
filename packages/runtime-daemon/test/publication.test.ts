@@ -1,8 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "vitest";
+import { restoreIndexes } from "../src/derived-index.js";
 import {
   openPublication,
   type PrivatePublicationHost,
@@ -204,6 +205,135 @@ test.each([
   },
 );
 
+test("AC-08/09/10: a lost cancellation acknowledgement can be reconciled, but a missing candidate stays unknown", async () => {
+  const home = await mkdtemp(join(tmpdir(), "sm-cancel-"));
+  let token: string | null = null;
+  let pin: string | null = null;
+  let published = 0;
+  let canceled = 0;
+  const host: PrivatePublicationHost = {
+    verify: async () => {},
+    pair: async () => ({ root: null, fence: token }),
+    protect: async (_scope, _attempt, cid) => {
+      pin = cid;
+    },
+    protected: async (_scope, _attempt, cid) => pin === cid,
+    complete: async (cid) => pin === cid,
+    unprotect: async () => {
+      pin = null;
+    },
+    token: async (value) => value,
+    publish: async () => {
+      published++;
+      throw new Error("not acknowledged");
+    },
+    cancel: async (_scope, before, after) => {
+      expect(token).toBe(before);
+      canceled++;
+      token = after;
+      throw new Error("cancellation ACK lost");
+    },
+  };
+  const args = { home, host, homeId: "test-home" };
+  const input = {
+    key: "request",
+    fingerprint: "request",
+    scope: "scope",
+    timestamp: 100,
+    retainUntil: 200,
+    authorize() {},
+    async build() {
+      return {
+        candidate: "candidate",
+        generation: "generation",
+        result: null,
+      };
+    },
+  };
+  try {
+    let journal = openPublication({ ...args, initialize: true });
+    try {
+      await journal.recover();
+      await expect(journal.execute(input)).rejects.toMatchObject({
+        code: "COMMIT_UNKNOWN",
+      });
+    } finally {
+      await journal.close();
+    }
+    journal = openPublication(args);
+    try {
+      await journal.recover();
+      await expect(journal.execute(input)).rejects.toMatchObject({
+        code: "COMMIT_UNKNOWN",
+      });
+      pin = null;
+    } finally {
+      await journal.close();
+    }
+    journal = openPublication(args);
+    try {
+      await journal.recover();
+      await expect(journal.execute(input)).rejects.toMatchObject({
+        code: "COMMIT_UNKNOWN",
+      });
+      pin = "candidate";
+      await journal.recover();
+      await expect(journal.execute(input)).rejects.toMatchObject({
+        code: "UNAVAILABLE",
+      });
+      expect(canceled).toBe(1);
+      expect(published).toBe(1);
+    } finally {
+      await journal.close();
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("AC-01/11: discard damaged derived storage, reuse healthy partitions and refuse a changed source", async () => {
+  const home = await mkdtemp(join(tmpdir(), "sm-derived-"));
+  const root = join(home, "derived.sqlite");
+  let source = "tasks-v1";
+  let count = 0;
+  let change = false;
+  let fence = "initial";
+  const input = {
+    home,
+    scopes: ["scope"],
+    pair: async () => ({ root: "root", fence }),
+    resolve: async (path: string) => (path === "/tasks" ? source : null),
+    list: async () => {
+      count++;
+      if (change) fence = "next";
+      return [{ name: "task" }];
+    },
+  };
+  try {
+    await restoreIndexes(input);
+    await restoreIndexes(input);
+    expect(count).toBe(1);
+    source = "tasks-v2";
+    change = true;
+    await expect(restoreIndexes(input)).rejects.toThrow(
+      "DERIVED_SOURCE_CHANGED",
+    );
+    {
+      using db = new DatabaseSync(root, { readOnly: true });
+      expect(
+        db
+          .prepare("SELECT source_cid FROM partitions WHERE path='/tasks'")
+          .get()?.["source_cid"],
+      ).toBe("tasks-v1");
+    }
+    await writeFile(root, "not a SQLite database");
+    change = false;
+    await restoreIndexes(input);
+    expect(count).toBe(3);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 test("AC-03/05/10: cross-squad progress, duplicate exclusion, and expiry cannot resurrect a swept receipt", async () => {
   const home = await mkdtemp(join(tmpdir(), "sm-queue-"));
   const suspended = Promise.withResolvers<void>();

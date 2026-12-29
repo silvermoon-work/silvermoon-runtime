@@ -30,6 +30,7 @@ export type Entry = {
   candidate: string | null;
   fence: string | null;
   cancel: string | null;
+  cancelValue: string | null;
   plan: Plan | null;
   inputs: unknown;
   failed: BusinessError | null;
@@ -53,7 +54,7 @@ const schema = `
     key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, scope TEXT NOT NULL,
     attempt TEXT UNIQUE NOT NULL, t INTEGER NOT NULL, retain_until INTEGER NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('received','prepared','unknown','committed','failed')),
-    base TEXT, candidate TEXT, fence TEXT, cancel TEXT, plan TEXT, inputs TEXT NOT NULL,
+    base TEXT, candidate TEXT, fence TEXT, cancel TEXT, cancel_value TEXT, plan TEXT, inputs TEXT NOT NULL,
     error_code TEXT, error_index INTEGER, cleanup INTEGER NOT NULL DEFAULT 0 CHECK(cleanup IN (0,1))
   ) STRICT;
   CREATE INDEX requests_scope ON requests(scope,state);
@@ -158,6 +159,7 @@ function decodeEntry(row: Record<string, unknown>): Entry {
     candidate: nullable(row["candidate"]),
     fence: nullable(row["fence"]),
     cancel: nullable(row["cancel"]),
+    cancelValue: nullable(row["cancel_value"]),
     plan:
       row["plan"] === null ? null : decodePlan(JSON.parse(text(row["plan"]))),
     inputs: JSON.parse(text(row["inputs"])),
@@ -450,13 +452,13 @@ export function openFactStore(
           .run(key),
       );
     },
-    cancel(key: string, token: string) {
+    cancel(key: string, token: string, value: string) {
       change(
         db
           .prepare(
-            "UPDATE requests SET cancel=? WHERE key=? AND state IN ('prepared','unknown') AND cancel IS NULL",
+            "UPDATE requests SET cancel=?,cancel_value=? WHERE key=? AND state IN ('prepared','unknown') AND cancel IS NULL",
           )
-          .run(token, key),
+          .run(token, value, key),
       );
     },
     finish(

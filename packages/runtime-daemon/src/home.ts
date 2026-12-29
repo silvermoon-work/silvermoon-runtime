@@ -88,6 +88,8 @@ async function staleSocket(path: string) {
 export async function acquireHome(home: string) {
   if (!isWindows && process.platform !== "linux")
     throw new Error("HOME_PLATFORM_UNAVAILABLE");
+  if ((await lstat(home)).isSymbolicLink())
+    throw new Error("HOME_DIRECTORY_UNTRUSTED");
   const physical = await realpath(home);
   await checkDirectory(physical);
   const run = join(physical, "run");
@@ -106,8 +108,8 @@ export async function acquireHome(home: string) {
     }
     await checkFile(path, "file");
   }
-  const db = new DatabaseSync(path, { timeout: 0 });
   const identity = await lstat(path, { bigint: true });
+  const db = new DatabaseSync(path, { timeout: 0 });
   try {
     db.exec("BEGIN EXCLUSIVE");
   } catch (error) {

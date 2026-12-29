@@ -235,6 +235,7 @@ if (process.argv[2] === "--crash-writer") {
           home,
           recover: async () => {},
           stopExecutions: async () => {},
+          admitWorker: () => true,
           report,
           application: { authorize: () => true },
           publication: {
@@ -253,6 +254,7 @@ if (process.argv[2] === "--crash-writer") {
               source.path === "/fixture" &&
               (fixed === undefined || fixed.cid === fixtureCid),
             async build({ call, root, frozen }) {
+              assert.equal(root.localContent, undefined);
               const core = new SilvermoonCore({ root });
               const { name, generation } = call.request.params;
               if (call.request.method === "wiki.put") {
@@ -280,7 +282,7 @@ if (process.argv[2] === "--crash-writer") {
                 });
                 const edge = await core.query({
                   type: "stat",
-                  path: `/wiki/0949-${"x".repeat(240)}`,
+                  path: `wiki/0949-${"x".repeat(240)}`,
                 });
                 assert.equal(edge.cid, fixtureCid);
                 return {
@@ -368,6 +370,37 @@ if (process.argv[2] === "--crash-writer") {
               value: { id: squadId },
             } = created.result;
             const second = issue([squadId]);
+            const worker = daemon.grants.issue({
+              actor: "Worker",
+              principalId: "test-worker",
+              methods: ["squad.setName", "note.save"],
+              expiresAt: Date.now() + 60_000,
+              squadIds: [squadId],
+              dispatch: {
+                squadId,
+                generation,
+                dispatchId: uuidV7(),
+                executionId: uuidV7(),
+                runtimeId: daemon.addresses.bootId,
+                taskId: "fixture-task",
+                stageId: "fixture-stage",
+                role: "dev",
+                active: true,
+                expectedTaskRev: 1,
+                assignment: { kind: "proposal" },
+                createdBacklogIds: new Set(),
+              },
+            });
+            assert.equal(
+              (
+                await rpc(daemon.addresses.ipc, worker.token, "squad.setName", {
+                  squadId,
+                  generation,
+                  name: "not authorized",
+                })
+              ).error?.data?.code,
+              "FORBIDDEN",
+            );
             const path = `/homes/${homeId}/squads/${squadId}`;
             privateClient = client.localContent.private;
             const initial = await privateClient.content.inspect({
@@ -419,6 +452,19 @@ if (process.argv[2] === "--crash-writer") {
                 })
               ).result,
               policyResult.result,
+            );
+            assert.deepEqual(
+              await privateClient.content.snapshot(),
+              renamedRoot,
+            );
+            assert.deepEqual(
+              (
+                await rpc(daemon.addresses.ipc, worker.token, "note.save", {
+                  squadId,
+                  text: "local only",
+                })
+              ).result,
+              { version: 1 },
             );
             assert.deepEqual(
               await privateClient.content.snapshot(),
@@ -497,6 +543,23 @@ if (process.argv[2] === "--crash-writer") {
               target: initial.cid,
             });
             assert.notEqual(rolledBack.generation, generation);
+            assert.deepEqual(
+              (
+                await rpc(daemon.addresses.ipc, second.token, "policy.get", {
+                  squadId,
+                })
+              ).result,
+              policyResult.result,
+            );
+            assert.equal(
+              (
+                await rpc(daemon.addresses.ipc, worker.token, "note.save", {
+                  squadId,
+                  text: "late",
+                })
+              ).httpStatus,
+              401,
+            );
             assert.equal(
               (
                 await rpc(daemon.addresses.ipc, second.token, "squad.setName", {

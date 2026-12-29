@@ -18,6 +18,7 @@ import type { FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
 import { parseJson } from "./input.js";
+import { SquadVersions } from "./versions.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
@@ -125,6 +126,7 @@ export async function managedPublication(
   config: PublicationConfig,
   report: (code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN") => void,
   verifyOwner: () => Promise<void>,
+  runtimeId: string,
 ) {
   await verifyOwner();
   const ttlMs = config.ttlMs ?? 86_400_000;
@@ -190,6 +192,13 @@ export async function managedPublication(
         list: host.list,
       });
     });
+    const versions = new Map<string, SquadVersions>();
+    const updateVersion = (scope: string, localChanged: boolean) => {
+      const source = versions.get(scope);
+      if (!source) return;
+      if (localChanged) source.runtimeChanged();
+      void source.checkRoot().catch(() => report("DEPENDENCY_FAILURE"));
+    };
     const driver: PublicationDriver = {
       execute: journal.execute,
       blocked: journal.blocked,
@@ -197,6 +206,34 @@ export async function managedPublication(
       drain: journal.drain,
       ttlMs,
       futureSkewMs,
+      watch({ request }) {
+        if (!("squadId" in request.params))
+          throw new BusinessError("INVALID_ARGUMENT");
+        const { squadId } = request.params;
+        if (journal.blocked(squadId)) throw new BusinessError("UNAVAILABLE");
+        if (!journal.checkpoint(squadId).root)
+          throw new BusinessError("NOT_FOUND");
+        const prior = versions.get(squadId);
+        if (prior) return prior;
+        const source = new SquadVersions(
+          runtimeId,
+          () => {
+            const { root } = journal.checkpoint(squadId);
+            if (!root || journal.blocked(squadId))
+              throw new BusinessError("UNAVAILABLE");
+            return root;
+          },
+          () => report("DEPENDENCY_FAILURE"),
+        );
+        versions.set(squadId, source);
+        return source;
+      },
+      committed({ request }, scope) {
+        updateVersion(
+          scope,
+          request.method === "policy.put" || request.method === "note.save",
+        );
+      },
       async read({ request }) {
         if (request.method !== "squad.get" && request.method !== "policy.get")
           throw new BusinessError("UNAVAILABLE");
@@ -412,6 +449,7 @@ export async function managedPublication(
           retainUntil: timestamp + ttlMs,
           generation: intent.generation,
           authorize,
+          afterCommit: () => updateVersion(intent.scope, false),
           async build() {
             if (!journal.belongs(intent.scope, intent.target))
               throw new BusinessError("NOT_FOUND");

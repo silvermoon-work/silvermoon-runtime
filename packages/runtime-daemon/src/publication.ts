@@ -318,11 +318,17 @@ export function openPublication(options: Options) {
     let cancel = current.cancel;
     if (pair.fence === base.fence) {
       if (!cancel) {
-        cancel = await host.token(randomUUID());
+        const value = randomUUID();
+        cancel = await host.token(value);
         if (cancel === fence || cancel === base.fence)
           return uncertain(current);
         const token = cancel;
-        persist(() => store.cancel(key, token));
+        persist(() => store.cancel(key, token, value));
+      } else if (
+        !current.cancelValue ||
+        (await host.token(current.cancelValue)) !== cancel
+      ) {
+        return uncertain(current);
       }
       await verify();
       await host.cancel(scope, base.fence, cancel);
@@ -362,6 +368,7 @@ export function openPublication(options: Options) {
     busy: (scope: string) => queues.has(scope),
     belongs: store.belongs,
     scopes: store.scopes,
+    checkpoint: store.checkpoint,
     scope(key: string) {
       return store.entry(key)?.scope;
     },

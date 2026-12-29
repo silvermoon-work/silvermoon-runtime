@@ -113,6 +113,7 @@ export async function startDaemon(options: Options) {
         },
         options.report,
         owner.verify,
+        owner.bootId,
       );
     } else await options.recover(owner.home, owner.bootId);
     const application =

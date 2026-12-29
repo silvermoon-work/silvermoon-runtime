@@ -188,6 +188,8 @@ export type PublicationDriver = Pick<
   ttlMs: number;
   futureSkewMs: number;
   read?(call: Call): Promise<unknown>;
+  watch?(call: Call): VersionSource | Promise<VersionSource>;
+  committed?(call: Call, scope: string): void;
   freeze?(call: Call): Promise<unknown>;
   authorizeInputs?(call: Call, inputs: unknown): void;
   build(
@@ -480,8 +482,9 @@ export class Gateway {
     };
     this.#authorize(call);
     const app = this.options.application;
-    if (!app.watch) throw new BusinessError("UNAVAILABLE");
-    const source = await app.watch(call);
+    const watch = this.options.publication?.watch ?? app.watch?.bind(app);
+    if (!watch) throw new BusinessError("UNAVAILABLE");
+    const source = await watch(call);
     this.#authorize(call);
     return source;
   }
@@ -567,6 +570,7 @@ export class Gateway {
       ...(generation === undefined ? {} : { generation }),
       authorize,
       afterCommit: () => {
+        publication.committed?.(call, scope);
         if (request.method === "task.raiseAndon" && grant.actor === "Worker") {
           const { squadId, generation, taskId } = grant.dispatch;
           this.options.grants.revokeTask(squadId, generation, taskId);
