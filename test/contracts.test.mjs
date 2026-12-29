@@ -688,8 +688,8 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
           catch (error) { if (error.code !== "EBADF") throw error; }
         };
         writeFileSync(${JSON.stringify(proofFile)}, JSON.stringify({
-          env: Object.fromEntries(Object.entries(process.env)
-            .map(([key, value]) => [key.toUpperCase(), value])),
+          envKeys: Object.keys(process.env).map((key) => key.toUpperCase()),
+          systemRootMatches: process.env.SystemRoot === ${JSON.stringify(process.env.SystemRoot)},
           cwd: process.cwd(),
           stdio: [0, 1, 2].filter((fd) => stats(fd)),
           config: stats(${hostConfig.fd})?.isFile() ?? false,
@@ -786,7 +786,8 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
       await readFile(join(home, "checker-isolation.json"), "utf8"),
     );
     assert.deepEqual(await isolation, []);
-    assert.deepEqual(proof.env, { SYSTEMROOT: process.env.SystemRoot });
+    assert.deepEqual(proof.envKeys, ["SYSTEMROOT"]);
+    assert.equal(proof.systemRootMatches, true);
     assert.notEqual(proof.cwd, home);
     assert.deepEqual(proof.stdio, [0, 1, 2]);
     assert.equal(proof.config, false);
