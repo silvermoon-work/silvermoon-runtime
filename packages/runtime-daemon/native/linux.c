@@ -59,7 +59,11 @@ int main(int argc, char **argv) {
             close(nil);
             execv(argv[1], argv + 1);
         }
-        (void)write(setup[1], "!", 1);
+        ssize_t written;
+        do {
+            written = write(setup[1], "!", 1);
+        } while (written < 0 && errno == EINTR);
+        if (written != 1) _exit(1);
         _exit(2);
     }
     close(setup[1]);

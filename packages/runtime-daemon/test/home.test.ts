@@ -4,7 +4,6 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   readFile,
   readdir,
   rm,
@@ -12,16 +11,16 @@ import {
 } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { expect, it } from "vitest";
 import { startDaemon } from "../src/index.js";
 import { MemoryReceipts } from "../src/gateway.js";
 import { bindWindowsPipe } from "../src/windows-pipe.js";
+import { makeTestHome } from "./fixtures/home.js";
 
 it("AC-1 rejects broadly accessible Homes and rolls back an occupied IPC binding", async () => {
-  const home = await mkdtemp(join(tmpdir(), "sm-home-acl-"));
+  const home = await makeTestHome("sm-home-acl-");
   const windows = process.platform === "win32";
   const options = {
     home,
@@ -32,20 +31,27 @@ it("AC-1 rejects broadly accessible Homes and rolls back an occupied IPC binding
     report: () => {},
   };
   const listeners: (() => Promise<void>)[] = [];
-  const access = (args: string[]) => {
-    const result = spawnSync("icacls.exe", [home, ...args], {
+  const access = (directory: string, ...args: string[]) => {
+    const result = spawnSync("icacls.exe", [directory, ...args], {
       windowsHide: true,
     });
     expect(result.status).toBe(0);
   };
   try {
-    if (windows) access(["/grant", "*S-1-5-32-545:(RX)"]);
+    if (windows) access(home, "/grant", "*S-1-5-32-545:(RX)");
     else await chmod(home, 0o755);
     await expect(startDaemon(options)).rejects.toThrow(
       "HOME_DIRECTORY_UNTRUSTED",
     );
-    if (windows) access(["/remove:g", "*S-1-5-32-545"]);
-    else await chmod(home, 0o700);
+    if (windows) {
+      access(home, "/remove:g", "*S-1-5-32-545");
+      const run = join(home, "run");
+      access(run, "/grant", "*S-1-5-32-545:(RX)");
+      await expect(startDaemon(options)).rejects.toThrow(
+        "HOME_DIRECTORY_UNTRUSTED",
+      );
+      access(run, "/remove:g", "*S-1-5-32-545");
+    } else await chmod(home, 0o700);
     await expect(
       startDaemon({
         ...options,
@@ -165,8 +171,8 @@ function launch(home: string) {
 }
 
 it("AC-1 locks one physical Home across processes and recovers after a crash", async () => {
-  const home = await mkdtemp(join(tmpdir(), "sm-home-"));
-  const other = await mkdtemp(join(tmpdir(), "sm-home-"));
+  const home = await makeTestHome("sm-home-");
+  const other = await makeTestHome("sm-home-");
   const children: ReturnType<typeof launch>[] = [];
   function start(dir: string) {
     const server = launch(dir);

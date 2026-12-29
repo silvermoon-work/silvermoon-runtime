@@ -13,6 +13,7 @@ import { startDaemon } from "../src/index.js";
 import { MemoryReceipts, uuidV7 } from "../src/gateway.js";
 import { Executions } from "../src/executions.js";
 import { ResourcePool } from "../src/supervisor.js";
+import { makeTestHome } from "./fixtures/home.js";
 
 const command = `
   const { spawn } = require('node:child_process');
@@ -25,7 +26,7 @@ const command = `
 it.each(["crash", "hang"])(
   "AC-9 isolation closes A streams and trees on %s while B and Home respond",
   async (fault) => {
-    const dir = await mkdtemp(join(tmpdir(), "sm-isolate-"));
+    const dir = await makeTestHome("sm-isolate-");
     const file = join(dir, "descendant");
     const a = uuidV7();
     const b = uuidV7();
@@ -235,7 +236,7 @@ it("AC-9 cleanup releases only a confirmed lease after normal exit, not an uncon
 }, 12_000);
 
 it("AC-9 cleanup reaps managed descendants even if the request drain times out", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "sm-stop-"));
+  const dir = await makeTestHome("sm-stop-");
   const file = join(dir, "descendant");
   const entered = Promise.withResolvers<void>();
   const read = Promise.withResolvers<never[]>();
