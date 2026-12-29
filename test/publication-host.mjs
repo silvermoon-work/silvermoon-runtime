@@ -2211,9 +2211,24 @@ test(
           ],
         );
         const invoke = async (method, params) => {
-          const reply = await call(token, method, { squadId, ...params });
-          assert.ok(reply.result, JSON.stringify(reply));
-          return reply.result;
+          for (;;) {
+            const reply = await call(token, method, { squadId, ...params });
+            // Read-only observations can race the private root CAS and journal commit.
+            if (
+              [
+                "runtime.attention",
+                "task.stage.submission.list",
+                "execution.list",
+              ].includes(method) &&
+              reply.error?.data?.code === "UNAVAILABLE" &&
+              !deadline.aborted
+            ) {
+              await delay(25, undefined, { signal: deadline });
+              continue;
+            }
+            assert.ok(reply.result, JSON.stringify(reply));
+            return reply.result;
+          }
         };
         const host = factories.createClient(stateDir).localContent.private;
         for (const id of ["dev", "qa"]) {
@@ -3032,6 +3047,11 @@ for (const boundary of [
                 ).error?.data?.code,
                 "BUSY",
               );
+              await daemon.stop();
+              daemon = await start(false, true);
+              token = issue([squadId], methods);
+              assert.equal((await readExecution()).status, "cancelling");
+              assert.deepEqual(await attention(), [light]);
               await writeFile(proofPath, proof);
               await until(
                 "inherited execution's late proof",

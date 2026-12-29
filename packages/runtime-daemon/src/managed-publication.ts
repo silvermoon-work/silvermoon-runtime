@@ -2029,7 +2029,10 @@ export async function managedPublication(
           snapshot.kind === "worker" ? workerBasisKey(id) : checkerBasisKey(id),
         )?.value;
         if (!snapshot.launch && saved === undefined) continue;
-        if (boot && snapshot.launch) startupIsolation.add(id);
+        if (boot && snapshot.launch) {
+          startupIsolation.add(id);
+          pendingIsolation.add(scope);
+        }
         if (!boot && !(await treeEmpty(snapshot))) continue;
         const timestamp = Date.now();
         await journal.execute({
@@ -2162,12 +2165,12 @@ export async function managedPublication(
       if (stoppingRunner || isolationMaintenance) return;
       isolationMaintenance = (async () => {
         for (const scope of [...pendingIsolation])
-          await reconcileDetached(scope, false);
-      })()
-        .catch(() => report("DEPENDENCY_FAILURE"))
-        .finally(() => {
-          isolationMaintenance = undefined;
-        });
+          await reconcileDetached(scope, false).catch(() =>
+            report("DEPENDENCY_FAILURE"),
+          );
+      })().finally(() => {
+        isolationMaintenance = undefined;
+      });
     }, 1000).unref();
     const resolveRoleAt = async (
       scope: string,
