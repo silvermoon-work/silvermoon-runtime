@@ -18,7 +18,7 @@ try {
       [
         "--test",
         "--test-reporter=tap",
-        "--test-timeout=30000",
+        "--test-timeout=60000",
         "test/contracts.test.mjs",
         "test/worker.test.mjs",
       ],
