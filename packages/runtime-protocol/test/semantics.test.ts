@@ -377,6 +377,16 @@ test("AC-5: 联合按判别字段分支，不接受串支字段", () => {
 });
 
 test("AC-5: 标签定义、值和查询分支关联", () => {
+  for (const tagId of ["_estimate", "评审"]) {
+    expect(
+      checkRequest(request("tag.get", { ...params("tag.get"), tagId })).ok,
+    ).toBe(true);
+  }
+  for (const tagId of ["x/y", "x:y", "estimate.", "estimate ", "LPT1.txt"]) {
+    expect(
+      checkRequest(request("tag.get", { ...params("tag.get"), tagId })).ok,
+    ).toBe(false);
+  }
   for (const [type, options, valid, invalid] of [
     ["flag", [], true, false],
     ["string", [], "", 0],

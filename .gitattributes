@@ -1,0 +1,3 @@
+* text=auto eol=lf
+/docs/silvermoon-runtime-protocol.md -text !eol
+/docs/silvermoon-acp-profile.md -text !eol

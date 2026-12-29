@@ -18,9 +18,11 @@ export const relative = text.refine(
 export const directory = z.union([z.literal(""), relative]);
 export const tagId = relative.refine(
   (value) =>
-    /^[a-z0-9][a-z0-9_.-]*$/i.test(value) &&
-    !value.endsWith(".") &&
-    !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value),
+    !/[<>:"/|?*\x00-\x1f]/.test(value) &&
+    !/[. ]$/.test(value) &&
+    !/^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3]) *(?:\.|$)/i.test(
+      value,
+    ),
 );
 export const reference = <K extends string>(kind: K) =>
   text
