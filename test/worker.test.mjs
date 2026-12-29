@@ -426,20 +426,34 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   const original = run("load");
   const { history } = await original.handle.done;
   assert.ok(history);
-  const fresh = run("load", history);
-  cannotRefresh.add(fresh.executionId);
-  for (const next of [
-    fresh,
-    run("load", history, {
-      adapter: { ...original.adapter, id: "other" },
-      binding: { adapter: "other", model: "model-b", options: {} },
-    }),
-    run("load", history, {
-      binding: { adapter: "local", model: "model-a", options: {} },
-    }),
+  for (const [label, changes] of [
+    ["refresh refused", {}],
+    [
+      "different adapter",
+      {
+        adapter: { ...original.adapter, id: "other" },
+        binding: { adapter: "other", model: "model-b", options: {} },
+      },
+    ],
+    [
+      "different model",
+      { binding: { adapter: "local", model: "model-a", options: {} } },
+    ],
   ]) {
+    const next = run("load", history, changes);
+    if (label === "refresh refused") cannotRefresh.add(next.executionId);
     const result = await next.handle.done;
-    assert.equal(result.stopReason, "end_turn");
+    assert.equal(
+      result.stopReason,
+      "end_turn",
+      `${label}: ${result.diagnostics.join(",")}`,
+    );
+    assert.deepEqual(
+      (await next.trace()).filter(([method]) =>
+        ["session/new", "session/load", "session/resume"].includes(method),
+      ),
+      [["session/new", null, "role-v2"]],
+    );
     assert.notEqual(result.history.sessionId, history.sessionId);
   }
   await rename(otherDirectory, join(root, "old-other"));
