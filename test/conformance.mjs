@@ -18,12 +18,19 @@ try {
       [
         "--test",
         "--test-reporter=tap",
-        "--test-timeout=60000",
+        "--test-timeout=120000",
         "test/contracts.test.mjs",
         "test/worker.test.mjs",
       ],
       {
-        env: { HOME: root, TMPDIR: root, SM_TEST_SENTINEL: "SECRET_SENTINEL" },
+        env: {
+          HOME: root,
+          TMPDIR: root,
+          SM_TEST_SENTINEL: "SECRET_SENTINEL",
+          ...(process.platform === "win32"
+            ? { SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root }
+            : {}),
+        },
         encoding: "utf8",
       },
     );

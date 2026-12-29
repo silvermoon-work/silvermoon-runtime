@@ -14,10 +14,11 @@
     "format:check": "prettier --check .",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.execution.json --noEmit",
-    "build": "node scripts/clean.mjs && tsc -p packages/runtime-protocol && tsc -p packages/runtime-daemon && node scripts/build-platform.mjs && tsc -p scripts/tsconfig.json && node scripts/consume.mjs && tsc -p tsconfig.execution.json",
+    "build": "node scripts/clean.mjs && tsc -p packages/runtime-protocol && tsc -p packages/runtime-client && tsc -p packages/runtime-daemon && node scripts/build-platform.mjs && tsc -p scripts/tsconfig.json && node scripts/consume.mjs && node scripts/preset-target.mjs && tsc -p tsconfig.execution.json",
     "test": "vitest run",
     "coverage": "vitest run --coverage && node scripts/check-coverage.mjs",
-    "check": "npm run format:check && npm run lint && npm run build && npm run typecheck && npm test && npm run coverage && npm run conformance",
+    "check": "npm run format:check && npm run lint && npm run build && npm run typecheck && npm test && npm run coverage && npm run examples && npm run conformance",
+    "examples": "node examples/cli.mts && node examples/widget.mts",
     "conformance": "node test/conformance.mjs"
   },
   "dependencies": {

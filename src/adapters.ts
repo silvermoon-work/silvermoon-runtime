@@ -1,4 +1,4 @@
-import { open } from "node:fs/promises";
+import { open, stat } from "node:fs/promises";
 import { constants } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import type { Params, Result } from "@silvermoon-ai/runtime-protocol";
@@ -120,6 +120,12 @@ export class AdapterDirectory {
       );
     } catch (error) {
       if (errorCode(error) !== "ENOENT") fail("CONFIG_READ");
+      // Windows can return ENOENT when the parent exists but is a regular file.
+      const home = await stat(this.home).catch((error) => {
+        if (errorCode(error) === "ENOENT") return null;
+        fail("CONFIG_READ");
+      });
+      if (home && !home.isDirectory()) fail("CONFIG_READ");
       this.#observeConfig("missing");
       return { digest: "missing", rows: [] };
     }
