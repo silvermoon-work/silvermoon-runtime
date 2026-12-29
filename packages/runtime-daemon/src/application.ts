@@ -48,6 +48,7 @@ type Setup = {
   core: CoreModule;
   open(call: Call, squadId: string, fixed?: string): Promise<View>;
   scopes(): readonly string[];
+  loaded(squadId: string): boolean;
   created(grant: Grant): ReadonlySet<string>;
   factVersion(scope: string, table: FactWrite["table"], key: string): number;
 };
@@ -306,6 +307,38 @@ export function createApplication(setup: Setup) {
       blockers: blockers(task),
       activeExecutions: pending(string(task["id"])).map(brief),
     });
+    const matchedTasks = (scope: Params<"task.list">["scope"]) =>
+      [...tasks.values()].filter((task) => {
+        const id = string(task["id"]);
+        return (
+          canSee({ kind: "task", id }) &&
+          readScope(task, scope, tags.get(id) ?? [])
+        );
+      });
+    const status = (matched: readonly Entry[]): Result<"runtime.status"> => {
+      const active = matched.flatMap((task) => pending(string(task["id"])));
+      const counts = new Map<Blocker, number>();
+      let ready = false;
+      for (const task of matched) {
+        const reasons = blockers(task);
+        if (!reasons.length && current(task)) ready = true;
+        for (const { kind } of reasons)
+          counts.set(kind, (counts.get(kind) ?? 0) + 1);
+      }
+      return {
+        version: view.facts.version,
+        activeExecutions: active.length,
+        concurrencyLimit: view.facts.policy.concurrency,
+        squadStatus: active.some((entry) => entry.result.kind === "error")
+          ? "degraded"
+          : ready || active.length
+            ? "working"
+            : counts.size
+              ? "blocked"
+              : "idle",
+        blockers: [...counts].map(([kind, count]) => ({ kind, count })),
+      };
+    };
     const copyFacts = (taskId: string, andonRev?: number): FactWrite[] =>
       pending(taskId).map((entry) => ({
         table: "executions",
@@ -436,46 +469,9 @@ export function createApplication(setup: Setup) {
         case "runtime.status":
         case "runtime.attention": {
           const { scope } = request.params;
-          const matched = [...tasks.values()].filter((task) => {
-            const id = string(task["id"]);
-            return (
-              canSee({ kind: "task", id }) &&
-              readScope(task, scope, tags.get(id) ?? [])
-            );
-          });
-          if (request.method === "runtime.status") {
-            const activeExecutions = matched.reduce(
-              (sum, task) => sum + pending(string(task["id"])).length,
-              0,
-            );
-            const counts = new Map<Blocker, number>();
-            let ready = false;
-            for (const task of matched) {
-              const reasons = blockers(task);
-              if (!reasons.length && current(task)) ready = true;
-              for (const { kind } of reasons)
-                counts.set(kind, (counts.get(kind) ?? 0) + 1);
-            }
-            const degraded = facts.some(
-              (entry) =>
-                entry.result.kind === "error" && entry.status !== "finished",
-            );
-            return {
-              result: {
-                version: view.facts.version,
-                activeExecutions,
-                concurrencyLimit: view.facts.policy.concurrency,
-                squadStatus: degraded
-                  ? "degraded"
-                  : ready || activeExecutions
-                    ? "working"
-                    : counts.size
-                      ? "blocked"
-                      : "idle",
-                blockers: [...counts].map(([kind, count]) => ({ kind, count })),
-              },
-            };
-          }
+          const matched = matchedTasks(scope);
+          if (request.method === "runtime.status")
+            return { result: status(matched) };
           const items = [];
           for (const task of matched) {
             const taskId = string(task["id"]);
@@ -714,7 +710,19 @@ export function createApplication(setup: Setup) {
       }
       return { result };
     };
-    return { execute, content, core, ext, generation, page };
+    return {
+      execute,
+      content,
+      core,
+      ext,
+      generation,
+      page,
+      squad,
+      async overview() {
+        await populate();
+        return status(matchedTasks([]));
+      },
+    };
   };
   const open = async (call: Call) => {
     const { request } = call;
@@ -741,16 +749,41 @@ export function createApplication(setup: Setup) {
       for (const id of setup.scopes()) {
         if (!call.grant.squadIds.includes(id)) continue;
         const view = await setup.open(call, id);
-        const { name } = row(
-          await openCore(setup.core, view.root).query("squad.get"),
-        );
-        items.push({ id, name, runtimeStatus: "unloaded", cid: view.cid });
+        let name: unknown;
+        let runtimeStatus: Result<"squad.list">["items"][number]["runtimeStatus"] =
+          "unloaded";
+        const loaded = setup.loaded(id);
+        if (loaded) {
+          const scoped = await inspect(
+            {
+              ...call,
+              request: {
+                jsonrpc: "2.0",
+                id: call.request.id,
+                method: "runtime.status",
+                params: { squadId: id, scope: [] },
+              },
+            },
+            view,
+          );
+          name = scoped.squad["name"];
+          runtimeStatus = (await scoped.overview()).squadStatus;
+        } else
+          name = row(await openCore(setup.core, view.root).query("squad.get"))[
+            "name"
+          ];
+        items.push({
+          id,
+          name,
+          runtimeStatus,
+          stamp: [view.cid, loaded ? view.facts.version : null],
+        });
       }
       return cursors.page(
-        items.map(({ cid: _cid, ...entry }) => entry),
+        items.map(({ stamp: _stamp, ...entry }) => entry),
         call.request.params.page,
         call,
-        items.map(({ cid }) => cid),
+        items.map(({ stamp }) => stamp),
       );
     }
     const app = await open(call);

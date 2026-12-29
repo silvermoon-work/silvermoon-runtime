@@ -27,6 +27,7 @@ import { ref } from "./application-extension.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
+type SourcePosition = { source: Source; index?: number };
 
 export type PublicationConfig = {
   homeId: string;
@@ -101,7 +102,7 @@ function sourceValue(value: unknown): Source | undefined {
   return undefined;
 }
 
-function sources({ request }: Call): Source[] {
+function sources({ request }: Call): SourcePosition[] {
   function attachments(contract: unknown): unknown[] {
     if (!record(contract) || !Array.isArray(contract["attachments"]))
       throw new BusinessError("INVALID_ARGUMENT");
@@ -111,7 +112,7 @@ function sources({ request }: Call): Source[] {
     request.method === "batch"
       ? request.params.operations.map((op) => op.params)
       : [request.params];
-  return params.flatMap((item) => {
+  return params.flatMap((item, index) => {
     const inputs: unknown[] = [];
     if ("source" in item) inputs.push(item.source);
     if ("contract" in item) inputs.push(...attachments(item.contract));
@@ -126,9 +127,15 @@ function sources({ request }: Call): Source[] {
     return inputs.map((value) => {
       const source = sourceValue(value);
       if (!source) throw new BusinessError("INVALID_ARGUMENT");
-      return source;
+      return request.method === "batch" ? { source, index } : { source };
     });
   });
+}
+
+function sourceError(error: unknown, index: number | undefined): never {
+  if (index !== undefined && error instanceof BusinessError)
+    throw new BusinessError(error.code, index);
+  throw error;
 }
 
 function frozen(value: unknown): Frozen[] {
@@ -155,6 +162,7 @@ export async function managedPublication(
   runtimeId: string,
   cancelExecution?: (id: string) => Promise<void>,
   revokeExecution?: (id: string) => void,
+  isLoaded: (id: string) => boolean = () => false,
 ) {
   await verifyOwner();
   if (
@@ -333,6 +341,7 @@ export async function managedPublication(
       createApplication({
         core: config.core,
         scopes: journal.scopes,
+        loaded: isLoaded,
         created,
         factVersion: (scope, table, key) =>
           journal.factVersion(table, scope, key),
@@ -467,8 +476,9 @@ export async function managedPublication(
         const all = sources(call);
         if (all.length) await host.verify();
         const snapshot = all.length ? await host.snapshot() : "";
-        const found = await Promise.all(
-          all.map(async (source): Promise<Frozen> => {
+        const found: Frozen[] = [];
+        for (const { source, index } of all) {
+          try {
             if (source.kind === "ipab" && source.path !== "/")
               safePath(source.path.slice(1));
             if (!config.authorizeSource?.(call, source))
@@ -481,9 +491,11 @@ export async function managedPublication(
             const fixed = { source, snapshot, cid };
             if (!config.authorizeSource(call, source, fixed))
               throw new BusinessError("FORBIDDEN");
-            return fixed;
-          }),
-        );
+            found.push(fixed);
+          } catch (error) {
+            sourceError(error, index);
+          }
+        }
         return app
           ? {
               sources: found,
@@ -492,9 +504,17 @@ export async function managedPublication(
           : found;
       },
       authorizeInputs(call, inputs) {
-        for (const fixed of frozen(record(inputs) ? inputs["sources"] : inputs))
+        const positions = sources(call);
+        const entries = frozen(record(inputs) ? inputs["sources"] : inputs);
+        if (entries.length !== positions.length)
+          throw new BusinessError("UNAVAILABLE");
+        for (const [position, fixed] of entries.entries()) {
+          const { source, index } = positions[position]!;
+          if (canonical(source) !== canonical(fixed.source))
+            throw new BusinessError("UNAVAILABLE");
           if (!config.authorizeSource?.(call, fixed.source, fixed))
-            throw new BusinessError("FORBIDDEN");
+            throw new BusinessError("FORBIDDEN", index);
+        }
       },
       async build(call, scope, base, inputs) {
         const { request, grant } = call;
@@ -686,6 +706,24 @@ export async function managedPublication(
           maintenance = undefined;
         });
     }, 60_000).unref();
+    const resolveRoleAt = async (
+      scope: string,
+      root: string,
+      roleId: string,
+      signal: AbortSignal,
+    ) => {
+      const entry = await new Content(host.reader(root), root, signal).stat(
+        `/roles/${safeId(roleId)}`,
+      );
+      if (!entry) throw new BusinessError("NOT_FOUND");
+      if (entry.kind !== "directory" && entry.kind !== "bundle")
+        throw new BusinessError("UNAVAILABLE");
+      return {
+        ref: ref("role", scope, roleId, entry.cid),
+        cid: entry.cid,
+        bundleCid: root,
+      };
+    };
     return {
       driver,
       application: app?.application,
@@ -697,17 +735,7 @@ export async function managedPublication(
         await host.verify();
         const { root } = await host.pair(scope);
         if (!root) throw new BusinessError("NOT_FOUND");
-        const entry = await new Content(host.reader(root), root, signal).stat(
-          `/roles/${safeId(roleId)}`,
-        );
-        if (!entry) throw new BusinessError("NOT_FOUND");
-        if (entry.kind !== "directory" && entry.kind !== "bundle")
-          throw new BusinessError("UNAVAILABLE");
-        return {
-          ref: ref("role", scope, roleId, entry.cid),
-          cid: entry.cid,
-          bundleCid: root,
-        };
+        return resolveRoleAt(scope, root, roleId, signal);
       },
       async recordExecution(scope: string, input: ExecutionFact) {
         if (!app) throw new BusinessError("UNAVAILABLE");
@@ -736,7 +764,8 @@ export async function managedPublication(
           )
         )
           throw new BusinessError("INVALID_ARGUMENT");
-        return journal.execute({
+        let binding: Awaited<ReturnType<typeof resolveRoleAt>> | undefined;
+        await journal.execute({
           key: canonical(["execution", uuidV7(timestamp)]),
           fingerprint: canonical(value),
           scope,
@@ -782,6 +811,13 @@ export async function managedPublication(
               (value.status === "starting" || value.status === "running")
             ) {
               await app.verifyDispatch(host.reader(base.root), value);
+              if (!prior && value.kind === "worker" && role)
+                binding = await resolveRoleAt(
+                  scope,
+                  base.root,
+                  role,
+                  AbortSignal.timeout(10_000),
+                );
               if (
                 value.kind === "worker" &&
                 executionFacts(scope).some(
@@ -822,6 +858,7 @@ export async function managedPublication(
             };
           },
         });
+        return binding;
       },
       generation: (scope: string) => journal.checkpoint(scope).generation,
       async rollback(

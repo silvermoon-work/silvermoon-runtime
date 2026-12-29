@@ -128,6 +128,7 @@ export async function startDaemon(options: Options) {
         owner.bootId,
         (id) => executions.cancel(id),
         revokeExecution,
+        (id) => squads.loaded(id),
       );
     } else await options.recover(owner.home, owner.bootId);
     const application =

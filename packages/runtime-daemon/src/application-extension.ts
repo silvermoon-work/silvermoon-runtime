@@ -235,6 +235,17 @@ export class Extensions {
     this.#paths.push(...paths);
   }
 
+  async #wikiParent(path: string) {
+    let parent = "/wiki";
+    for (const part of path.split("/").slice(0, -1)) {
+      parent += `/${part}`;
+      const entry = await this.content.stat(parent);
+      if (!entry) return;
+      if (entry.kind !== "directory")
+        throw new BusinessError("INVALID_ARGUMENT");
+    }
+  }
+
   async asset(kind: Asset, value: string): Promise<AssetLocation> {
     const { id, cid } = parseRef(kind, this.scope, value);
     if (!this.visible({ kind, id })) throw new BusinessError("FORBIDDEN");
@@ -621,6 +632,7 @@ export class Extensions {
         const { path, expectedRef } = request.params;
         const full = targetPath({ kind: "wiki", path });
         this.#touch(full);
+        await this.#wikiParent(path);
         const prior = await this.content.stat(full);
         if ((prior ? this.#ref("wiki", path, prior.cid) : null) !== expectedRef)
           throw new BusinessError("STALE");
@@ -651,8 +663,11 @@ export class Extensions {
           this.#ref("wiki", from, prior.cid) !== request.params.expectedRef
         )
           throw new BusinessError("STALE");
-        if (destination && (await this.content.stat(destination)))
-          throw new BusinessError("STALE");
+        if (to !== null && destination) {
+          await this.#wikiParent(to);
+          if (await this.content.stat(destination))
+            throw new BusinessError("STALE");
+        }
         const migrated = await this.#migrate(
           (target) => target.kind === "wiki" && subtree(target.path, from),
           to === null
