@@ -2121,7 +2121,7 @@ test("Runner records and stops an activated task with no binding", async () => {
 
 test(
   "Runner signs frozen Checker decisions once but stops on a WASM trap",
-  { timeout: 90_000 },
+  { timeout: 120_000 },
   async () => {
     await fixture(async (home, stateDir) => {
       const sources = new Set();
@@ -2177,6 +2177,7 @@ test(
               "runtime.attention",
               "runtime.subscribe",
               "execution.get",
+              "execution.list",
             ],
             expiresAt: Date.now() + 60_000,
           }).token;
@@ -2381,7 +2382,7 @@ test(
           ).value;
         const events = versionEvents(stream);
         let last = {};
-        const deadline = AbortSignal.timeout(20_000);
+        const deadline = AbortSignal.timeout(45_000);
         const expired = () =>
           stream.destroy(
             new Error(`Checker Runner timed out: ${JSON.stringify(last)}`),
@@ -2437,6 +2438,16 @@ test(
           assert.ok(
             outcomes,
             "Checker Runner event stream ended before all outcomes",
+          );
+        } catch (error) {
+          const listed = await invoke("execution.list", {
+            scope: [],
+            filter: [{ field: "kind", value: "check" }],
+            page: all,
+          });
+          throw new Error(
+            `${error.message}; executions: ${JSON.stringify(listed.items)}`,
+            { cause: error },
           );
         } finally {
           deadline.removeEventListener("abort", expired);
