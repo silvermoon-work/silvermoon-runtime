@@ -22,7 +22,7 @@ export type PrivatePublicationHost = {
   pins?(scope: string): Promise<readonly { name: string; cid: string }[]>;
   token(value: string): Promise<string>;
   publish(scope: string, before: Pair, after: Pair): Promise<boolean>;
-  cancel(scope: string, expected: Pair, fence: string): Promise<boolean>;
+  cancel(scope: string, expected: Pair, fence: string): Promise<boolean | Pair>;
 };
 
 type Input = {
@@ -205,7 +205,7 @@ export function openPublication(options: Options) {
         }
         if (!published) {
           sent = false;
-          diverged = !same(before, await host.pair(scope));
+          diverged = true;
           throw new BusinessError("STALE");
         }
         persist(() => store.finish(current, after, plan));
@@ -367,14 +367,17 @@ export function openPublication(options: Options) {
         persist(() => store.cancel(key, token, value));
       }
       await verify();
+      let canceledAt: boolean | Pair;
       try {
-        await host.cancel(scope, base, cancel);
+        canceledAt = await host.cancel(scope, base, cancel);
       } catch (error) {
         if (error instanceof BusinessError && error.code === "UNAVAILABLE")
           return quarantine(scope, "continuity-unverified");
         return uncertain(current);
       }
-      pair = await host.pair(scope);
+      // Do not discard a conflict snapshot in favor of a later matching value.
+      pair =
+        typeof canceledAt === "boolean" ? await host.pair(scope) : canceledAt;
       if (same(pair, base)) return uncertain(current);
     }
     if (published()) {

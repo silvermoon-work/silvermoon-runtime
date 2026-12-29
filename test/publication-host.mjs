@@ -838,9 +838,9 @@ if (process.argv[2] === "--crash-writer") {
               root: candidate,
               fence: next,
             });
-            assert.equal(
+            assert.deepEqual(
               await publisher.cancel("squad", { root: null, fence }, unused),
-              false,
+              { root: candidate, fence: next },
             );
             const unpublished = await publisher.draft(candidate);
             try {

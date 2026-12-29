@@ -9,7 +9,13 @@ import {
   type PrivatePublicationHost,
 } from "../src/publication.js";
 
-test.each(["published", "in-flight", "diverged", "root-only"] as const)(
+test.each([
+  "published",
+  "in-flight",
+  "diverged",
+  "root-only",
+  "during-cancel",
+] as const)(
   "AC-08/09: restart reconciles a %s publication without replay",
   async (boundary) => {
     const home = await mkdtemp(join(tmpdir(), "sm-publication-"));
@@ -44,6 +50,7 @@ test.each(["published", "in-flight", "diverged", "root-only"] as const)(
         throw new Error("lost acknowledgement");
       },
       cancel: async (_scope, expected, next) => {
+        if (boundary === "during-cancel") return { root: "bypass", fence };
         if (root !== expected.root || fence !== expected.fence) return false;
         fence = next;
         return true;
@@ -90,14 +97,14 @@ test.each(["published", "in-flight", "diverged", "root-only"] as const)(
           });
           expect(pin).toBe(boundary === "in-flight" ? null : "candidate");
         }
-        expect(late?.()).toBe(false);
+        if (boundary !== "during-cancel") expect(late?.()).toBe(false);
         expect(builds).toBe(1);
         expect(sends).toBe(1);
       } finally {
         await restart.close();
       }
-      if (boundary === "diverged" || boundary === "root-only") {
-        if (boundary === "root-only") expect(fence).toBeNull();
+      if (["diverged", "root-only", "during-cancel"].includes(boundary)) {
+        if (boundary !== "diverged") expect(fence).toBeNull();
         using db = new DatabaseSync(join(home, "runtime.sqlite"), {
           readOnly: true,
         });

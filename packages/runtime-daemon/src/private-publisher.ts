@@ -308,7 +308,8 @@ export async function openPrivatePublisher(input: {
           at(business(scope), head),
           at(fence(scope), head),
         ]);
-        if (root !== before.root || token !== before.fence) return false;
+        if (root !== before.root || token !== before.fence)
+          return { root, fence: token };
         return commit([bind(fence(scope), after, before.fence)], head);
       },
       stop: () => host.stop(),
