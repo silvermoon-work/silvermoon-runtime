@@ -53,6 +53,13 @@ type Setup = {
   factVersion(scope: string, table: FactWrite["table"], key: string): number;
 };
 type Entry = Record<string, unknown>;
+export type ProposalTarget = {
+  generation: string;
+  taskId: string;
+  stageId: string;
+  taskRev: number;
+  role: string;
+};
 type Target = Params<"tag.set">["target"];
 const row = (value: unknown): Entry => {
   if (!record(value)) throw new BusinessError("UNAVAILABLE");
@@ -858,6 +865,68 @@ export function createApplication(setup: Setup) {
     },
     async verifySquad(root: RootClient) {
       return row(await openCore(setup.core, root).query("squad.get"));
+    },
+    async proposalTargets(root: RootClient) {
+      const core = openCore(setup.core, root);
+      const generation = string(
+        row(await core.query("squad.get"))["generation"],
+      );
+      const tasks = rows(await core.query("task.list"));
+      const byId = new Map(tasks.map((task) => [string(task["id"]), task]));
+      return tasks
+        .sort(
+          (a, b) =>
+            priority.indexOf(string(a["priority"])) -
+              priority.indexOf(string(b["priority"])) ||
+            compare(string(a["id"]), string(b["id"])),
+        )
+        .flatMap((task): ProposalTarget[] => {
+          const stage = current(task);
+          if (
+            !stage ||
+            task["andon"] ||
+            stage["activeSubmissionId"] !== null ||
+            rows(stage["gates"]).some(
+              (gate) =>
+                gate["kind"] === "ledger" &&
+                gateStatus(gate, stage, byId) !== "satisfied",
+            )
+          )
+            return [];
+          return [
+            {
+              generation,
+              taskId: string(task["id"]),
+              stageId: string(stage["id"]),
+              taskRev: number(task["rev"]),
+              role: string(stage["proposer"]),
+            },
+          ];
+        });
+    },
+    async raiseRunnerAndon(
+      root: RootClient,
+      target: ProposalTarget,
+      reason: string,
+    ) {
+      const { generation, taskId, stageId, taskRev } = target;
+      const [answer] = await openCore(setup.core, root).batch(
+        [
+          {
+            kind: "apply",
+            action: {
+              type: "task.raiseAndon",
+              taskId,
+              stageId,
+              expectedTaskRev: taskRev,
+              reason,
+            },
+          },
+          { kind: "query", query: { type: "task.get", taskId } },
+        ],
+        { actor: { kind: "runner" }, expectedGeneration: generation },
+      );
+      return number(row(row(answer)["andon"])["atRev"]);
     },
     async verifyDispatch(root: RootClient, execution: ExecutionFact) {
       const task = row(

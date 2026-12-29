@@ -20,20 +20,38 @@ import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
 import { parseJson } from "./input.js";
 import { SquadVersions } from "./versions.js";
-import { createApplication, type ExecutionFact } from "./application.js";
+import {
+  createApplication,
+  type ExecutionFact,
+  type ProposalTarget,
+} from "./application.js";
 import type { CoreModule } from "./application-core.js";
 import { Content, safeId, safePath } from "./application-content.js";
 import { ref } from "./application-extension.js";
+import { RunnerWakeup } from "./runner.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
 type SourcePosition = { source: Source; index?: number };
+type WorkerDispatch = Extract<Grant, { actor: "Worker" }>["dispatch"];
+
+const receiptKey = ({ generation, executionId, dispatchId }: WorkerDispatch) =>
+  canonical(["terminal-receipt", generation, executionId, dispatchId]);
+
+function terminatesDispatch(method: Call["request"]["method"]) {
+  return (
+    method === "task.stage.submission.propose" ||
+    method === "task.stage.submission.review" ||
+    method === "task.raiseAndon"
+  );
+}
 
 export type PublicationConfig = {
   homeId: string;
   initialize?: boolean;
   host: HostFactories;
   core?: CoreModule;
+  runner?: boolean;
   ttlMs?: number;
   futureSkewMs?: number;
   authorizeSource?(
@@ -165,6 +183,7 @@ export async function managedPublication(
   isLoaded: (id: string) => boolean = () => false,
 ) {
   await verifyOwner();
+  if (config.runner && !config.core) throw new BusinessError("UNAVAILABLE");
   if (
     config.core &&
     (config.core.abiVersion !== "0.2.0" ||
@@ -377,9 +396,7 @@ export async function managedPublication(
           return { cid, root: host.reader(cid), facts: readFacts(scope, cid) };
         },
       });
-    const workerCurrent = (
-      dispatch: Extract<Grant, { actor: "Worker" }>["dispatch"],
-    ) => {
+    const workerCurrent = (dispatch: WorkerDispatch) => {
       if (dispatch.runtimeId !== runtimeId) return false;
       if (!app) return true;
       const found = executionFacts(dispatch.squadId).find(
@@ -407,6 +424,113 @@ export async function managedPublication(
         (grant.actor !== "Worker" || workerCurrent(grant.dispatch)) &&
         discover?.(grant, method) === true;
     }
+    const runner =
+      app && config.runner
+        ? new RunnerWakeup(
+            async (scope) => {
+              if (journal.blocked(scope)) return;
+              await verifyOwner();
+              await host.verify();
+              const { root } = await host.pair(scope);
+              if (!root) return;
+              for (const target of await app.proposalTargets(host.reader(root)))
+                if (bindingMissing(scope, target))
+                  await stopUnbound(scope, target);
+            },
+            () => report("DEPENDENCY_FAILURE"),
+          )
+        : undefined;
+    function bindingMissing(scope: string, target: ProposalTarget) {
+      const currentPolicy = policy(scope);
+      return (
+        currentPolicy.defaultBinding === null &&
+        !Object.hasOwn(currentPolicy.roleBindings, target.role)
+      );
+    }
+    async function stopUnbound(scope: string, target: ProposalTarget) {
+      if (!app) throw new BusinessError("UNAVAILABLE");
+      const { generation, taskId, stageId, role } = target;
+      const timestamp = Date.now();
+      const id = uuidV7(timestamp);
+      try {
+        await journal.execute({
+          key: canonical(["runner-preflight", id]),
+          fingerprint: canonical(target),
+          scope,
+          generation,
+          timestamp,
+          retainUntil: timestamp + ttlMs,
+          authorize() {},
+          afterCommit(plan) {
+            if (!plan.facts?.length) return;
+            updateVersion(scope, true);
+            runner?.wake(scope);
+          },
+          async build(base) {
+            const active = executionFacts(scope).filter(
+              (entry) =>
+                entry.generation === generation && entry.status !== "finished",
+            );
+            if (
+              !base.root ||
+              active.length >= policy(scope).concurrency ||
+              active.some((entry) => entry.taskId === taskId) ||
+              !bindingMissing(scope, target) ||
+              !(await app.proposalTargets(host.reader(base.root))).some(
+                (current) => canonical(current) === canonical(target),
+              )
+            )
+              return { candidate: base.root, generation, result: null };
+            const draft = await host.draft(base.root);
+            try {
+              const andonRev = await app.raiseRunnerAndon(
+                draft.client,
+                target,
+                "BINDING_MISSING",
+              );
+              const value: ExecutionFact = {
+                id,
+                taskId,
+                stageId,
+                generation,
+                role,
+                dispatchId: id,
+                kind: "worker",
+                status: "finished",
+                startedAt: null,
+                finishedAt: timestamp,
+                result: { kind: "error", code: "BINDING_MISSING" },
+                diagnostics: [
+                  {
+                    code: "BINDING_MISSING",
+                    message: "No applicable Worker binding",
+                  },
+                ],
+                andonRev,
+                revoked: true,
+                isolated: true,
+                reusable: true,
+                sideEffectsVerified: true,
+              };
+              return {
+                candidate: await draft.candidate(),
+                generation,
+                result: null,
+                facts: [{ table: "executions", key: id, value, version: 1 }],
+                release: draft.release,
+              };
+            } catch (error) {
+              await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
+              throw error;
+            }
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof BusinessError) || error.code !== "STALE")
+          throw error;
+        // A generation change already schedules a scan of the new root.
+      }
+    }
     const driver: PublicationDriver = {
       execute: journal.execute,
       blocked: journal.blocked,
@@ -424,6 +548,7 @@ export async function managedPublication(
         return versionSource(squadId);
       },
       committed(_call, scope, plan) {
+        runner?.wake(scope);
         updateVersion(
           scope,
           plan.facts?.some(
@@ -521,6 +646,13 @@ export async function managedPublication(
         const { request, grant } = call;
         if (request.method !== "squad.create" && !base.root)
           throw new BusinessError("NOT_FOUND");
+        const receipt =
+          app && grant.actor === "Worker" && terminatesDispatch(request.method)
+            ? receiptKey(grant.dispatch)
+            : undefined;
+        // The journal returns a committed same-key replay before this point.
+        if (receipt && journal.fact("sessions", scope, receipt))
+          throw new BusinessError("STALE");
         if (request.method === "policy.put") {
           const version = journal.factVersion("policies", scope, "policy");
           const {
@@ -685,6 +817,19 @@ export async function managedPublication(
             throw new BusinessError("STALE");
           return {
             ...plan,
+            ...(receipt
+              ? {
+                  facts: [
+                    ...(plan.facts ?? []),
+                    {
+                      table: "sessions" as const,
+                      key: receipt,
+                      value: { method: request.method, requestId: request.id },
+                      version: 1,
+                    },
+                  ],
+                }
+              : {}),
             generation: base.generation,
             candidate,
             release: draft.release,
@@ -728,6 +873,8 @@ export async function managedPublication(
     return {
       driver,
       application: app?.application,
+      startRunner: () => runner?.start(journal.scopes()),
+      stopRunner: async () => runner?.stop(),
       workerCurrent,
       async resolveRole(scope: string, roleId: string, signal: AbortSignal) {
         if (!app || journal.blocked(scope))
@@ -783,6 +930,7 @@ export async function managedPublication(
             )
               revokeExecution?.(id);
             updateVersion(scope, !!plan.facts?.length);
+            if (plan.facts?.length) runner?.wake(scope);
           },
           async build(base) {
             if (!base.root) throw new BusinessError("NOT_FOUND");
@@ -890,7 +1038,10 @@ export async function managedPublication(
           retainUntil: timestamp + ttlMs,
           generation: intent.generation,
           authorize,
-          afterCommit: () => updateVersion(intent.scope, false),
+          afterCommit: () => {
+            updateVersion(intent.scope, false);
+            runner?.wake(intent.scope);
+          },
           async build() {
             if (!journal.belongs(intent.scope, intent.target))
               throw new BusinessError("NOT_FOUND");
@@ -940,6 +1091,7 @@ export async function managedPublication(
         });
       },
       async close() {
+        await runner?.stop();
         clearInterval(timer);
         await maintenance;
         await journal.close();

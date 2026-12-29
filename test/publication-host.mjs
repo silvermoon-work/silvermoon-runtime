@@ -1974,6 +1974,151 @@ test("application imports SDK assets and keeps in-use Checker content after remo
   });
 });
 
+test("Runner records and stops an activated task with no binding", async () => {
+  await fixture(async (home) => {
+    const start = (initialize) =>
+      startDaemon({
+        home,
+        publication: {
+          homeId,
+          initialize,
+          host: factories,
+          core: { abiVersion, SilvermoonCore },
+          runner: true,
+        },
+        recover: async () => {},
+        stopExecutions: async () => {},
+        report,
+      });
+    let daemon = await start(true);
+    try {
+      const issue = (squadIds) =>
+        daemon.grants.issue({
+          actor: "Assistant",
+          principalId: "runner-fixture",
+          squadIds,
+          methods: [
+            "squad.create",
+            "task.create",
+            "task.deactivate",
+            "task.activate",
+            "runtime.attention",
+            "runtime.subscribe",
+            "execution.get",
+          ],
+          expiresAt: Date.now() + 60_000,
+        }).token;
+      const created = await rpc(
+        daemon.addresses.ipc,
+        issue([]),
+        "squad.create",
+        { name: "Runner", description: "" },
+      );
+      assert.ok(created.result, JSON.stringify(created));
+      const {
+        generation,
+        value: { id: squadId },
+      } = created.result;
+      let token = issue([squadId]);
+      const taskId = "unbound";
+      const invoke = async (method, params) => {
+        const reply = await rpc(daemon.addresses.ipc, token, method, {
+          squadId,
+          ...params,
+        });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      await invoke("task.create", {
+        generation,
+        identity: { kind: "specified", taskId },
+        title: "Work",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId: "work",
+              proposer: "dev",
+              contract: { text: "A contract", attachments: [] },
+              gates: [],
+            },
+          ],
+        },
+        activate: false,
+      });
+      const attention = () =>
+        invoke("runtime.attention", { scope: [], page: all });
+      assert.deepEqual((await attention()).items, []);
+      const stream = await channel(
+        daemon.addresses.ipc,
+        token,
+        "/events",
+        "text/event-stream",
+        "runtime.subscribe",
+        { squadId },
+      );
+      assert.equal(stream.statusCode, 200);
+      const events = versionEvents(stream);
+      const deadline = AbortSignal.timeout(20_000);
+      const expired = () => stream.destroy(new Error("Runner Andon timed out"));
+      deadline.addEventListener("abort", expired, { once: true });
+      let light;
+      try {
+        assert.equal((await events.next()).value.event, "bundle");
+        assert.equal((await events.next()).value.event, "runtime");
+        await invoke("task.activate", {
+          generation,
+          taskId,
+          plan: { kind: "none" },
+        });
+        for await (const event of events) {
+          if (event.event !== "runtime") continue;
+          [light] = (await attention()).items;
+          if (light) break;
+        }
+      } finally {
+        deadline.removeEventListener("abort", expired);
+        stream.destroy();
+        await events.return();
+      }
+      assert.equal(light?.kind, "andon");
+      assert.equal(light.taskId, taskId);
+      assert.equal(light.executionIds.length, 1);
+      const [executionId] = light.executionIds;
+      const failed = await invoke("execution.get", { executionId });
+      assert.equal(failed.status, "finished");
+      assert.deepEqual(failed.result, {
+        kind: "error",
+        code: "BINDING_MISSING",
+      });
+      await invoke("task.deactivate", {
+        generation,
+        taskId,
+        reason: "fixture",
+      });
+      await invoke("task.activate", {
+        generation,
+        taskId,
+        plan: { kind: "none" },
+      });
+      const [remaining] = (await attention()).items;
+      assert.equal(remaining.andonRev, light.andonRev);
+      assert.deepEqual(remaining.executionIds, [executionId]);
+      await daemon.stop();
+      daemon = await start(false);
+      token = issue([squadId]);
+      const [restored] = (await attention()).items;
+      assert.deepEqual(restored, remaining);
+      assert.deepEqual(await invoke("execution.get", { executionId }), failed);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
+
 test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
   await fixture(async (home, stateDir) => {
     let deliveryCid;
@@ -2150,9 +2295,9 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       };
       const before = await observed();
       assert.notEqual(before.task.rev, before.squad.rev);
-      const executionId = uuidV7();
+      let executionId = uuidV7();
       const dispatchId = uuidV7();
-      const execution = {
+      let execution = {
         id: executionId,
         dispatchId,
         generation,
@@ -2282,13 +2427,20 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           publicationBarrier = undefined;
         }
       };
-      const propose = (worker, expectedTaskRev) =>
-        invoke(worker, "task.stage.submission.propose", {
-          generation,
-          expectedTaskRev,
-          summary: "reviewable",
-          source: { kind: "cid", cid: deliveryCid },
-        });
+      const propose = (worker, expectedTaskRev, id) =>
+        rpc(
+          daemon.addresses.ipc,
+          worker,
+          "task.stage.submission.propose",
+          {
+            squadId,
+            generation,
+            expectedTaskRev,
+            summary: "reviewable",
+            source: { kind: "cid", cid: deliveryCid },
+          },
+          id,
+        );
       const raise = (worker, expectedTaskRev) =>
         invoke(worker, "task.raiseAndon", {
           generation,
@@ -2296,13 +2448,35 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           reason: "needs isolation",
         });
       const firstWorker = issueWorker(before.task.rev);
+      const proposalRequestId = uuidV7();
       const [proposed, staleRaise] = await competing(
-        () => propose(firstWorker, before.task.rev),
+        () => propose(firstWorker, before.task.rev, proposalRequestId),
         issueWorker(before.task.rev),
         (worker) => raise(worker, before.task.rev),
       );
       assert.ok(proposed.result, JSON.stringify(proposed));
       assert.equal(staleRaise.error.data.code, "STALE");
+      assert.deepEqual(
+        await propose(firstWorker, before.task.rev, proposalRequestId),
+        proposed,
+      );
+      const latestRev = (await observed()).task.rev;
+      const reused = await raise(issueWorker(latestRev), latestRev);
+      assert.equal(reused.error?.data?.code, "STALE", JSON.stringify(reused));
+      await daemon.recordExecution(squadId, {
+        ...execution,
+        status: "finished",
+        finishedAt: Date.now(),
+        result: { kind: "completed" },
+      });
+      assert.equal(
+        (await propose(firstWorker, before.task.rev, proposalRequestId))
+          .httpStatus,
+        401,
+      );
+      executionId = uuidV7();
+      execution = { ...execution, id: executionId, dispatchId: uuidV7() };
+      await daemon.recordExecution(squadId, execution);
       const { submissionId } = proposed.result.value;
       assert.equal(submissionId, before.squad.rev + 1);
       const diff = (
@@ -2859,10 +3033,25 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       assert.ok(
         (await diff(secondSubmission, { kind: "previous" }, "other")).error,
       );
+      assert.deepEqual((await note(nextWorker, uuidV7())).result, {
+        version: 2,
+      });
+      await daemon.recordExecution(squadId, {
+        ...replacement,
+        status: "finished",
+        finishedAt: Date.now(),
+        result: { kind: "completed" },
+      });
+      const reviewExecution = {
+        ...replacement,
+        id: uuidV7(),
+        dispatchId: uuidV7(),
+      };
+      await daemon.recordExecution(squadId, reviewExecution);
       const { gateId } = workerGate;
       const roleReviewer = issueWorker(
         (await observed()).task.rev,
-        replacement,
+        reviewExecution,
         {
           kind: "review",
           taskId,
@@ -2900,9 +3089,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         { code: "NOT_FOUND" },
       );
       assert.equal((await note(worker, uuidV7())).httpStatus, 401);
-      assert.deepEqual((await note(nextWorker, uuidV7())).result, {
-        version: 2,
-      });
+      assert.equal((await note(nextWorker, uuidV7())).httpStatus, 401);
     } finally {
       await daemon.stop();
     }

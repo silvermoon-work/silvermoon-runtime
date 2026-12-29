@@ -154,6 +154,7 @@ export async function startDaemon(options: Options) {
     });
     close = transport.stop;
     await owner.publish(transport.port);
+    publication?.startRunner();
     const addresses = {
       bootId: owner.bootId,
       ipc: owner.ipc,
@@ -203,6 +204,7 @@ export async function startDaemon(options: Options) {
         stopped
           ? Promise.resolve()
           : (stopping ??= (async () => {
+              await publication?.stopRunner();
               await cleanup([
                 transport.stop,
                 () =>
