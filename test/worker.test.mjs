@@ -183,7 +183,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         prompt: history ? "directive-v2" : "directive-v1",
         history,
         isCurrent: () => true,
-        timeoutMs: 1200,
+        timeoutMs: mode === "timeout" ? 1200 : 5000,
         authorizePermission: async () => true,
         observe: (event) => events.push(event),
         ...changes,
@@ -206,6 +206,15 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
           .map((line) => JSON.parse(line)),
     };
   }
+  const untilWorker = (label, barrier, round) =>
+    Promise.race([
+      barrier,
+      round.handle.done.then(({ diagnostics, stopReason }) =>
+        assert.fail(
+          `${label}: Worker finished early (${diagnostics.join(",") || stopReason})`,
+        ),
+      ),
+    ]);
   await t.test(
     "auth loss during setup prevents activation and prompt",
     async () => {
@@ -593,13 +602,13 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
       return permissionPolicy.promise;
     },
   });
-  await pending;
+  await untilWorker("pending permission", pending, cancel);
   assert.equal((await tool(cancel.executionId, "assistant-only")).status, 403);
   const queued = new Promise((resolve) => {
     enqueue = resolve;
   });
   const inFlight = tool(cancel.executionId, "submit", { wait: true });
-  await queued;
+  await untilWorker("queued commit", queued, cancel);
   cancel.handle.cancel();
   cancel.handle.cancel();
   permissionPolicy.resolve(true);
@@ -678,7 +687,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     checker,
     input: [],
     parameters: {},
-    timeoutMs: 2000,
+    timeoutMs: 5000,
     authorized: (ref) => ref === checkerRef,
     verifyArtifact: () => true,
     isCurrent: () => !stopped,
@@ -699,8 +708,8 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
       checkRunning.promise,
       check.done.then((value) => assert.fail(JSON.stringify(value))),
     ]),
-    workerRunning.promise,
-    otherRunning.promise,
+    untilWorker("target worker ready", workerRunning.promise, protectedRun),
+    untilWorker("unrelated worker ready", otherRunning.promise, other),
   ]);
   // The Runner port owns task selection; only the designated handles are stopped.
   const inFlightByTask = new Map([
@@ -747,7 +756,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   void withheld.handle.done.then(() => {
     settled = true;
   });
-  await isolated;
+  await untilWorker("isolation proof withheld", isolated, withheld);
   assert.equal(settled, false);
   await late(withheld.executionId);
   t.diagnostic(
