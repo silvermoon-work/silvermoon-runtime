@@ -169,8 +169,12 @@ for await (const line of createInterface({
       );
       await new Promise((resolve) => child.once("spawn", resolve));
       await writeFile(`${stateFile}.child`, String(child.pid));
-      // Close the Windows pipe by exiting, leaving the descendant for the job supervisor.
-      if (process.platform === "win32") process.exit(0);
+      // Leaving the loop closes the Windows pipe without waiting for the descendant.
+      if (process.platform === "win32") {
+        child.unref();
+        process.stdin.unref();
+        break;
+      }
       process.stdout.end();
       continue;
     }
@@ -343,7 +347,11 @@ for await (const line of createInterface({
       process.stdout.write("SECRET_SENTINEL\n");
       continue;
     }
-    if (mode === "exit") process.exit(17);
+    if (mode === "exit") {
+      process.exitCode = 17;
+      process.stdin.unref();
+      break;
+    }
     if (mode === "timeout") continue;
     if (mode === "drift") {
       options[1].currentValue = "low";
