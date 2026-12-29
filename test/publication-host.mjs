@@ -10,6 +10,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -5518,17 +5519,54 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
     let launcher;
     let checkerUpdate;
     let authorizedSnapshot;
+    let presetFault;
     const daemon = await startDaemon({
       home,
       publication: {
         homeId,
         initialize: true,
-        host: factories,
+        host: {
+          ...factories,
+          createClient(dir) {
+            const ipc = factories.createClient(dir);
+            const route = ipc.localContent.private;
+            const commit = route.content.commit;
+            route.content.commit = async (input) => {
+              const fault = presetFault;
+              if (!fault || fault.kind === "reject") return commit(input);
+              const root = `/homes/${homeId}/squads/`;
+              const publishing = input.changes.some(
+                ({ path }) =>
+                  path.startsWith(root) &&
+                  !path.slice(root.length).includes("/") &&
+                  (fault.kind === "create-ack" ||
+                    path === `${root}${fault.squadId}`),
+              );
+              if (!publishing) return commit(input);
+              fault.publications++;
+              await commit(input);
+              throw new Error("test: lost preset publication acknowledgement");
+            };
+            return ipc;
+          },
+        },
         core: { abiVersion, SilvermoonCore },
-        authorizeSource: (call, source, fixed) =>
-          launcher?.authorizeSource(call, source, fixed) === true ||
-          (checkerUpdate?.principal === call.grant.principalId &&
-            checkerUpdate?.cid === source.cid),
+        authorizeSource(call, source, fixed) {
+          if (
+            !fixed &&
+            call.request.method === "batch" &&
+            presetFault?.principal === call.grant.principalId
+          ) {
+            presetFault.squadId = call.request.params.squadId;
+            presetFault.batchIds.add(call.request.id);
+            if (presetFault.kind === "reject") return false;
+          }
+          return (
+            launcher?.authorizeSource(call, source, fixed) === true ||
+            (checkerUpdate?.principal === call.grant.principalId &&
+              checkerUpdate?.cid === source.cid)
+          );
+        },
       },
       recover: async () => {},
       stopExecutions: async () => {},
@@ -5536,6 +5574,7 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
     });
     const issues = [];
     let staging = 0;
+    let released = 0;
     try {
       const privateContent =
         factories.createClient(stateDir).localContent.private;
@@ -5543,9 +5582,17 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
         home,
         privateContent: {
           ...privateContent,
-          createTemporaryRoot(input) {
+          async createTemporaryRoot(input) {
             staging++;
-            return privateContent.createTemporaryRoot(input);
+            assert.ok(input.ttlMs > 0 && input.ttlMs <= 300_000);
+            const lease = await privateContent.createTemporaryRoot(input);
+            return {
+              ...lease,
+              async release() {
+                await lease.release();
+                released++;
+              },
+            };
           },
         },
         authorizeAttachment: ({ squadId, bundleCid, templateRef }) =>
@@ -5624,7 +5671,7 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
                 shell
                   ? windows
                     ? "powershell.exe"
-                    : "/bin/sh"
+                    : "/bin/bash"
                   : process.execPath,
                 shell
                   ? windows
@@ -5921,6 +5968,16 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
       assert.deepEqual(invalid.requests, []);
       assert.equal(staging, beforeInvalid);
       await rm(unwanted);
+      await symlink(
+        join(small, "entries", "0"),
+        unwanted,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const linked = await cli(importExisting, { scope, bridge: true });
+      assert.equal(linked.exit, 2, JSON.stringify(linked));
+      assert.deepEqual(linked.requests, []);
+      assert.equal(staging, beforeInvalid);
+      await rm(unwanted);
       const smallImported = await cli(importExisting, { scope, bridge: true });
       assert.equal(smallImported.exit, 0, JSON.stringify(smallImported));
       assert.deepEqual(
@@ -6026,6 +6083,130 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
         ),
         attachedBytes,
       );
+      const reimported = await cli(
+        [
+          "preset",
+          "import",
+          "--squad",
+          "new",
+          "--name",
+          "roundtrip",
+          "--description",
+          "-",
+          "--from",
+          frozenOut,
+        ],
+        { bridge: true },
+      );
+      assert.equal(reimported.exit, 0, JSON.stringify(reimported));
+      assert.deepEqual(reimported.data.summary, smallImported.data.summary);
+      const roundTripScope = [reimported.data.squadId];
+      const roundTripTeam = ["--squad", reimported.data.squadId];
+      const roundTripTemplate = await cli(
+        ["template", "list", ...roundTripTeam],
+        { scope: roundTripScope },
+      );
+      const roundTripRef = roundTripTemplate.data.pages[0].value.items.find(
+        ({ id }) => id === "workflow",
+      ).ref;
+      authorizedSnapshot = {
+        squadId: reimported.data.squadId,
+        bundleCid: reimported.data.result.bundleCid,
+        templateRef: roundTripRef,
+      };
+      const roundTripOut = join(home, "roundtrip-export");
+      const roundTripExport = await cli(
+        [
+          "preset",
+          "export",
+          ...roundTripTeam,
+          "--template",
+          "workflow",
+          "--wiki",
+          "readme.md",
+          "--out",
+          roundTripOut,
+        ],
+        { scope: roundTripScope, bridge: true },
+      );
+      assert.equal(roundTripExport.exit, 0, JSON.stringify(roundTripExport));
+      const roundTripEntries = JSON.parse(
+        await readFile(join(roundTripOut, "manifest.json"), "utf8"),
+      ).entries;
+      for (const [kind, path, bytes] of [
+        ["checker", "check.wasm", wasm[1]],
+        ["template", "attachment.md", attachedBytes],
+      ]) {
+        const index = roundTripEntries.findIndex(
+          (entry) => entry.kind === kind,
+        );
+        assert.deepEqual(
+          await readFile(join(roundTripOut, "entries", String(index), path)),
+          bytes,
+        );
+      }
+      for (const kind of ["reject", "batch-ack", "create-ack"]) {
+        const beforeStaging = staging;
+        const beforeRelease = released;
+        const fault = {
+          kind,
+          principal: randomUUID(),
+          publications: 0,
+          batchIds: new Set(),
+        };
+        presetFault = fault;
+        const result = await cli(
+          [
+            "preset",
+            "import",
+            "--squad",
+            "new",
+            "--name",
+            kind,
+            "--description",
+            "-",
+            "--from",
+            small,
+          ],
+          { bridge: true, principal: fault.principal },
+        );
+        presetFault = undefined;
+        assert.equal(
+          result.exit,
+          kind === "reject" ? 5 : 4,
+          JSON.stringify(result),
+        );
+        assert.deepEqual(
+          result.requests.map(({ method }) => method),
+          kind === "create-ack" ? ["squad.create"] : ["squad.create", "batch"],
+        );
+        assert.equal(result.error.id, result.requests.at(-1).id);
+        assert.equal(
+          result.error.code,
+          kind === "reject" ? "FORBIDDEN" : "COMMIT_UNKNOWN",
+        );
+        assert.equal(fault.publications, kind === "reject" ? 0 : 1);
+        assert.equal(staging - beforeStaging, 4);
+        assert.equal(released - beforeRelease, kind === "reject" ? 4 : 0);
+        if (kind === "create-ack") {
+          assert.equal(result.error.preset?.squadId ?? null, null);
+          assert.equal(fault.batchIds.size, 0);
+          continue;
+        }
+        assert.deepEqual([...fault.batchIds], [result.error.id]);
+        assert.equal(result.error.preset.squadId, fault.squadId);
+        assert.equal(result.error.preset.retainedEmptySquad, kind === "reject");
+        if (kind === "reject") {
+          const retained = await cli(
+            ["role", "list", "--squad", fault.squadId],
+            {
+              scope: [fault.squadId],
+            },
+          );
+          assert.equal(retained.exit, 0, JSON.stringify(retained));
+          assert.deepEqual(retained.data.pages[0].value.items, []);
+        }
+      }
       assert.deepEqual(issues, []);
     } finally {
       await daemon.stop();

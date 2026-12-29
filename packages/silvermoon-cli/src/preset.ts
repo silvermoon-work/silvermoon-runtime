@@ -387,7 +387,7 @@ async function absent(target: string) {
 }
 
 export async function presetExport(
-  client: RuntimeClient,
+  client: Pick<RuntimeClient, "exportPreset">,
   squadId: string,
   selection: ExportOptions["selection"],
   out: string,

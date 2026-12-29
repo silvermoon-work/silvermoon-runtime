@@ -84,7 +84,11 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Verify the CLI against the real publication Host
-        run: node --test --test-name-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
+        shell: pwsh
+        run: |
+          npm exec --no -- vitest run packages/silvermoon-cli/test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
       - run: node --test test/guarded-execution.mjs
       - run: node --test test/publication-crash.mjs
       - run: node --test --test-skip-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
