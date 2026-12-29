@@ -95,13 +95,32 @@ function sourceValue(value: unknown): Source | undefined {
 }
 
 function sources({ request }: Call): Source[] {
+  function attachments(contract: unknown): unknown[] {
+    if (!record(contract) || !Array.isArray(contract["attachments"]))
+      throw new BusinessError("INVALID_ARGUMENT");
+    return contract["attachments"];
+  }
   const params =
     request.method === "batch"
       ? request.params.operations.map((op) => op.params)
       : [request.params];
   return params.flatMap((item) => {
-    const source = "source" in item ? sourceValue(item.source) : undefined;
-    return source ? [source] : [];
+    const inputs: unknown[] = [];
+    if ("source" in item) inputs.push(item.source);
+    if ("contract" in item) inputs.push(...attachments(item.contract));
+    if ("plan" in item && record(item.plan) && item.plan["kind"] === "inline") {
+      const stages = item.plan["stages"];
+      if (!Array.isArray(stages)) throw new BusinessError("INVALID_ARGUMENT");
+      for (const stage of stages) {
+        if (!record(stage)) throw new BusinessError("INVALID_ARGUMENT");
+        inputs.push(...attachments(stage["contract"]));
+      }
+    }
+    return inputs.map((value) => {
+      const source = sourceValue(value);
+      if (!source) throw new BusinessError("INVALID_ARGUMENT");
+      return source;
+    });
   });
 }
 
@@ -421,6 +440,7 @@ export async function managedPublication(
     }, 60_000).unref();
     return {
       driver,
+      generation: (scope: string) => journal.checkpoint(scope).generation,
       async rollback(
         input: Rollback,
         isolate: (scope: string) => Promise<void>,
@@ -470,10 +490,6 @@ export async function managedPublication(
                   JSON.stringify({
                     ...prior,
                     generation,
-                    rolledBackFrom: {
-                      generation: prior.generation,
-                      rev: prior.rev,
-                    },
                   }),
                 ),
               );

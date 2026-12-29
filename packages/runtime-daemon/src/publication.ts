@@ -4,6 +4,7 @@ import {
   type Entry,
   type Pair,
   type Plan,
+  type Quarantine,
 } from "./publication-store.js";
 import { BusinessError } from "./rpc.js";
 
@@ -21,11 +22,7 @@ export type PrivatePublicationHost = {
   pins?(scope: string): Promise<readonly { name: string; cid: string }[]>;
   token(value: string): Promise<string>;
   publish(scope: string, before: Pair, after: Pair): Promise<boolean>;
-  cancel(
-    scope: string,
-    expected: string | null,
-    fence: string,
-  ): Promise<boolean>;
+  cancel(scope: string, expected: Pair, fence: string): Promise<boolean>;
 };
 
 type Input = {
@@ -103,6 +100,11 @@ export function openPublication(options: Options) {
     throw new BusinessError("COMMIT_UNKNOWN");
   }
 
+  function quarantine(scope: string, reason: Quarantine) {
+    persist(() => store.quarantine(scope, reason));
+    report?.("COMMIT_UNKNOWN");
+  }
+
   async function cleanup(current: Entry) {
     if (!current.cleanup || !current.candidate) return;
     try {
@@ -139,8 +141,7 @@ export function openPublication(options: Options) {
       throw new BusinessError("STALE");
     await verify();
     if (!same(before, await host.pair(scope))) {
-      persist(() => store.quarantine(scope));
-      report?.("COMMIT_UNKNOWN");
+      quarantine(scope, "checkpoint-mismatch");
       throw new BusinessError("COMMIT_UNKNOWN");
     }
     input.authorize();
@@ -178,10 +179,15 @@ export function openPublication(options: Options) {
         current = get(current.key);
         try {
           await verify();
+        } catch (error) {
+          quarantine(scope, "continuity-unverified");
+          throw error;
+        }
+        try {
           if (!(await host.protected(scope, current.attempt, candidate)))
-            throw new BusinessError("UNAVAILABLE");
+            throw new BusinessError("COMMIT_UNKNOWN");
         } catch {
-          sent = true;
+          quarantine(scope, "candidate-unverified");
           throw new BusinessError("COMMIT_UNKNOWN");
         }
         input.authorize();
@@ -189,7 +195,15 @@ export function openPublication(options: Options) {
         if (fatal) throw new BusinessError("UNAVAILABLE");
         const after = { root: candidate, fence, generation: plan.generation };
         sent = true;
-        if (!(await host.publish(scope, before, after))) {
+        let published: boolean;
+        try {
+          published = await host.publish(scope, before, after);
+        } catch (error) {
+          if (error instanceof BusinessError && error.code === "UNAVAILABLE")
+            quarantine(scope, "continuity-unverified");
+          throw error;
+        }
+        if (!published) {
           sent = false;
           diverged = !same(before, await host.pair(scope));
           throw new BusinessError("STALE");
@@ -210,6 +224,7 @@ export function openPublication(options: Options) {
       return plan.result;
     } catch (error) {
       if (committed) throw error;
+      if (!fatal && store.quarantined(scope)) throw error;
       if (sent) {
         if (fatal) {
           unrecorded.add(scope);
@@ -224,8 +239,15 @@ export function openPublication(options: Options) {
           ? error
           : new BusinessError("UNAVAILABLE");
       if (!(error instanceof BusinessError)) report?.("DEPENDENCY_FAILURE");
-      persist(() => store.finish(current, before, outcome));
-      if (diverged) persist(() => store.quarantine(scope));
+      persist(() =>
+        store.finish(
+          current,
+          before,
+          outcome,
+          diverged ? "unexpected-pair" : null,
+        ),
+      );
+      if (diverged) report?.("COMMIT_UNKNOWN");
       await cleanup(current);
       throw outcome;
     } finally {
@@ -292,6 +314,7 @@ export function openPublication(options: Options) {
 
   async function reconcile(current: Entry) {
     const { key, scope, base, candidate, fence, plan } = current;
+    if (store.quarantined(scope)) return;
     if (current.state === "committed" || current.state === "failed")
       return cleanup(current);
     if (current.state === "received") {
@@ -312,43 +335,53 @@ export function openPublication(options: Options) {
       base.root === candidate ||
       plan.candidate !== candidate
     )
-      return uncertain(current);
+      return quarantine(scope, "invalid-prepared");
     await verify();
     let pair = await host.pair(scope);
     let cancel = current.cancel;
-    if (pair.fence === base.fence) {
+    const published = () => same(pair, { root: candidate, fence });
+    const canceled = () =>
+      cancel !== null && same(pair, { root: base.root, fence: cancel });
+    if (!same(pair, base) && !published() && !canceled())
+      return quarantine(scope, "unexpected-pair");
+    if (
+      !(await host.protected(scope, current.attempt, candidate)) ||
+      !(await host.complete(candidate))
+    )
+      return quarantine(scope, "candidate-unverified");
+    if (
+      cancel &&
+      (!current.cancelValue ||
+        cancel === base.fence ||
+        cancel === fence ||
+        (await host.token(current.cancelValue)) !== cancel)
+    )
+      return quarantine(scope, "invalid-prepared");
+    if (same(pair, base)) {
       if (!cancel) {
         const value = randomUUID();
         cancel = await host.token(value);
         if (cancel === fence || cancel === base.fence)
-          return uncertain(current);
+          return quarantine(scope, "invalid-prepared");
         const token = cancel;
         persist(() => store.cancel(key, token, value));
-      } else if (
-        !current.cancelValue ||
-        (await host.token(current.cancelValue)) !== cancel
-      ) {
-        return uncertain(current);
       }
       await verify();
-      await host.cancel(scope, base.fence, cancel);
+      try {
+        await host.cancel(scope, base, cancel);
+      } catch (error) {
+        if (error instanceof BusinessError && error.code === "UNAVAILABLE")
+          return quarantine(scope, "continuity-unverified");
+        return uncertain(current);
+      }
       pair = await host.pair(scope);
+      if (same(pair, base)) return uncertain(current);
     }
-    if (
-      pair.root === candidate &&
-      pair.fence === fence &&
-      (await host.complete(candidate))
-    ) {
+    if (published()) {
       persist(() =>
         store.finish(current, { ...pair, generation: plan.generation }, plan),
       );
-    } else if (
-      pair.root === base.root &&
-      cancel &&
-      pair.fence === cancel &&
-      (await host.protected(scope, current.attempt, candidate)) &&
-      (await host.complete(candidate))
-    ) {
+    } else if (cancel && canceled()) {
       persist(() =>
         store.finish(
           current,
@@ -356,7 +389,7 @@ export function openPublication(options: Options) {
           new BusinessError("UNAVAILABLE"),
         ),
       );
-    } else return uncertain(current);
+    } else return quarantine(scope, "unexpected-pair");
     await cleanup(current);
   }
 
@@ -393,21 +426,20 @@ export function openPublication(options: Options) {
             if (!(
               error instanceof BusinessError && error.code === "COMMIT_UNKNOWN"
             )) {
-              report?.("COMMIT_UNKNOWN");
-              persist(() => store.quarantine(entry.scope));
+              quarantine(entry.scope, "continuity-unverified");
             }
           }
-          for (const scope of store.scopes()) {
-            if (store.blocked(scope)) continue;
-            try {
-              if (same(store.checkpoint(scope), await host.pair(scope)))
-                continue;
-            } catch {
-              report?.("DEPENDENCY_FAILURE");
-            }
-            persist(() => store.quarantine(scope));
-            report?.("COMMIT_UNKNOWN");
+        }
+        for (const scope of store.scopes()) {
+          if (store.blocked(scope)) continue;
+          let reason: Quarantine = "checkpoint-mismatch";
+          try {
+            if (same(store.checkpoint(scope), await host.pair(scope))) continue;
+          } catch {
+            reason = "continuity-unverified";
+            report?.("DEPENDENCY_FAILURE");
           }
+          quarantine(scope, reason);
         }
         await restore?.((scope) => store.blocked(scope));
         ready = true;

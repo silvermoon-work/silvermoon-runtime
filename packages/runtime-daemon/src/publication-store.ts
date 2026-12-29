@@ -5,6 +5,12 @@ import { businessCodes, type ErrorCode } from "@silvermoon-ai/runtime-protocol";
 import { BusinessError, record } from "./rpc.js";
 
 export type Pair = { root: string | null; fence: string | null };
+export type Quarantine =
+  | "checkpoint-mismatch"
+  | "unexpected-pair"
+  | "invalid-prepared"
+  | "candidate-unverified"
+  | "continuity-unverified";
 export type Checkpoint = Pair & { generation: string | null };
 export type FactWrite = {
   table: "executions" | "policies" | "sessions" | "notes";
@@ -45,7 +51,7 @@ const schema = `
   ) STRICT;
   CREATE TABLE squad_state (
     scope TEXT PRIMARY KEY, generation TEXT, root TEXT, fence TEXT,
-    blocked INTEGER NOT NULL CHECK(blocked IN (0,1))
+    quarantine TEXT
   ) STRICT;
   CREATE TABLE published_roots (
     scope TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY(scope,root)
@@ -223,6 +229,7 @@ export function openFactStore(
       ] !== homeId
     )
       throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
+    db.prepare("SELECT quarantine FROM squad_state LIMIT 0");
   } catch (error) {
     db.close();
     throw error;
@@ -245,12 +252,16 @@ export function openFactStore(
     return row && decodeEntry(row);
   }
 
-  function checkPoint(scope: string, value: Checkpoint, blocked: boolean) {
+  function checkPoint(
+    scope: string,
+    value: Checkpoint,
+    quarantine: Quarantine | null,
+  ) {
     db.prepare(
-      `INSERT INTO squad_state(scope,generation,root,fence,blocked) VALUES(?,?,?,?,?)
+      `INSERT INTO squad_state(scope,generation,root,fence,quarantine) VALUES(?,?,?,?,?)
       ON CONFLICT(scope) DO UPDATE SET generation=excluded.generation, root=excluded.root,
-        fence=excluded.fence, blocked=excluded.blocked`,
-    ).run(scope, value.generation, value.root, value.fence, Number(blocked));
+        fence=excluded.fence, quarantine=coalesce(squad_state.quarantine,excluded.quarantine)`,
+    ).run(scope, value.generation, value.root, value.fence, quarantine);
   }
 
   function writeFacts(scope: string, facts: readonly FactWrite[]) {
@@ -327,12 +338,19 @@ export function openFactStore(
     blocked(scope: string) {
       return !!db
         .prepare(
-          `SELECT 1 FROM squad_state WHERE scope=? AND blocked=1
+          `SELECT 1 FROM squad_state WHERE scope=? AND quarantine IS NOT NULL
         UNION ALL SELECT 1 FROM requests WHERE scope=? AND state='unknown' LIMIT 1`,
         )
         .get(scope, scope);
     },
-    quarantine(scope: string) {
+    quarantined(scope: string) {
+      return !!db
+        .prepare(
+          "SELECT 1 FROM squad_state WHERE scope=? AND quarantine IS NOT NULL",
+        )
+        .get(scope);
+    },
+    quarantine(scope: string, reason: Quarantine) {
       const store = db
         .prepare("SELECT generation,root,fence FROM squad_state WHERE scope=?")
         .get(scope);
@@ -341,7 +359,7 @@ export function openFactStore(
         store
           ? decodeCheckpoint(store)
           : { root: null, fence: null, generation: null },
-        true,
+        reason,
       );
     },
     pending() {
@@ -465,6 +483,7 @@ export function openFactStore(
       current: Entry,
       checkpoint: Checkpoint,
       outcome: Plan | BusinessError,
+      quarantine: Quarantine | null = null,
     ) {
       transaction(() => {
         if (outcome instanceof BusinessError) {
@@ -504,7 +523,7 @@ export function openFactStore(
               )
               .run(current.scope, current.attempt),
           );
-        checkPoint(current.scope, checkpoint, false);
+        checkPoint(current.scope, checkpoint, quarantine);
       });
     },
     cleaned(key: string) {

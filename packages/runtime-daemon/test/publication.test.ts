@@ -9,7 +9,7 @@ import {
   type PrivatePublicationHost,
 } from "../src/publication.js";
 
-test.each(["published", "in-flight", "diverged"] as const)(
+test.each(["published", "in-flight", "diverged", "root-only"] as const)(
   "AC-08/09: restart reconciles a %s publication without replay",
   async (boundary) => {
     const home = await mkdtemp(join(tmpdir(), "sm-publication-"));
@@ -38,12 +38,13 @@ test.each(["published", "in-flight", "diverged"] as const)(
           ({ root, fence } = after);
           return true;
         };
-        if (boundary !== "in-flight") late();
-        if (boundary === "diverged") root = "bypass";
+        if (boundary === "published" || boundary === "diverged") late();
+        if (boundary === "diverged" || boundary === "root-only")
+          root = "bypass";
         throw new Error("lost acknowledgement");
       },
       cancel: async (_scope, expected, next) => {
-        if (fence !== expected) return false;
+        if (root !== expected.root || fence !== expected.fence) return false;
         fence = next;
         return true;
       },
@@ -94,6 +95,31 @@ test.each(["published", "in-flight", "diverged"] as const)(
         expect(sends).toBe(1);
       } finally {
         await restart.close();
+      }
+      if (boundary === "diverged" || boundary === "root-only") {
+        if (boundary === "root-only") expect(fence).toBeNull();
+        using db = new DatabaseSync(join(home, "runtime.sqlite"), {
+          readOnly: true,
+        });
+        expect(
+          db.prepare("SELECT quarantine FROM squad_state").get()?.[
+            "quarantine"
+          ],
+        ).toBe("unexpected-pair");
+        root = boundary === "diverged" ? "candidate" : null;
+        const again = openPublication(args);
+        try {
+          await again.recover();
+          expect(again.blocked(input.scope)).toBe(true);
+          await expect(again.execute(input)).rejects.toMatchObject({
+            code: "COMMIT_UNKNOWN",
+          });
+          expect(pin).toBe("candidate");
+          expect(builds).toBe(1);
+          expect(sends).toBe(1);
+        } finally {
+          await again.close();
+        }
       }
     } finally {
       await rm(home, { recursive: true, force: true });
@@ -228,7 +254,7 @@ test("AC-08/09/10: a lost cancellation acknowledgement can be reconciled, but a 
       throw new Error("not acknowledged");
     },
     cancel: async (_scope, before, after) => {
-      expect(token).toBe(before);
+      expect(token).toBe(before.fence);
       canceled++;
       token = after;
       throw new Error("cancellation ACK lost");
@@ -277,10 +303,13 @@ test("AC-08/09/10: a lost cancellation acknowledgement can be reconciled, but a 
         code: "COMMIT_UNKNOWN",
       });
       pin = "candidate";
+      await journal.close();
+      journal = openPublication(args);
       await journal.recover();
       await expect(journal.execute(input)).rejects.toMatchObject({
-        code: "UNAVAILABLE",
+        code: "COMMIT_UNKNOWN",
       });
+      expect(pin).toBe("candidate");
       expect(canceled).toBe(1);
       expect(published).toBe(1);
     } finally {
@@ -290,6 +319,77 @@ test("AC-08/09/10: a lost cancellation acknowledgement can be reconciled, but a 
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test.each(["root", "fence"] as const)(
+  "AC-07/11: recovery checks a clean checkpoint with only %s changed before restore",
+  async (field) => {
+    const home = await mkdtemp(join(tmpdir(), "sm-checkpoint-"));
+    const pairs = new Map<
+      string,
+      { root: string | null; fence: string | null }
+    >();
+    const host: PrivatePublicationHost = {
+      verify: async () => {},
+      pair: async (scope) => pairs.get(scope) ?? { root: null, fence: null },
+      protect: async () => {},
+      protected: async () => true,
+      complete: async () => true,
+      unprotect: async () => {},
+      token: async (value) => value,
+      publish: async (scope, _before, after) => {
+        pairs.set(scope, { ...after });
+        return true;
+      },
+      cancel: async () => {
+        throw new Error("unexpected cancellation");
+      },
+    };
+    const args = { home, homeId: "test-home", host };
+    const input = {
+      key: "request",
+      fingerprint: "request",
+      scope: "scope",
+      timestamp: 100,
+      retainUntil: 200,
+      authorize() {},
+      async build() {
+        return { candidate: "candidate", generation: "generation", result: 42 };
+      },
+    };
+    const healthy = { ...input, key: "other", scope: "other" };
+    const first = openPublication({ ...args, initialize: true });
+    try {
+      await first.recover();
+      await first.execute(input);
+      await first.execute(healthy);
+      await first.close();
+      const original = pairs.get(input.scope)!;
+      pairs.set(input.scope, { ...original, [field]: "changed" });
+      for (let boot = 0; boot < 2; boot++) {
+        const next = openPublication(args);
+        try {
+          await next.recover(async (blocked) => {
+            expect(blocked(input.scope)).toBe(true);
+            expect(blocked(healthy.scope)).toBe(false);
+            await expect(next.execute(healthy)).rejects.toMatchObject({
+              code: "UNAVAILABLE",
+            });
+          });
+          await expect(next.execute(input)).rejects.toMatchObject({
+            code: "COMMIT_UNKNOWN",
+          });
+          await expect(next.execute(healthy)).resolves.toBe(42);
+          pairs.set(input.scope, original);
+        } finally {
+          await next.close();
+        }
+      }
+    } finally {
+      await first.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
 
 test("AC-01/11: discard damaged derived storage, reuse healthy partitions and refuse a changed source", async () => {
   const home = await mkdtemp(join(tmpdir(), "sm-derived-"));

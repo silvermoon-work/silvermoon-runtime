@@ -52,11 +52,21 @@ type Options = {
 
 export async function startDaemon(options: Options) {
   const owner = await acquireHome(options.home);
-  const grants = new Grants(Date.now, options.admitWorker);
   const resources = new ResourcePool();
   let gateway: Gateway | undefined;
+  let publication: Awaited<ReturnType<typeof managedPublication>> | undefined;
+  const rollingBack = new Set<string>();
   const blocked = (scope: string) =>
-    gateway?.blocked(scope) ?? options.receipts?.blocked(scope) ?? true;
+    rollingBack.has(scope) ||
+    (gateway?.blocked(scope) ?? options.receipts?.blocked(scope) ?? true);
+  const grants = new Grants(
+    Date.now,
+    (dispatch) =>
+      (!publication ||
+        (!blocked(dispatch.squadId) &&
+          publication.generation(dispatch.squadId) === dispatch.generation)) &&
+      (options.admitWorker?.(dispatch) ?? false),
+  );
   const executions = new Executions(
     resources,
     (executionId) =>
@@ -86,7 +96,6 @@ export async function startDaemon(options: Options) {
     () => options.report("DEPENDENCY_FAILURE"),
   );
   let close: (() => Promise<void>) | undefined;
-  let publication: Awaited<ReturnType<typeof managedPublication>> | undefined;
   let hostCleaned = false;
   const cleanProcesses = async () => {
     await cleanup([
@@ -154,14 +163,21 @@ export async function startDaemon(options: Options) {
       rollback: async (intent: Rollback) => {
         if (!publication || stopped || stopping)
           throw new BusinessError("UNAVAILABLE");
-        return publication.rollback(intent, async (scope) => {
-          grants.revokeWhere(
-            (grant) =>
-              grant.actor === "Worker" && grant.dispatch.squadId === scope,
-          );
-          await executions.cancelSquad(scope);
-          if (resources.hasLease(scope)) throw new BusinessError("BUSY");
-        });
+        const scope = intent.scope;
+        if (rollingBack.has(scope)) throw new BusinessError("BUSY");
+        rollingBack.add(scope);
+        try {
+          return await publication.rollback(intent, async () => {
+            grants.revokeWhere(
+              (grant) =>
+                grant.actor === "Worker" && grant.dispatch.squadId === scope,
+            );
+            await executions.cancelSquad(scope);
+            if (resources.hasLease(scope)) throw new BusinessError("BUSY");
+          });
+        } finally {
+          rollingBack.delete(scope);
+        }
       },
       stop: () =>
         stopped

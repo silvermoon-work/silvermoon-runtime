@@ -145,6 +145,7 @@ export async function openPrivatePublisher(input: {
     const endpoint = ipc.endpoint;
     const directory = await lstat(stateDir);
     const privateContent = ipc.localContent?.private;
+    const createTemporaryRoot = privateContent?.createTemporaryRoot;
     const localPath =
       process.platform === "win32"
         ? /^\\\\\.\\pipe\\ipab-host-[a-f0-9]+-[a-f0-9]+$/.test(endpoint)
@@ -152,7 +153,7 @@ export async function openPrivatePublisher(input: {
     if (
       !localPath ||
       host.getEndpoint() !== endpoint ||
-      typeof privateContent?.createTemporaryRoot !== "function"
+      typeof createTemporaryRoot !== "function"
     )
       throw new BusinessError("UNAVAILABLE");
     const privateDir = join(stateDir, "private-v1");
@@ -182,12 +183,26 @@ export async function openPrivatePublisher(input: {
     if (!input.initialize) await checkIdentityFiles();
     await privateContent.content.snapshot();
     const identity = await checkIdentityFiles();
-    const seed = await privateContent.uploadCar(emptyDirectoryCar());
-    const capability = await privateContent.createTemporaryRoot({
-      cid: seed.cid,
-      ttlMs: 300_000,
-    });
-    await capability.release();
+    function checkBinding() {
+      if (
+        ipc.endpoint !== endpoint ||
+        host.getEndpoint() !== endpoint ||
+        ipc.localContent?.private !== privateContent ||
+        privateContent.createTemporaryRoot !== createTemporaryRoot
+      )
+        throw new BusinessError("UNAVAILABLE");
+    }
+    async function checkRoute() {
+      checkBinding();
+      const seed = await privateContent.uploadCar(emptyDirectoryCar());
+      const capability = await createTemporaryRoot.call(privateContent, {
+        cid: seed.cid,
+        ttlMs: 300_000,
+      });
+      await capability.release();
+      checkBinding();
+    }
+    await checkRoute();
     const homePath = `/homes/${segment(input.homeId)}`;
     const business = (scope: string) => `${homePath}/squads/${segment(scope)}`;
     const control = (scope: string) => `${homePath}/control/${segment(scope)}`;
@@ -208,26 +223,35 @@ export async function openPrivatePublisher(input: {
     }
     const snapshot = async () =>
       (await privateContent.content.snapshot()).headCid;
-    const commit = async (changes: Change[]) => {
+    const commit = async (
+      changes: Change[],
+      expectedHead: string | null = null,
+    ) => {
       try {
-        await privateContent.content.commit({ expectedHead: null, changes });
+        checkBinding();
+        await privateContent.content.commit({ expectedHead, changes });
         return true;
       } catch (error) {
-        if (code(error) === "content.pathConflict") return false;
+        if (
+          code(error) === "content.pathConflict" ||
+          (expectedHead !== null && code(error) === "content.headConflict")
+        )
+          return false;
         throw error;
       }
     };
     async function verify() {
+      checkBinding();
       await checkDirectory(stateDir);
       const current = await lstat(stateDir);
       if (
         current.ino !== directory.ino ||
         current.dev !== directory.dev ||
-        host.getEndpoint() !== endpoint ||
         (await checkIdentityFiles()) !== identity
       )
         throw new BusinessError("UNAVAILABLE");
       await snapshot();
+      await checkRoute();
     }
     const publisher = {
       identity,
@@ -278,8 +302,14 @@ export async function openPrivatePublisher(input: {
           bind(fence(scope), after.fence, before.fence),
         ]);
       },
-      cancel(scope: string, before: string | null, after: string) {
-        return commit([bind(fence(scope), after, before)]);
+      async cancel(scope: string, before: Pair, after: string) {
+        const head = await snapshot();
+        const [root, token] = await Promise.all([
+          at(business(scope), head),
+          at(fence(scope), head),
+        ]);
+        if (root !== before.root || token !== before.fence) return false;
+        return commit([bind(fence(scope), after, before.fence)], head);
       },
       stop: () => host.stop(),
       snapshot,
