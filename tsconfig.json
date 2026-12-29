@@ -8,6 +8,11 @@
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
     "verbatimModuleSyntax": true,
+    "paths": {
+      "@silvermoon-ai/runtime-protocol": [
+        "./packages/runtime-protocol/src/index.ts"
+      ]
+    },
     "noEmit": true
   },
   "include": ["packages/**/*.ts", "vitest.config.ts"],

@@ -1,0 +1,182 @@
+import { Gateway, Grants } from "./gateway.js";
+import type { Application, Receipts } from "./gateway.js";
+import { acquireHome } from "./home.js";
+import { abortable, ResourcePool, SquadRouter } from "./supervisor.js";
+import { startTransport } from "./transport.js";
+import { bindWindowsPipe } from "./windows-pipe.js";
+import { Executions } from "./executions.js";
+import { spawnSquad } from "./squad-process.js";
+
+export { Grants } from "./gateway.js";
+export type {
+  Application,
+  FileSource,
+  Grant,
+  GrantSpec,
+  Receipts,
+  VersionSource,
+} from "./gateway.js";
+export { BusinessError, NotDelivered } from "./rpc.js";
+export { ResourcePool, SquadRouter } from "./supervisor.js";
+export type { SquadInstance } from "./supervisor.js";
+export { startControlled } from "./process-host.js";
+export { Executions } from "./executions.js";
+export { spawnSquad } from "./squad-process.js";
+export { SquadVersions } from "./versions.js";
+export { routeServices } from "./services.js";
+
+type Options = {
+  home: string;
+  application:
+    | Application
+    | ((runtime: {
+        squads: SquadRouter;
+        executions: Executions;
+      }) => Application);
+  squadModule?: string;
+  receipts: Receipts;
+  recover: (home: string, bootId: string) => Promise<void>;
+  admitWorker?: ConstructorParameters<typeof Grants>[1];
+  stopExecutions: () => Promise<void>;
+  report: NonNullable<ConstructorParameters<typeof Gateway>[0]["report"]>;
+};
+
+export async function startDaemon(options: Options) {
+  const owner = await acquireHome(options.home);
+  const grants = new Grants(Date.now, options.admitWorker);
+  const resources = new ResourcePool();
+  let gateway: Gateway | undefined;
+  const blocked = (scope: string) =>
+    gateway?.blocked(scope) ?? options.receipts.blocked(scope);
+  const executions = new Executions(
+    resources,
+    (executionId) =>
+      grants.revokeWhere(
+        (grant) =>
+          grant.actor === "Worker" &&
+          grant.dispatch.executionId === executionId,
+      ),
+    () => options.report("DEPENDENCY_FAILURE"),
+    blocked,
+    (squadId) => squads.available(squadId),
+  );
+  const squads = new SquadRouter(
+    (squadId, runtimeId, signal) => {
+      if (!options.squadModule) throw new Error("SQUAD_SERVICE_UNAVAILABLE");
+      return spawnSquad(options.squadModule, squadId, runtimeId, signal);
+    },
+    async (squadId) => {
+      grants.revokeWhere(
+        (grant) =>
+          grant.actor === "Worker" && grant.dispatch.squadId === squadId,
+      );
+      await executions.cancelSquad(squadId);
+    },
+    Date.now,
+    (squadId) => resources.hasLease(squadId) || blocked(squadId),
+    () => options.report("DEPENDENCY_FAILURE"),
+  );
+  let close: (() => Promise<void>) | undefined;
+  let hostCleaned = false;
+  const cleanProcesses = async () => {
+    await cleanup([
+      () => executions.close(),
+      () => squads.close(),
+      async () => {
+        if (hostCleaned) return;
+        await options.stopExecutions();
+        hostCleaned = true;
+      },
+    ]);
+  };
+  try {
+    await options.recover(owner.home, owner.bootId);
+    const application =
+      typeof options.application === "function"
+        ? options.application({ squads, executions })
+        : options.application;
+    const activeGateway = new Gateway({
+      grants,
+      application,
+      receipts: options.receipts,
+      squadAvailable: (squadId) => squads.available(squadId),
+      report: options.report,
+    });
+    gateway = activeGateway;
+    const transport = await startTransport({
+      gateway: activeGateway,
+      ipc: owner.ipc,
+      ...(options.squadModule ? { squads } : {}),
+      ...(process.platform === "win32" ? { bindIpc: bindWindowsPipe } : {}),
+    });
+    close = transport.stop;
+    await owner.publish(transport.port);
+    const addresses = {
+      bootId: owner.bootId,
+      ipc: owner.ipc,
+      discovery: owner.discovery,
+      mcp: `http://127.0.0.1:${transport.port}`,
+    };
+    let stopping: Promise<void> | undefined;
+    let stopped = false;
+    return {
+      grants,
+      resources,
+      executions,
+      addresses,
+      stop: () =>
+        stopped
+          ? Promise.resolve()
+          : (stopping ??= (async () => {
+              await cleanup([
+                transport.stop,
+                () =>
+                  abortable(activeGateway.drain(), AbortSignal.timeout(8000)),
+                cleanProcesses,
+              ]);
+              await owner.release();
+              stopped = true;
+            })().finally(() => {
+              stopping = undefined;
+            })),
+    };
+  } catch (error) {
+    grants.close();
+    try {
+      await cleanup([
+        async () => {
+          await close?.();
+        },
+        cleanProcesses,
+        async () => {
+          if (gateway)
+            await abortable(gateway.drain(), AbortSignal.timeout(8000));
+          if (
+            !close &&
+            error instanceof AggregateError &&
+            error.message === "TRANSPORT_START_ROLLBACK_FAILED"
+          )
+            throw error;
+        },
+      ]);
+      await owner.release();
+    } catch (rollback) {
+      throw new AggregateError(
+        [error, rollback],
+        "DAEMON_START_ROLLBACK_FAILED",
+      );
+    }
+    throw error;
+  }
+}
+
+async function cleanup(steps: readonly (() => Promise<void>)[]) {
+  const results = await Promise.allSettled(
+    steps.map((step) => Promise.resolve().then(step)),
+  );
+  const failures = results.flatMap((result) =>
+    result.status === "rejected" ? [result.reason] : [],
+  );
+  if (failures.length)
+    throw new AggregateError(failures, "DAEMON_CLEANUP_UNCONFIRMED");
+}

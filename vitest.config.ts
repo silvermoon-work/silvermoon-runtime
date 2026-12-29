@@ -1,14 +1,19 @@
 import { defineConfig } from "vitest/config";
 
+const thresholds = { lines: 90, statements: 90, functions: 90, branches: 85 };
+
 export default defineConfig({
   test: {
-    include: ["packages/runtime-{protocol,client}/test/**/*.test.ts"],
+    include: ["packages/runtime-{protocol,client,daemon}/test/**/*.test.ts"],
     coverage: {
       provider: "v8",
-      include: ["packages/runtime-{protocol,client}/src/**/*.ts"],
+      include: ["packages/runtime-{protocol,client,daemon}/src/**/*.ts"],
       exclude: ["**/*.d.ts"],
       reporter: ["text", "json-summary"],
-      thresholds: { lines: 90, statements: 90, functions: 90, branches: 85 },
+      thresholds: {
+        "packages/runtime-protocol/src/**/*.ts": thresholds,
+        "packages/runtime-{protocol,client}/src/**/*.ts": thresholds,
+      },
     },
   },
 });
