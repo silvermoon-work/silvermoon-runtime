@@ -6,3 +6,4 @@ for (const name of ["runtime-protocol", "runtime-daemon"]) {
     force: true,
   });
 }
+rmSync(new URL("../dist", import.meta.url), { recursive: true, force: true });
