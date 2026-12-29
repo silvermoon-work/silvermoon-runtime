@@ -8,7 +8,6 @@ import {
   readlink,
   writeFile,
   rm,
-  rename,
   utimes,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,6 +18,7 @@ import {
   agentPath,
   getCheckerFixtureSupervisor,
   getFixtureSupervisor,
+  renameLauncher,
   windows,
   writeLauncher,
 } from "./execution-fixtures.mjs";
@@ -247,7 +247,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   const launch = async (label) => {
     const next = join(home, `agent-next${suffix}`);
     await writeLauncher(next, label);
-    await rename(next, launcher);
+    await renameLauncher(next, launcher);
   };
   await launch("original");
   const adapter = {
@@ -357,7 +357,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
     ["alpha", "beta"],
   );
   const moved = join(home, `agent-moved${suffix}`);
-  await rename(launcher, moved);
+  await renameLauncher(launcher, moved);
   await config([
     { ...adapter, command: moved },
     { ...adapter, id: "beta" },

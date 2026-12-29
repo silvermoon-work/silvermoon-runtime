@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { after } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 export const windows = process.platform === "win32";
@@ -21,6 +29,25 @@ export async function writeLauncher(path, label) {
       `#!/bin/sh\n# ${label}\nexec '${process.execPath.replaceAll("'", "'\\''")}' "$@"\n`,
       { mode: 0o700 },
     );
+  }
+}
+
+export async function renameLauncher(source, target) {
+  const until = performance.now() + 2000;
+  for (;;) {
+    try {
+      await rename(source, target);
+      return;
+    } catch (error) {
+      // NTFS image or scanner handles may briefly block renaming a closed fixture.
+      if (
+        !windows ||
+        !["EPERM", "EBUSY", "EACCES"].includes(error.code) ||
+        performance.now() >= until
+      )
+        throw error;
+      await delay(50);
+    }
   }
 }
 

@@ -18,6 +18,7 @@ import {
   fixtureProcessLive,
   getCheckerFixtureSupervisor,
   getFixtureSupervisor,
+  renameLauncher,
   windows,
   writeLauncher,
 } from "./execution-fixtures.mjs";
@@ -489,7 +490,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   assert.ok(executableHistory);
   const replacement = join(root, windows ? "replacement.exe" : "replacement");
   await writeLauncher(replacement, "replacement");
-  await rename(replacement, command);
+  await renameLauncher(replacement, command);
   const replacedProgram = await run("load", executableHistory).handle.done;
   assert.notEqual(
     executableHistory.sessionId,
