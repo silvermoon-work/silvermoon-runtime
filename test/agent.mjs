@@ -7,9 +7,21 @@ const [mode, stateFile, traceFile] = process.argv.slice(2);
 const trace = async (...fields) => {
   if (traceFile) await appendFile(traceFile, `${JSON.stringify(fields)}\n`);
 };
+let batch;
 const send = (value) => {
   if (value.method) wire(value.method, value.params);
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
+  const frame = `${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`;
+  if (batch) batch.push(frame);
+  else process.stdout.write(frame);
+};
+const sendBatch = (sendFrames) => {
+  batch = [];
+  try {
+    sendFrames();
+    process.stdout.write(batch.join(""));
+  } finally {
+    batch = undefined;
+  }
 };
 const options = [
   {
@@ -157,6 +169,12 @@ for await (const line of createInterface({
       );
       await new Promise((resolve) => child.once("spawn", resolve));
       await writeFile(`${stateFile}.child`, String(child.pid));
+      // Leaving the loop closes the Windows pipe without waiting for the descendant.
+      if (process.platform === "win32") {
+        child.unref();
+        process.stdin.unref();
+        break;
+      }
       process.stdout.end();
       continue;
     }
@@ -192,34 +210,34 @@ for await (const line of createInterface({
     });
   } else if (!initialized) process.exit(66);
   else if (method === "auth/status" && mode.startsWith("auth")) {
-    // Keep paired frames in one write batch so response handling cannot hide wire order.
-    process.stdout.cork();
-    if (mode === "auth-newer-response")
-      send({
-        method: "auth/status_update",
-        params: { state: "unauthenticated" },
+    // Corking can still issue separate writes on Windows pipes.
+    sendBatch(() => {
+      if (mode === "auth-newer-response")
+        send({
+          method: "auth/status_update",
+          params: { state: "unauthenticated" },
+        });
+      respond(id, {
+        state: ["auth", "auth-interactive"].includes(mode)
+          ? "unauthenticated"
+          : "authenticated",
       });
-    respond(id, {
-      state: ["auth", "auth-interactive"].includes(mode)
-        ? "unauthenticated"
-        : "authenticated",
+      if (mode === "auth-newer-update")
+        send({
+          method: "auth/status_update",
+          params: { state: "unauthenticated" },
+        });
     });
-    if (mode === "auth-newer-update")
-      send({
-        method: "auth/status_update",
-        params: { state: "unauthenticated" },
-      });
-    process.stdout.uncork();
   } else if (method === "session/options" && mode === "probe-auth")
     send({ id, error: { code: -32000, message: "Authentication required" } });
   else if (method === "session/options" && mode === "auth-probe-expired") {
-    process.stdout.cork();
-    respond(id, { configOptions: options });
-    send({
-      method: "auth/status_update",
-      params: { state: "unauthenticated" },
+    sendBatch(() => {
+      respond(id, { configOptions: options });
+      send({
+        method: "auth/status_update",
+        params: { state: "unauthenticated" },
+      });
     });
-    process.stdout.uncork();
   } else if (method === "session/options" && mode === "probe") {
     if (Object.keys(params).join(",") !== "cwd") process.exit(67);
     respond(id, { configOptions: options });
@@ -329,7 +347,11 @@ for await (const line of createInterface({
       process.stdout.write("SECRET_SENTINEL\n");
       continue;
     }
-    if (mode === "exit") process.exit(17);
+    if (mode === "exit") {
+      process.exitCode = 17;
+      process.stdin.unref();
+      break;
+    }
     if (mode === "timeout") continue;
     if (mode === "drift") {
       options[1].currentValue = "low";
