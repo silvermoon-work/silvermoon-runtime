@@ -825,6 +825,15 @@ test("AC-3: Worker 派发、用户评审及 Observer 约束不由载荷授权", 
     authorize: () => true,
   };
   const observer: CallerContext = { actor: "Observer", authorize: () => true };
+  expect(checkCaller(checked("squad.create"), assistant).ok).toBe(true);
+  expect(
+    checkCaller(checked("squad.create"), {
+      ...assistant,
+      authorize: () => false,
+    }),
+  ).toMatchObject({
+    issue: { rule: "caller.scope" },
+  });
   expect(checkCaller(checked("task.stage.submission.propose"), worker).ok).toBe(
     true,
   );

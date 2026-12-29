@@ -86,9 +86,9 @@ describe("AC-3/4/5: P §1、§3–11", () => {
         const result = checkCaller(checked.value, { actor });
         if (!actors.includes(actor))
           expect(result).toMatchObject({ issue: { rule: "caller.actor" } });
-        else if (scope === "squad" || actor === "Observer") {
+        else {
           expect(result).toMatchObject({ issue: { rule: "context.required" } });
-        } else expect(result.ok).toBe(true);
+        }
       }
     },
   );

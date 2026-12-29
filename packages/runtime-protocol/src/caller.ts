@@ -56,8 +56,6 @@ function checkOne(
   const action = actions[method];
   if (!action.actors.includes(actor))
     return fail("caller.actor", path, "动作不开放给该主体");
-  if (action.scope === "home" && actor === "Assistant") return pass(true);
-
   if (actor === "Worker") {
     if (!dispatch) return missing(`${path}/squadId`);
     if (!dispatch.active || params["squadId"] !== dispatch.squadId)
