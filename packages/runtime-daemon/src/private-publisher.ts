@@ -304,6 +304,10 @@ export async function openPrivatePublisher(input: {
         } while (after !== null);
         return entries;
       },
+      async pins(scope: string): Promise<{ name: string; cid: string }[]> {
+        const cid = await at(`${control(scope)}/pins`, await snapshot());
+        return cid === null ? [] : publisher.list(cid);
+      },
       async importSource(cid: string, draft: RootClient) {
         const source = await privateContent.downloadCar({
           target: { root: cid, path: "/" },

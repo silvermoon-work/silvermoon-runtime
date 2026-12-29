@@ -18,6 +18,7 @@ export type PrivatePublicationHost = {
   ): Promise<boolean>;
   complete(candidate: string): Promise<boolean>;
   unprotect(scope: string, attempt: string, candidate: string): Promise<void>;
+  pins?(scope: string): Promise<readonly { name: string; cid: string }[]>;
   token(value: string): Promise<string>;
   publish(scope: string, before: Pair, after: Pair): Promise<boolean>;
   cancel(
@@ -35,6 +36,7 @@ type Input = {
   retainUntil: number;
   generation?: string;
   authorize(): void;
+  afterCommit?(): void;
   freeze?(): Promise<unknown>;
   authorizeInputs?(inputs: unknown): void;
   build(
@@ -199,6 +201,7 @@ export function openPublication(options: Options) {
         persist(() => store.finish(current, before, plan));
       }
       committed = true;
+      input.afterCommit?.();
       await cleanup(current);
       return plan.result;
     } catch (error) {
@@ -399,8 +402,30 @@ export function openPublication(options: Options) {
         recovering = false;
       }
     },
-    expire(now: number, ttlMs: number) {
+    async maintain(now: number, ttlMs: number) {
       if (!ready || closed || fatal) throw new BusinessError("UNAVAILABLE");
+      for (const entry of store.pending()) {
+        if (
+          !queues.has(entry.scope) &&
+          (entry.state === "committed" || entry.state === "failed")
+        )
+          await cleanup(entry);
+      }
+      if (host.pins) {
+        for (const scope of store.scopes()) {
+          if (queues.has(scope) || blocked(scope)) continue;
+          try {
+            await verify();
+            for (const { name, cid } of await host.pins(scope)) {
+              if (store.pinCanRemove(scope, name, cid))
+                await host.unprotect(scope, name, cid);
+              else if (!queues.has(scope)) report?.("COMMIT_UNKNOWN");
+            }
+          } catch {
+            report?.("DEPENDENCY_FAILURE");
+          }
+        }
+      }
       persist(() => store.expire(now, ttlMs));
     },
     async close() {

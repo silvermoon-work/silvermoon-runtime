@@ -1,5 +1,7 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
+import { buffer } from "node:stream/consumers";
+import { uuidTime } from "@silvermoon-ai/runtime-protocol";
 import {
   type Call,
   type PublicationDriver,
@@ -15,6 +17,7 @@ import { openPublication } from "./publication.js";
 import type { FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
+import { parseJson } from "./input.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
@@ -37,7 +40,43 @@ export type PublicationConfig = {
     frozen: readonly Frozen[];
   }): Promise<{ result: unknown; facts?: readonly FactWrite[] }>;
   restore?(blocked: (scope: string) => boolean): Promise<void>;
+  authorizeRollback?(input: Readonly<Rollback>): boolean;
 };
+
+export type Rollback = {
+  id: string;
+  scope: string;
+  generation: string;
+  target: string;
+};
+
+async function manifest(root: RootClient, cid: string) {
+  const file = await root.downloadFile({
+    target: { path: "/squad.json", root: cid },
+  });
+  try {
+    if (
+      file.rootCid !== cid ||
+      file.status !== 200 ||
+      file.contentLength > 262_144
+    )
+      throw new BusinessError("UNAVAILABLE");
+    const data = parseJson(await buffer(file.stream));
+    if (
+      !record(data) ||
+      typeof data["generation"] !== "string" ||
+      typeof data["name"] !== "string" ||
+      typeof data["description"] !== "string" ||
+      typeof data["rev"] !== "number" ||
+      data["rev"] < 0 ||
+      !Number.isSafeInteger(data["rev"])
+    )
+      throw new BusinessError("UNAVAILABLE");
+    return { ...data, generation: data["generation"], rev: data["rev"] };
+  } finally {
+    file.stream.destroy();
+  }
+}
 
 function sources(value: unknown): Source[] {
   if (Array.isArray(value)) return value.flatMap(sources);
@@ -73,6 +112,7 @@ export async function managedPublication(
   report: (code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN") => void,
   verifyOwner: () => Promise<void>,
 ) {
+  await verifyOwner();
   const ttlMs = config.ttlMs ?? 86_400_000;
   const futureSkewMs = config.futureSkewMs ?? 60_000;
   if (
@@ -171,6 +211,8 @@ export async function managedPublication(
       },
       async build(call, scope, base, inputs) {
         const { request, grant } = call;
+        if (request.method !== "squad.create" && !base.root)
+          throw new BusinessError("NOT_FOUND");
         if (request.method === "policy.put") {
           const version = journal.factVersion("policies", scope, "policy");
           const {
@@ -256,10 +298,16 @@ export async function managedPublication(
             root: draft.client,
             frozen: inputsByPosition,
           });
+          const candidate = await draft.candidate();
+          if (
+            (await manifest(draft.client, candidate)).generation !==
+            base.generation
+          )
+            throw new BusinessError("STALE");
           return {
             ...plan,
             generation: base.generation,
-            candidate: await draft.candidate(),
+            candidate,
             release: draft.release,
           };
         } catch (error) {
@@ -268,9 +316,98 @@ export async function managedPublication(
         }
       },
     };
+    let maintenance: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      if (maintenance) return;
+      maintenance = journal
+        .maintain(Date.now(), ttlMs)
+        .catch(() => {
+          report("DEPENDENCY_FAILURE");
+        })
+        .finally(() => {
+          maintenance = undefined;
+        });
+    }, 60_000).unref();
     return {
       driver,
+      async rollback(
+        input: Rollback,
+        isolate: (scope: string) => Promise<void>,
+      ) {
+        const intent = { ...input };
+        const timestamp = uuidTime(intent.id);
+        const authorize = () => {
+          if (!config.authorizeRollback?.(intent))
+            throw new BusinessError("FORBIDDEN");
+          if (timestamp === null || timestamp > Date.now() + futureSkewMs)
+            throw new BusinessError("INVALID_ARGUMENT");
+          if (timestamp <= Date.now() - ttlMs)
+            throw new BusinessError("REQUEST_EXPIRED");
+        };
+        authorize();
+        if (timestamp === null) throw new BusinessError("INVALID_ARGUMENT");
+        return journal.execute({
+          key: canonical(["maintenance", intent.id.toLowerCase()]),
+          fingerprint: canonical([
+            intent.scope,
+            intent.generation,
+            intent.target,
+          ]),
+          scope: intent.scope,
+          timestamp,
+          retainUntil: timestamp + ttlMs,
+          generation: intent.generation,
+          authorize,
+          async build() {
+            if (!journal.belongs(intent.scope, intent.target))
+              throw new BusinessError("NOT_FOUND");
+            if (!(await host.complete(intent.target)))
+              throw new BusinessError("UNAVAILABLE");
+            await isolate(intent.scope);
+            const draft = await host.draft(intent.target);
+            try {
+              const prior = await manifest(draft.client, intent.target);
+              const generation = uuidV7();
+              const data = await draft.client.uploadFile(
+                Buffer.from(
+                  JSON.stringify({
+                    ...prior,
+                    generation,
+                    rolledBackFrom: {
+                      generation: prior.generation,
+                      rev: prior.rev,
+                    },
+                  }),
+                ),
+              );
+              await draft.client.content.commit({
+                expectedHead: intent.target,
+                changes: [
+                  {
+                    path: "/squad.json",
+                    kind: "bind",
+                    expect: { kind: "any" },
+                    cid: data.cid,
+                  },
+                ],
+              });
+              const candidate = await draft.candidate();
+              return {
+                candidate,
+                generation,
+                result: { generation, bundleCid: candidate },
+                release: draft.release,
+              };
+            } catch (error) {
+              await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
+              throw error;
+            }
+          },
+        });
+      },
       async close() {
+        clearInterval(timer);
+        await maintenance;
         await journal.close();
         await host.stop();
       },

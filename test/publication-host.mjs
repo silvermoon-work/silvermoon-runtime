@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,7 +65,8 @@ async function fixture(fn) {
   try {
     await ensureSecureDirectory(home);
     await ensureSecureDirectory(join(home, "run"));
-    await fn(home, join(home, "publication-host"));
+    const physical = await realpath(home);
+    await fn(physical, join(physical, "publication-host"));
   } finally {
     await rm(root, { force: true, recursive: true });
   }
@@ -172,6 +173,7 @@ async function crashingWriter(home, endpoint) {
       },
       async publish(...args) {
         assert.equal(await publisher.publish(...args), true);
+        setInterval(() => {}, 1 << 30);
         process.send("swapped");
         return new Promise(() => {});
       },
@@ -269,8 +271,8 @@ if (process.argv[2] === "--crash-writer") {
           const received = [];
           const read = (async () => {
             try {
-              for await (const event of events.stream)
-                received.push(String(event));
+              for await (const event of events.bytes)
+                received.push(Buffer.from(event).toString());
             } catch (error) {
               if (!controller.signal.aborted) throw error;
             }
@@ -351,6 +353,7 @@ if (process.argv[2] === "--crash-writer") {
             assert.deepEqual(await client.content.snapshot(), shared);
             assert.doesNotMatch(received.join(""), /content\.headChanged/);
           } finally {
+            events.cancel();
             controller.abort();
             await read;
           }

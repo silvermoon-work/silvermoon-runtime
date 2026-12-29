@@ -562,6 +562,15 @@ export class Gateway {
       retainUntil: timestamp + publication.ttlMs,
       ...(generation === undefined ? {} : { generation }),
       authorize,
+      afterCommit: () => {
+        if (request.method === "task.raiseAndon" && grant.actor === "Worker") {
+          const { squadId, generation, taskId } = grant.dispatch;
+          this.options.grants.revokeTask(squadId, generation, taskId);
+        } else if (request.method === "task.deactivate") {
+          const { squadId, generation, taskId } = request.params;
+          this.options.grants.revokeTask(squadId, generation, taskId);
+        }
+      },
       freeze: async () => {
         if (
           "squadId" in request.params &&
@@ -591,7 +600,8 @@ export class Gateway {
         }
       },
     });
-    this.#authorize(call);
+    if (request.method !== "task.raiseAndon" || grant.actor !== "Worker")
+      this.#authorize(call);
     return this.#validated(request, { jsonrpc: "2.0", id: request.id, result });
   }
 

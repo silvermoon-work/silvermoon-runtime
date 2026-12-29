@@ -9,7 +9,9 @@ import { spawnSquad } from "./squad-process.js";
 import {
   managedPublication,
   type PublicationConfig,
+  type Rollback,
 } from "./managed-publication.js";
+import { BusinessError } from "./rpc.js";
 
 export { Grants } from "./gateway.js";
 export type {
@@ -28,7 +30,7 @@ export { Executions } from "./executions.js";
 export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
 export { routeServices } from "./services.js";
-export type { PublicationConfig } from "./managed-publication.js";
+export type { PublicationConfig, Rollback } from "./managed-publication.js";
 
 type Options = {
   home: string;
@@ -148,6 +150,18 @@ export async function startDaemon(options: Options) {
       resources,
       executions,
       addresses,
+      rollback: async (intent: Rollback) => {
+        if (!publication || stopped || stopping)
+          throw new BusinessError("UNAVAILABLE");
+        return publication.rollback(intent, async (scope) => {
+          grants.revokeWhere(
+            (grant) =>
+              grant.actor === "Worker" && grant.dispatch.squadId === scope,
+          );
+          await executions.cancelSquad(scope);
+          if (resources.hasLease(scope)) throw new BusinessError("BUSY");
+        });
+      },
       stop: () =>
         stopped
           ? Promise.resolve()

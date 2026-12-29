@@ -58,6 +58,11 @@ const schema = `
   ) STRICT;
   CREATE INDEX requests_scope ON requests(scope,state);
   CREATE INDEX requests_expiry ON requests(t,retain_until);
+  CREATE TABLE protection_gc (
+    scope TEXT NOT NULL, attempt TEXT NOT NULL, candidate TEXT NOT NULL,
+    terminal INTEGER NOT NULL DEFAULT 0 CHECK(terminal IN (0,1)),
+    PRIMARY KEY (scope,attempt)
+  ) STRICT;
   ${tables
     .map(
       (table) => `
@@ -282,6 +287,14 @@ export function openFactStore(
         .all()
         .map((row) => text(row["scope"]));
     },
+    pinCanRemove(scope: string, attempt: string, cid: string) {
+      return !!db
+        .prepare(
+          `SELECT 1 FROM protection_gc WHERE scope=? AND attempt=?
+        AND candidate=? AND terminal=1`,
+        )
+        .get(scope, attempt, cid);
+    },
     belongs(scope: string, root: string) {
       return !!db
         .prepare("SELECT 1 FROM published_roots WHERE scope=? AND root=?")
@@ -378,13 +391,24 @@ export function openFactStore(
       });
     },
     protect(key: string, base: Checkpoint, candidate: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET base=?,candidate=?,cleanup=1 WHERE key=? AND state='received'",
-          )
-          .run(json(base), candidate, key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              `INSERT INTO protection_gc(scope,attempt,candidate)
+          SELECT scope,attempt,? FROM requests WHERE key=? AND state='received'`,
+            )
+            .run(candidate, key),
+        );
+        change(
+          db
+            .prepare(
+              `UPDATE requests SET base=?,candidate=?,cleanup=1
+          WHERE key=? AND state='received'`,
+            )
+            .run(json(base), candidate, key),
+        );
+      });
     },
     prepare(key: string, fence: string, plan: Plan) {
       transaction(() => {
@@ -458,6 +482,15 @@ export function openFactStore(
               checkpoint.root,
             );
         }
+        if (current.cleanup)
+          change(
+            db
+              .prepare(
+                `UPDATE protection_gc SET terminal=1
+          WHERE scope=? AND attempt=? AND terminal=0`,
+              )
+              .run(current.scope, current.attempt),
+          );
         checkPoint(current.scope, checkpoint, false);
       });
     },
