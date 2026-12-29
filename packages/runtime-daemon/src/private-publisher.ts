@@ -284,6 +284,8 @@ export async function openPrivatePublisher(input: {
       stop: () => host.stop(),
       snapshot,
       resolve: at,
+      readFile: (root: string, path: string) =>
+        privateContent.downloadFile({ target: { root, path } }),
       async list(root: string) {
         const entries = [];
         let after: string | null = null;

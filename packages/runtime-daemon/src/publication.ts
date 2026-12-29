@@ -94,8 +94,12 @@ export function openPublication(options: Options) {
   function uncertain(current: Entry): never {
     unrecorded.add(current.scope);
     report?.("COMMIT_UNKNOWN");
-    persist(() => store.unknown(current.key));
-    unrecorded.delete(current.scope);
+    try {
+      persist(() => store.unknown(current.key));
+      unrecorded.delete(current.scope);
+    } catch {
+      // The durable prepared row remains the recovery evidence.
+    }
     throw new BusinessError("COMMIT_UNKNOWN");
   }
 
@@ -354,6 +358,8 @@ export function openPublication(options: Options) {
     execute,
     blocked,
     factVersion: store.factVersion,
+    fact: store.fact,
+    busy: (scope: string) => queues.has(scope),
     belongs: store.belongs,
     scopes: store.scopes,
     scope(key: string) {

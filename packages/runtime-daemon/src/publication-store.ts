@@ -311,6 +311,17 @@ export function openFactStore(
       if (typeof version !== "number") throw new Error("INVALID_FACT_VERSION");
       return version;
     },
+    fact(table: FactWrite["table"], scope: string, key: string) {
+      if (!tables.includes(table)) throw new Error("INVALID_FACT_TABLE");
+      const row = db
+        .prepare(
+          `SELECT value FROM ${table} WHERE scope=? AND key=? ORDER BY version DESC LIMIT 1`,
+        )
+        .get(scope, key);
+      return row
+        ? { value: JSON.parse(text(row["value"])) as unknown }
+        : undefined;
+    },
     blocked(scope: string) {
       return !!db
         .prepare(

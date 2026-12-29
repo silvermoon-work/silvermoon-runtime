@@ -50,10 +50,10 @@ export type Rollback = {
   target: string;
 };
 
-async function manifest(root: RootClient, cid: string) {
-  const file = await root.downloadFile({
-    target: { path: "/squad.json", root: cid },
-  });
+async function manifest(
+  file: Awaited<ReturnType<RootClient["downloadFile"]>>,
+  cid: string,
+) {
   try {
     if (
       file.rootCid !== cid ||
@@ -72,20 +72,36 @@ async function manifest(root: RootClient, cid: string) {
       !Number.isSafeInteger(data["rev"])
     )
       throw new BusinessError("UNAVAILABLE");
-    return { ...data, generation: data["generation"], rev: data["rev"] };
+    return {
+      ...data,
+      generation: data["generation"],
+      rev: data["rev"],
+      name: data["name"],
+      description: data["description"],
+    };
   } finally {
     file.stream.destroy();
   }
 }
 
-function sources(value: unknown): Source[] {
-  if (Array.isArray(value)) return value.flatMap(sources);
-  if (!record(value)) return [];
+function sourceValue(value: unknown): Source | undefined {
+  if (!record(value)) return undefined;
   if (value["kind"] === "ipab" && typeof value["path"] === "string")
-    return [{ kind: "ipab", path: value["path"] }];
+    return { kind: "ipab", path: value["path"] };
   if (value["kind"] === "cid" && typeof value["cid"] === "string")
-    return [{ kind: "cid", cid: value["cid"] }];
-  return Object.values(value).flatMap(sources);
+    return { kind: "cid", cid: value["cid"] };
+  return undefined;
+}
+
+function sources({ request }: Call): Source[] {
+  const params =
+    request.method === "batch"
+      ? request.params.operations.map((op) => op.params)
+      : [request.params];
+  return params.flatMap((item) => {
+    const source = "source" in item ? sourceValue(item.source) : undefined;
+    return source ? [source] : [];
+  });
 }
 
 function frozen(value: unknown): Frozen[] {
@@ -97,11 +113,9 @@ function frozen(value: unknown): Frozen[] {
       typeof item["cid"] !== "string"
     )
       throw new Error("INVALID_FROZEN_INPUT");
-    const input = sources(item["source"]);
-    if (input.length !== 1 || canonical(input[0]) !== canonical(item["source"]))
+    const source = sourceValue(item["source"]);
+    if (!source || canonical(source) !== canonical(item["source"]))
       throw new Error("INVALID_FROZEN_INPUT");
-    const source = input[0];
-    if (!source) throw new Error("INVALID_FROZEN_INPUT");
     return { source, snapshot: item["snapshot"], cid: item["cid"] };
   });
 }
@@ -183,8 +197,42 @@ export async function managedPublication(
       drain: journal.drain,
       ttlMs,
       futureSkewMs,
+      async read({ request }) {
+        if (request.method !== "squad.get" && request.method !== "policy.get")
+          throw new BusinessError("UNAVAILABLE");
+        const { squadId } = request.params;
+        if (journal.blocked(squadId)) throw new BusinessError("UNAVAILABLE");
+        if (request.method === "policy.get" && journal.busy(squadId))
+          throw new BusinessError("UNAVAILABLE");
+        await verifyOwner();
+        await host.verify();
+        const { root } = await host.pair(squadId);
+        if (!root) throw new BusinessError("NOT_FOUND");
+        if (request.method === "policy.get") {
+          if (journal.busy(squadId)) throw new BusinessError("UNAVAILABLE");
+          return (
+            journal.fact("policies", squadId, "policy")?.value ?? {
+              version: 0,
+              concurrency: 1,
+              defaultBinding: null,
+              roleBindings: {},
+            }
+          );
+        }
+        const data = await manifest(
+          await host.readFile(root, "/squad.json"),
+          root,
+        );
+        return {
+          id: squadId,
+          name: data.name,
+          description: data.description,
+          generation: data.generation,
+          rev: data.rev,
+        };
+      },
       async freeze(call) {
-        const all = sources(call.request.params);
+        const all = sources(call);
         if (!all.length) return [];
         await host.verify();
         const snapshot = await host.snapshot();
@@ -300,8 +348,14 @@ export async function managedPublication(
           });
           const candidate = await draft.candidate();
           if (
-            (await manifest(draft.client, candidate)).generation !==
-            base.generation
+            (
+              await manifest(
+                await draft.client.downloadFile({
+                  target: { path: "/squad.json", root: candidate },
+                }),
+                candidate,
+              )
+            ).generation !== base.generation
           )
             throw new BusinessError("STALE");
           return {
@@ -366,7 +420,12 @@ export async function managedPublication(
             await isolate(intent.scope);
             const draft = await host.draft(intent.target);
             try {
-              const prior = await manifest(draft.client, intent.target);
+              const prior = await manifest(
+                await draft.client.downloadFile({
+                  target: { path: "/squad.json", root: intent.target },
+                }),
+                intent.target,
+              );
               const generation = uuidV7();
               const data = await draft.client.uploadFile(
                 Buffer.from(

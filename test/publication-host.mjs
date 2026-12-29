@@ -77,10 +77,12 @@ function rpc(socketPath, token, method, params, id = uuidV7()) {
     const req = request(
       {
         socketPath,
+        agent: false,
         path: "/rpc",
         method: "POST",
         headers: {
           authorization: `Bearer ${token}`,
+          accept: "application/json",
           "content-type": "application/json",
         },
       },
@@ -91,6 +93,10 @@ function rpc(socketPath, token, method, params, id = uuidV7()) {
           text += chunk;
         });
         res.on("end", () => {
+          if (!text) {
+            resolve({ httpStatus: res.statusCode });
+            return;
+          }
           try {
             resolve(JSON.parse(text));
           } catch (error) {
@@ -241,9 +247,50 @@ if (process.argv[2] === "--crash-writer") {
                 return host;
               },
             },
-            async build({ call, root }) {
+            authorizeRollback: () => true,
+            authorizeSource: (_call, source, fixed) =>
+              source.kind === "ipab" &&
+              source.path === "/fixture" &&
+              (fixed === undefined || fixed.cid === fixtureCid),
+            async build({ call, root, frozen }) {
               const core = new SilvermoonCore({ root });
               const { name, generation } = call.request.params;
+              if (call.request.method === "wiki.put") {
+                assert.equal(frozen[0].cid, fixtureCid);
+                // Change the input name after the original CID has been frozen/imported.
+                await privateClient.content.commit({
+                  expectedHead: null,
+                  changes: [
+                    {
+                      path: "/fixture",
+                      kind: "remove",
+                      expect: { kind: "equal", cid: fixtureCid },
+                    },
+                  ],
+                });
+                const { headCid } = await root.content.snapshot();
+                const candidate = await root.content.commit({
+                  expectedHead: headCid,
+                  changes: Array.from({ length: 950 }, (_, index) => ({
+                    path: `/wiki/${String(index).padStart(4, "0")}-${"x".repeat(240)}`,
+                    kind: "bind",
+                    expect: { kind: "absent" },
+                    cid: frozen[0].cid,
+                  })),
+                });
+                const edge = await core.query({
+                  type: "stat",
+                  path: `/wiki/0949-${"x".repeat(240)}`,
+                });
+                assert.equal(edge.cid, fixtureCid);
+                return {
+                  result: {
+                    generation,
+                    bundleCid: candidate.headCid,
+                    value: "wiki:fixture",
+                  },
+                };
+              }
               await core.apply({
                 actor: { kind: "assistant" },
                 expectedGeneration: generation,
@@ -256,6 +303,8 @@ if (process.argv[2] === "--crash-writer") {
             },
           },
         };
+        let privateClient;
+        let fixtureCid;
         const daemon = await startDaemon(config);
         try {
           await assert.rejects(startDaemon(config), /HOME_IN_USE/);
@@ -282,7 +331,14 @@ if (process.argv[2] === "--crash-writer") {
               daemon.grants.issue({
                 actor: "Assistant",
                 principalId: "fixture",
-                methods: ["squad.create", "squad.setName"],
+                methods: [
+                  "squad.create",
+                  "squad.setName",
+                  "squad.get",
+                  "wiki.put",
+                  "policy.get",
+                  "policy.put",
+                ],
                 expiresAt: Date.now() + 60_000,
                 squadIds,
               });
@@ -313,7 +369,7 @@ if (process.argv[2] === "--crash-writer") {
             } = created.result;
             const second = issue([squadId]);
             const path = `/homes/${homeId}/squads/${squadId}`;
-            const privateClient = client.localContent.private;
+            privateClient = client.localContent.private;
             const initial = await privateClient.content.inspect({
               target: { path, root: null },
             });
@@ -329,8 +385,91 @@ if (process.argv[2] === "--crash-writer") {
               { squadId, generation, name: "after" },
             );
             assert.deepEqual(renamed.result, { generation, rev: 1 });
+            assert.deepEqual(
+              (
+                await rpc(daemon.addresses.ipc, second.token, "squad.get", {
+                  squadId,
+                })
+              ).result,
+              {
+                id: squadId,
+                generation,
+                rev: 1,
+                name: "after",
+                description: "",
+              },
+            );
+            const renamedRoot = await privateClient.content.snapshot();
+            const policy = {
+              concurrency: 2,
+              defaultBinding: null,
+              roleBindings: {},
+            };
+            const policyResult = await rpc(
+              daemon.addresses.ipc,
+              second.token,
+              "policy.put",
+              { squadId, expectedVersion: 0, ...policy },
+            );
+            assert.deepEqual(policyResult.result, { version: 1, ...policy });
+            assert.deepEqual(
+              (
+                await rpc(daemon.addresses.ipc, second.token, "policy.get", {
+                  squadId,
+                })
+              ).result,
+              policyResult.result,
+            );
+            assert.deepEqual(
+              await privateClient.content.snapshot(),
+              renamedRoot,
+            );
+            fixtureCid = (
+              await privateClient.uploadFile(Buffer.from("fixture input"))
+            ).cid;
+            await privateClient.content.commit({
+              expectedHead: null,
+              changes: [
+                {
+                  path: "/fixture",
+                  kind: "bind",
+                  cid: fixtureCid,
+                  expect: { kind: "absent" },
+                },
+              ],
+            });
+            const wikiParams = {
+              squadId,
+              generation,
+              path: "fixture",
+              expectedRef: null,
+              source: { kind: "ipab", path: "/fixture" },
+            };
+            const wikiId = uuidV7();
+            const wiki = await rpc(
+              daemon.addresses.ipc,
+              second.token,
+              "wiki.put",
+              wikiParams,
+              wikiId,
+            );
+            assert.equal(
+              wiki.result?.value,
+              "wiki:fixture",
+              JSON.stringify(wiki),
+            );
+            assert.deepEqual(
+              await rpc(
+                daemon.addresses.ipc,
+                second.token,
+                "wiki.put",
+                wikiParams,
+                wikiId,
+              ),
+              wiki,
+            );
             daemon.grants.revoke(first.grant.id);
-            assert.ok(
+            assert.equal(
               (
                 await rpc(
                   daemon.addresses.ipc,
@@ -339,7 +478,8 @@ if (process.argv[2] === "--crash-writer") {
                   params,
                   id,
                 )
-              ).error,
+              ).httpStatus,
+              401,
             );
             const published = await privateClient.content.list({
               target: { path, root: null },
@@ -348,13 +488,30 @@ if (process.argv[2] === "--crash-writer") {
             });
             assert.deepEqual(
               published.entries.map((entry) => entry.name),
-              ["squad.json"],
+              ["squad.json", "wiki"],
+            );
+            const rolledBack = await daemon.rollback({
+              id: uuidV7(),
+              scope: squadId,
+              generation,
+              target: initial.cid,
+            });
+            assert.notEqual(rolledBack.generation, generation);
+            assert.equal(
+              (
+                await rpc(daemon.addresses.ipc, second.token, "squad.setName", {
+                  squadId,
+                  generation,
+                  name: "expired generation",
+                })
+              ).error?.data?.code,
+              "STALE",
             );
             assert.deepEqual(await client.content.snapshot(), shared);
             assert.doesNotMatch(received.join(""), /content\.headChanged/);
           } finally {
-            events.cancel();
             controller.abort();
+            events.cancel();
             await read;
           }
         } finally {
@@ -370,6 +527,7 @@ if (process.argv[2] === "--crash-writer") {
     () =>
       fixture(async (home, stateDir) => {
         let candidate;
+        let protectedOnly;
         await fixedHost(home, stateDir, async (host, publisher) => {
           const client = factories.createClient(stateDir);
           const shared = await client.content.snapshot();
@@ -417,6 +575,32 @@ if (process.argv[2] === "--crash-writer") {
               fence: next,
             });
             assert.equal(await publisher.cancel("squad", fence, unused), false);
+            const unpublished = await publisher.draft(candidate);
+            try {
+              const { cid } = await unpublished.client.uploadFile(
+                Buffer.from("only reachable through D"),
+              );
+              await unpublished.client.content.commit({
+                expectedHead: candidate,
+                changes: [
+                  {
+                    path: "/retained",
+                    kind: "bind",
+                    cid,
+                    expect: { kind: "absent" },
+                  },
+                ],
+              });
+              protectedOnly = await unpublished.candidate();
+              await publisher.protect(
+                "squad",
+                "protection-only",
+                protectedOnly,
+              );
+              assert.notEqual(protectedOnly, candidate);
+            } finally {
+              await unpublished.release();
+            }
           } finally {
             await draft.release();
           }
@@ -467,13 +651,22 @@ if (process.argv[2] === "--crash-writer") {
         });
         await fixedHost(home, stateDir, async (_host, publisher) => {
           assert.equal(
-            await publisher.protected("squad", "attempt", candidate),
+            await publisher.protected(
+              "squad",
+              "protection-only",
+              protectedOnly,
+            ),
             true,
           );
-          assert.equal(await publisher.complete(candidate), true);
-          await publisher.unprotect("squad", "attempt", candidate);
+          assert.equal(await publisher.complete(protectedOnly), true);
+          assert.equal((await publisher.pair("squad")).root, candidate);
+          await publisher.unprotect("squad", "protection-only", protectedOnly);
           assert.equal(
-            await publisher.protected("squad", "attempt", candidate),
+            await publisher.protected(
+              "squad",
+              "protection-only",
+              protectedOnly,
+            ),
             false,
           );
         });

@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect, test } from "vitest";
 import {
   openPublication,
@@ -98,3 +99,186 @@ test.each(["published", "in-flight", "diverged"] as const)(
     }
   },
 );
+
+test.each([
+  ["received", "INSERT", "NEW.state='received'", 0, "fresh"],
+  ["prepared", "UPDATE", "NEW.state='prepared'", 0, "failed"],
+  ["finish", "UPDATE", "NEW.state='committed'", 1, "committed"],
+  ["unknown", "UPDATE", "NEW.state='unknown'", 1, "committed"],
+  ["cleanup", "UPDATE", "OLD.cleanup=1 AND NEW.cleanup=0", 1, "committed"],
+] as const)(
+  "AC-08: restart after SQLite failure at %s",
+  async (point, operation, predicate, expectedSends, outcome) => {
+    const home = await mkdtemp(join(tmpdir(), "sm-sql-"));
+    let fence: string | null = null;
+    let root: string | null = null;
+    let pin: string | null = null;
+    let sends = 0;
+    let builds = 0;
+    let fault = true;
+    const host: PrivatePublicationHost = {
+      verify: async () => {},
+      pair: async () => ({ root, fence }),
+      protect: async (_scope, _attempt, cid) => {
+        pin = cid;
+      },
+      protected: async (_scope, _attempt, cid) => pin === cid,
+      complete: async (cid) => root === cid || pin === cid,
+      unprotect: async () => {
+        pin = null;
+      },
+      token: async (value) => value,
+      publish: async (_scope, _before, after) => {
+        sends++;
+        ({ root, fence } = after);
+        if (fault && point === "unknown") throw new Error("dropped response");
+        return true;
+      },
+      cancel: async () => {
+        throw new Error("unexpected cancellation");
+      },
+    };
+    const args = { home, homeId: "test-home", host };
+    const input = {
+      key: "request",
+      fingerprint: "fingerprint",
+      scope: "squad",
+      timestamp: 100,
+      retainUntil: 200,
+      authorize: () => {},
+      build: async () => {
+        builds++;
+        return {
+          candidate: "candidate",
+          generation: "generation",
+          result: 42,
+          facts: [
+            { table: "notes", key: "note", version: 1, value: "private" },
+          ] as const,
+        };
+      },
+    };
+    const path = join(home, "runtime.sqlite");
+    try {
+      const first = openPublication({ ...args, initialize: true });
+      try {
+        await first.recover();
+        using db = new DatabaseSync(path);
+        db.exec(`CREATE TRIGGER injection BEFORE ${operation} ON requests
+          WHEN ${predicate} BEGIN SELECT RAISE(ABORT,'injected'); END;`);
+        if (point === "cleanup")
+          await expect(first.execute(input)).resolves.toBe(42);
+        else await expect(first.execute(input)).rejects.toThrow();
+        expect(sends).toBe(expectedSends);
+        expect(db.prepare("SELECT count(*) AS n FROM notes").get()?.["n"]).toBe(
+          point === "cleanup" ? 1 : 0,
+        );
+        db.exec("DROP TRIGGER injection");
+      } finally {
+        await first.close();
+      }
+      fault = false;
+      const next = openPublication(args);
+      try {
+        await next.recover();
+        if (outcome === "failed") {
+          await expect(next.execute(input)).rejects.toMatchObject({
+            code: "UNAVAILABLE",
+          });
+        } else {
+          await expect(next.execute(input)).resolves.toBe(42);
+        }
+        expect(builds).toBe(1);
+        expect(sends).toBe(outcome === "failed" ? 0 : 1);
+        expect(pin).toBeNull();
+        using db = new DatabaseSync(path);
+        expect(db.prepare("SELECT count(*) AS n FROM notes").get()?.["n"]).toBe(
+          outcome === "failed" ? 0 : 1,
+        );
+      } finally {
+        await next.close();
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
+test("AC-03/05/10: cross-squad progress, duplicate exclusion, and expiry cannot resurrect a swept receipt", async () => {
+  const home = await mkdtemp(join(tmpdir(), "sm-queue-"));
+  const suspended = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  const host: PrivatePublicationHost = {
+    verify: async () => {},
+    pair: async () => ({ root: null, fence: null }),
+    protect: async () => {
+      throw new Error("unexpected pin");
+    },
+    protected: async () => false,
+    complete: async () => false,
+    unprotect: async () => {},
+    token: async () => {
+      throw new Error("unexpected token");
+    },
+    publish: async () => {
+      throw new Error("unexpected publish");
+    },
+    cancel: async () => false,
+  };
+  const journal = openPublication({
+    home,
+    homeId: "test-home",
+    host,
+    initialize: true,
+  });
+  const input = {
+    key: "request",
+    fingerprint: "fingerprint",
+    scope: "one",
+    timestamp: 100,
+    retainUntil: 200,
+    authorize() {},
+    async build() {
+      suspended.resolve();
+      await resume.promise;
+      return { result: 42, candidate: null, generation: null };
+    },
+  };
+  try {
+    await journal.recover();
+    const first = journal.execute(input);
+    await suspended.promise;
+    await expect(journal.execute(input)).rejects.toMatchObject({
+      code: "BUSY",
+    });
+    await expect(
+      journal.execute({
+        ...input,
+        scope: "two",
+        fingerprint: "different",
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    const other = await journal.execute({
+      ...input,
+      scope: "two",
+      key: "other",
+      async build() {
+        return { result: 17, candidate: null, generation: null };
+      },
+    });
+    expect(other).toBe(17);
+    resume.resolve();
+    await expect(first).resolves.toBe(42);
+    await journal.maintain(150, 25);
+    await expect(journal.execute(input)).resolves.toBe(42);
+    await journal.maintain(200, 25);
+    await journal.maintain(140, 500);
+    await expect(journal.execute(input)).rejects.toMatchObject({
+      code: "REQUEST_EXPIRED",
+    });
+  } finally {
+    resume.resolve();
+    await journal.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});

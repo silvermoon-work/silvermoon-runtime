@@ -187,6 +187,7 @@ export type PublicationDriver = Pick<
 > & {
   ttlMs: number;
   futureSkewMs: number;
+  read?(call: Call): Promise<unknown>;
   freeze?(call: Call): Promise<unknown>;
   authorizeInputs?(call: Call, inputs: unknown): void;
   build(
@@ -415,9 +416,12 @@ export class Gateway {
         return protocolError(-32602, request.id);
       if (isWrite(request)) return await this.#write(call);
       const read =
-        grant.actor === "Observer"
-          ? this.options.application.readObserver
-          : this.options.application.read;
+        this.options.publication?.read &&
+        (request.method === "squad.get" || request.method === "policy.get")
+          ? this.options.publication.read
+          : grant.actor === "Observer"
+            ? this.options.application.readObserver
+            : this.options.application.read;
       if (!read) throw new BusinessError("UNAVAILABLE");
       const result = await this.#deliver(call, () =>
         read.call(this.options.application, call),
