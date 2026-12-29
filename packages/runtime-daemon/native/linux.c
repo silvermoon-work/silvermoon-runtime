@@ -184,6 +184,8 @@ int main(int argc, char **argv) {
     int fd = STDIN_FILENO;
     int leader_done = 0;
     int leader_status = 0;
+    int sent_term = 0;
+    int sent_kill = 0;
     for (;;) {
         pid_t finished;
         do {
@@ -197,15 +199,21 @@ int main(int argc, char **argv) {
         if (finished < 0 && errno == ECHILD) {
             if (save_evidence(dir, proof, proved ? argv[mode + 2] : NULL,
                 pending, empty, leader, created) != 0) return 2;
-            if (business && (!leader_done ||
-                printf("exit %d\n", WIFEXITED(leader_status)
-                    ? WEXITSTATUS(leader_status) : -WTERMSIG(leader_status)) < 0)) return 2;
+            if (business) {
+                if (!leader_done) return 2;
+                int exit_code = WIFEXITED(leader_status)
+                    ? WEXITSTATUS(leader_status) : -WTERMSIG(leader_status);
+                int stopped = (sent_term && exit_code == -SIGTERM) ||
+                    (sent_kill && exit_code == -SIGKILL);
+                if (printf("%s %d\n", stopped ? "stopped" : "exit", exit_code) < 0) return 2;
+            }
             if (puts("empty") == EOF || fflush(stdout) == EOF) return 2;
             return 0;
         }
         long long now = millis();
         if (!deadline && (leader_done || (terminate && now >= terminate))) {
-            if (kill(-leader, SIGKILL) < 0 && errno != ESRCH) return 2;
+            if (kill(-leader, SIGKILL) == 0) sent_kill = !leader_done;
+            else if (errno != ESRCH) return 2;
             deadline = now + 5000;
         }
         if (deadline && now >= deadline) return 2;
@@ -218,7 +226,7 @@ int main(int argc, char **argv) {
                 fd = -1;
                 terminate = millis();
             } else if (n == 1 && ch == 'C' && !terminate) {
-                (void)kill(-leader, SIGTERM);
+                if (kill(-leader, SIGTERM) == 0) sent_term = !leader_done;
                 terminate = millis() + 3000;
             } else if (n < 0 && errno != EINTR) {
                 fd = -1;

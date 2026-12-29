@@ -184,6 +184,7 @@ export async function startControlled(
     signal: NodeJS.Signals | null;
   }>();
   const unknownExit = { code: null, signal: null };
+  const stopped = Promise.withResolvers<boolean>();
   const linuxSignals = Object.entries(constants.signals) as [
     NodeJS.Signals,
     number,
@@ -212,6 +213,7 @@ export async function startControlled(
     held.resolve(null);
     ready.resolve(false);
     exit.resolve(unknownExit);
+    stopped.resolve(false);
     done.resolve("unknown");
   });
   native.on("close", (code) => {
@@ -221,7 +223,7 @@ export async function startControlled(
       : transcript;
     const result =
       business && remaining
-        ? /^ready\nexit (-?\d{1,10})\nempty\n$/.exec(remaining)
+        ? /^ready\n(exit|stopped) (-?\d{1,10})\nempty\n$/.exec(remaining)
         : null;
     const empty =
       releaseSent || !options
@@ -229,7 +231,8 @@ export async function startControlled(
           ? result !== null
           : remaining === "ready\nempty\n"
         : remaining === "empty\n";
-    const status = result && code === 0 ? Number(result[1]) : null;
+    const status = result && code === 0 ? Number(result[2]) : null;
+    stopped.resolve(status !== null && result?.[1] === "stopped");
     exit.resolve(
       status === null
         ? unknownExit
@@ -285,7 +288,11 @@ export async function startControlled(
   let stopping: Promise<"empty"> | undefined;
   return {
     exited: done.promise,
-    business: streams && { ...streams, exit: exit.promise },
+    business: streams && {
+      ...streams,
+      exit: exit.promise,
+      stopped: stopped.promise,
+    },
     stop: () =>
       (stopping ??= (async () => {
         if (!controlIn.destroyed) controlIn.write("C");

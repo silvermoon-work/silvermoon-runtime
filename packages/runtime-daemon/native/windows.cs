@@ -505,7 +505,9 @@ internal static class WindowsHost
                     }
                 }
 
-                if (!TerminateJobObject(job, 1)) throw new Win32Exception();
+                const uint stoppedExitCode = 0xE0534D01;
+                bool leaderRunning = business && WaitForSingleObject(proc.Process, 0) == 258;
+                if (!TerminateJobObject(job, business ? stoppedExitCode : 1)) throw new Win32Exception();
                 var deadline = timer.ElapsedMilliseconds + 5000;
                 while (true)
                 {
@@ -529,7 +531,8 @@ internal static class WindowsHost
                 {
                     uint code;
                     if (!GetExitCodeProcess(proc.Process, out code)) throw new Win32Exception();
-                    if (!MonitorLine("exit " + code.ToString(CultureInfo.InvariantCulture)) && proof == null)
+                    if (!MonitorLine((leaderRunning && code == stoppedExitCode ? "stopped " : "exit ") +
+                        code.ToString(CultureInfo.InvariantCulture)) && proof == null)
                         throw new IOException();
                 }
                 if (!MonitorLine("empty") && proof == null) throw new IOException();

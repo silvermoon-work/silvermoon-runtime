@@ -136,7 +136,7 @@ export class Executions {
         business: { cwd: spec.cwd, env: spec.env ?? {} },
       },
     );
-    const { stdin, stdout, stderr, exit } = managed.business!;
+    const { stdin, stdout, stderr, exit, stopped } = managed.business!;
     stderr.resume();
     return {
       child: { stdin, stdout, stderr },
@@ -146,7 +146,7 @@ export class Executions {
         this.revoke(id);
         stdin.end();
         await managed.stop();
-        return "exited" as const;
+        return (await stopped) ? ("isolated" as const) : ("exited" as const);
       },
     };
   }

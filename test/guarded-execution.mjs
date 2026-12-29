@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, rmdir } from "node:fs/promises";
+import { once } from "node:events";
+import { readdir, readFile, rm, rmdir } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -13,11 +13,13 @@ import {
 } from "../packages/runtime-daemon/dist/index.js";
 import { startCheck } from "../dist/checker.js";
 import { startWorker } from "../dist/worker.js";
+import { makeTestHome } from "../packages/runtime-daemon/test/fixtures/home.ts";
 
 const digest = (data) => createHash("sha256").update(data).digest("hex");
 
 async function fixture(t) {
-  const cwd = await mkdtemp(join(tmpdir(), "sm-guarded-execution-"));
+  const home = await makeTestHome("sm-guarded-execution-");
+  const cwd = process.platform === "win32" ? join(home, "run") : home;
   const resources = new ResourcePool(1);
   const failures = [];
   const executions = new Executions(
@@ -46,6 +48,7 @@ async function fixture(t) {
       }
     } finally {
       await rmdir(cwd);
+      if (cwd !== home) await rmdir(home);
     }
   });
   return {
@@ -65,6 +68,30 @@ async function fixture(t) {
     },
   };
 }
+
+test("guarded shutdown distinguishes supervisor cleanup from a natural nonzero exit", async (t) => {
+  const { cwd, supervisor } = await fixture(t);
+  const start = (script) =>
+    supervisor.start({
+      command: process.execPath,
+      args: ["-e", script],
+      cwd,
+    });
+  const forced = await start(
+    "console.log('ready'); setInterval(() => {}, 1000)",
+  );
+  try {
+    const [ready] = await once(forced.child.stdout, "data", {
+      signal: AbortSignal.timeout(5_000),
+    });
+    assert.equal(ready.toString().trim(), "ready");
+  } finally {
+    assert.equal(await forced.stop(), "isolated");
+  }
+  const natural = await start("process.exit(17)");
+  assert.deepEqual(await natural.exit, { code: 17, signal: null });
+  assert.equal(await natural.stop(), "exited");
+});
 
 test(
   "the guarded Checker consumes isolated pipes and distinguishes a verdict from a WASM trap",
