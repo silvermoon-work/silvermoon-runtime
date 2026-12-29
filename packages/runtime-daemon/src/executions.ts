@@ -12,13 +12,14 @@ type Managed = {
 };
 
 type Launch = Pick<HeldLaunch, "evidence" | "business"> & {
+  beforeStart?(leaseId: string, signal: AbortSignal): Promise<void>;
   beforeRelease(
     identity: Parameters<HeldLaunch["beforeRelease"]>[0],
     leaseId: string,
     signal: AbortSignal,
   ): Promise<void>;
 };
-type BusinessSpec = {
+export type BusinessSpec = {
   command: string;
   args: readonly string[];
   cwd: string;
@@ -54,20 +55,33 @@ export class Executions {
     const lease = this.resources.reserve(squadId, id, keys);
     if (!lease) throw new BusinessError("BUSY");
     const launch = new AbortController();
-    const starting = startControlled(
-      command,
-      args,
-      options && {
-        ...options,
-        signal: launch.signal,
-        beforeRelease: async (identity, signal) => {
-          await options.beforeRelease(identity, lease.id, signal);
-          if (this.blocked(squadId)) throw new BusinessError("COMMIT_UNKNOWN");
-          if (this.#closed || !this.available(squadId))
-            throw new BusinessError("UNAVAILABLE");
+    const checkLive = () => {
+      launch.signal.throwIfAborted();
+      if (this.blocked(squadId)) throw new BusinessError("COMMIT_UNKNOWN");
+      if (this.#closed || !this.available(squadId))
+        throw new BusinessError("UNAVAILABLE");
+    };
+    const starting = Promise.resolve().then(async () => {
+      try {
+        checkLive();
+        await options?.beforeStart?.(lease.id, launch.signal);
+        checkLive();
+      } catch (error) {
+        throw new HeldStartRejected(error);
+      }
+      return startControlled(
+        command,
+        args,
+        options && {
+          ...options,
+          signal: launch.signal,
+          beforeRelease: async (identity, signal) => {
+            await options.beforeRelease(identity, lease.id, signal);
+            checkLive();
+          },
         },
-      },
-    );
+      );
+    });
     const item: Managed = { squadId, starting, state: "starting", launch };
     this.#managed.set(id, item);
     const confirmed = () => {

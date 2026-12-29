@@ -2119,6 +2119,148 @@ test("Runner records and stops an activated task with no binding", async () => {
   });
 });
 
+test(
+  "guarded execution persists its native identity before releasing business code",
+  { timeout: 60_000 },
+  async () => {
+    await fixture(async (home) => {
+      const start = (initialize) =>
+        startDaemon({
+          home,
+          publication: {
+            homeId,
+            initialize,
+            host: factories,
+            core: { abiVersion, SilvermoonCore },
+          },
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        });
+      let daemon = await start(true);
+      try {
+        const issue = (squadIds) =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "guarded-launch-fixture",
+            squadIds,
+            methods: ["squad.create", "task.create", "execution.get"],
+            expiresAt: Date.now() + 60_000,
+          }).token;
+        const created = await rpc(
+          daemon.addresses.ipc,
+          issue([]),
+          "squad.create",
+          { name: "Guard", description: "" },
+        );
+        const {
+          generation,
+          value: { id: squadId },
+        } = created.result;
+        let token = issue([squadId]);
+        const taskId = "guarded";
+        const stageId = "work";
+        const task = await rpc(daemon.addresses.ipc, token, "task.create", {
+          squadId,
+          generation,
+          identity: { kind: "specified", taskId },
+          title: "Work",
+          description: "",
+          priority: "normal",
+          workspace: "",
+          plan: {
+            kind: "inline",
+            stages: [
+              {
+                stageId,
+                proposer: "dev",
+                contract: { text: "A contract", attachments: [] },
+                gates: [],
+              },
+            ],
+          },
+          activate: true,
+        });
+        assert.ok(task.result, JSON.stringify(task));
+        const id = uuidV7();
+        const execution = {
+          id,
+          taskId,
+          stageId,
+          generation,
+          kind: "check",
+          status: "starting",
+          startedAt: null,
+          finishedAt: null,
+          result: { kind: "pending" },
+          diagnostics: [],
+        };
+        await daemon.recordExecution(squadId, execution);
+        const dbPath = join(home, "runtime.sqlite");
+        const source = `
+        const { DatabaseSync } = require("node:sqlite");
+        const db = new DatabaseSync(process.argv[1], { readOnly: true });
+        const { value } = db.prepare("SELECT value FROM executions WHERE key = ? ORDER BY version DESC LIMIT 1").get(process.argv[2]);
+        const { launch } = JSON.parse(value);
+        if (launch.identity.pid !== process.pid || !launch.leaseId) process.exit(2);
+        process.stdout.write(launch.monitorId);
+        process.stdin.resume();
+      `;
+        const child = await daemon.startBusinessExecution(
+          squadId,
+          generation,
+          id,
+          [],
+          {
+            command: process.execPath,
+            args: ["--eval", source, dbPath, id],
+            cwd: home,
+          },
+        );
+        const [launchId] = await once(child.child.stdout, "data", {
+          signal: AbortSignal.timeout(10_000),
+        });
+        assert.equal(launchId.toString(), child.instance);
+        await daemon.recordExecution(squadId, {
+          ...execution,
+          status: "running",
+        });
+        const terminal = {
+          ...execution,
+          status: "finished",
+          finishedAt: Date.now(),
+          result: { kind: "completed" },
+        };
+        await assert.rejects(daemon.recordExecution(squadId, terminal), {
+          code: "BUSY",
+        });
+        child.child.stdin.end();
+        assert.deepEqual(await child.exit, { code: 0, signal: null });
+        await daemon.stop();
+        daemon = await start(false);
+        token = issue([squadId]);
+        await daemon.recordExecution(squadId, terminal);
+        await assert.rejects(
+          daemon.startBusinessExecution(squadId, generation, id, [], {
+            command: process.execPath,
+            args: [],
+            cwd: home,
+          }),
+          { code: "STALE" },
+        );
+        const view = await rpc(daemon.addresses.ipc, token, "execution.get", {
+          squadId,
+          executionId: id,
+        });
+        assert.ok(view.result, JSON.stringify(view));
+        assert.equal(Object.hasOwn(view.result, "launch"), false);
+      } finally {
+        await daemon.stop();
+      }
+    });
+  },
+);
+
 test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
   await fixture(async (home, stateDir) => {
     let deliveryCid;

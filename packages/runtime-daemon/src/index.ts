@@ -1,10 +1,12 @@
+import { randomUUID } from "node:crypto";
+import { mkdir } from "node:fs/promises";
 import { Gateway, Grants } from "./gateway.js";
 import type { Application, Receipts } from "./gateway.js";
 import { acquireHome } from "./home.js";
 import { abortable, ResourcePool, SquadRouter } from "./supervisor.js";
 import { startTransport } from "./transport.js";
 import { bindWindowsPipe } from "./windows-pipe.js";
-import { Executions } from "./executions.js";
+import { Executions, type BusinessSpec } from "./executions.js";
 import { spawnSquad } from "./squad-process.js";
 import {
   managedPublication,
@@ -180,6 +182,39 @@ export async function startDaemon(options: Options) {
         if (!publication || stopped || stopping)
           throw new BusinessError("UNAVAILABLE");
         return publication.recordExecution(squadId, fact);
+      },
+      async startBusinessExecution(
+        squadId: string,
+        generation: string,
+        executionId: string,
+        keys: readonly string[],
+        spec: BusinessSpec,
+      ) {
+        const managed = publication;
+        if (!managed || stopped || stopping)
+          throw new BusinessError("UNAVAILABLE");
+        const directory = managed.launchDirectory;
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const monitorId = randomUUID();
+        return executions.startBusiness(squadId, executionId, keys, spec, {
+          evidence: { directory, id: monitorId },
+          beforeStart: (leaseId, signal) =>
+            managed.recordLaunch(
+              squadId,
+              generation,
+              executionId,
+              { monitorId, leaseId },
+              signal,
+            ),
+          beforeRelease: (identity, leaseId, signal) =>
+            managed.recordLaunch(
+              squadId,
+              generation,
+              executionId,
+              { monitorId, leaseId, identity },
+              signal,
+            ),
+        });
       },
       rollback: async (intent: Rollback) => {
         if (!publication || stopped || stopping)

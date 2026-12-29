@@ -27,10 +27,11 @@ import {
 import type { RootClient } from "./private-publisher.js";
 import type { FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
+import type { IsolationIdentity } from "./process-host.js";
 
 type Facts = {
   policy: Result<"policy.get">;
-  executions: readonly ExecutionFact[];
+  executions: readonly StoredExecution[];
   version: Result<"runtime.status">["version"];
 };
 export type ExecutionFact = Result<"execution.get"> & {
@@ -43,6 +44,12 @@ export type ExecutionFact = Result<"execution.get"> & {
   reusable?: boolean;
   sideEffectsVerified?: boolean;
 };
+export type ExecutionLaunch = {
+  monitorId: string;
+  leaseId: string;
+  identity?: IsolationIdentity;
+};
+export type StoredExecution = ExecutionFact & { launch?: ExecutionLaunch };
 type View = { root: RootClient; cid: string; facts: Facts };
 type Setup = {
   core: CoreModule;

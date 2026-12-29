@@ -23,11 +23,14 @@ import { SquadVersions } from "./versions.js";
 import {
   createApplication,
   type ExecutionFact,
+  type ExecutionLaunch,
   type ProposalTarget,
+  type StoredExecution,
 } from "./application.js";
 import type { CoreModule } from "./application-core.js";
 import { Content, safeId, safePath } from "./application-content.js";
 import { ref } from "./application-extension.js";
+import { readTreeEvidence } from "./process-host.js";
 import { RunnerWakeup } from "./runner.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
@@ -37,6 +40,32 @@ type WorkerDispatch = Extract<Grant, { actor: "Worker" }>["dispatch"];
 
 const receiptKey = ({ generation, executionId, dispatchId }: WorkerDispatch) =>
   canonical(["terminal-receipt", generation, executionId, dispatchId]);
+
+const nativeId =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+function decodeLaunch(value: unknown): ExecutionLaunch {
+  if (!record(value)) throw new BusinessError("UNAVAILABLE");
+  const { monitorId, leaseId, identity } = value;
+  if (
+    typeof monitorId !== "string" ||
+    !nativeId.test(monitorId) ||
+    typeof leaseId !== "string" ||
+    !nativeId.test(leaseId)
+  )
+    throw new BusinessError("UNAVAILABLE");
+  if (identity === undefined) return { monitorId, leaseId };
+  if (!record(identity)) throw new BusinessError("UNAVAILABLE");
+  const { pid, created } = identity;
+  if (
+    typeof pid !== "number" ||
+    !Number.isSafeInteger(pid) ||
+    pid <= 0 ||
+    typeof created !== "string" ||
+    !/^[1-9]\d{0,19}$/.test(created)
+  )
+    throw new BusinessError("UNAVAILABLE");
+  return { monitorId, leaseId, identity: { pid, created } };
+}
 
 function terminatesDispatch(method: Call["request"]["method"]) {
   return (
@@ -289,7 +318,7 @@ export async function managedPublication(
       if (!checked.success) throw new BusinessError("UNAVAILABLE");
       return checked.data;
     };
-    const executionFacts = (scope: string): ExecutionFact[] =>
+    const executionFacts = (scope: string): StoredExecution[] =>
       journal.facts("executions", scope).map(({ key, value }) => {
         if (!record(value)) throw new BusinessError("UNAVAILABLE");
         const {
@@ -301,6 +330,7 @@ export async function managedPublication(
           isolated,
           reusable,
           sideEffectsVerified,
+          launch,
           ...view
         } = value;
         const parsed = actions["execution.get"].success.safeParse(view);
@@ -330,6 +360,7 @@ export async function managedPublication(
           ...(isolated === undefined ? {} : { isolated }),
           ...(reusable === undefined ? {} : { reusable }),
           ...(sideEffectsVerified === undefined ? {} : { sideEffectsVerified }),
+          ...(launch === undefined ? {} : { launch: decodeLaunch(launch) }),
         };
       });
     const readFacts = (scope: string, bundleCid: string) => ({
@@ -870,12 +901,67 @@ export async function managedPublication(
         bundleCid: root,
       };
     };
+    const launchDirectory = join(home, "run", "launches");
     return {
       driver,
       application: app?.application,
+      launchDirectory,
       startRunner: () => runner?.start(journal.scopes()),
       stopRunner: async () => runner?.stop(),
       workerCurrent,
+      async recordLaunch(
+        scope: string,
+        generation: string,
+        id: string,
+        input: ExecutionLaunch,
+        signal: AbortSignal,
+      ) {
+        if (!app) throw new BusinessError("UNAVAILABLE");
+        const launch = decodeLaunch(input);
+        const timestamp = Date.now();
+        await journal.execute({
+          key: canonical(["execution-launch", uuidV7(timestamp)]),
+          fingerprint: canonical([id, launch]),
+          scope,
+          generation,
+          timestamp,
+          retainUntil: timestamp + ttlMs,
+          authorize: () => signal.throwIfAborted(),
+          async build(base) {
+            const prior = executionFacts(scope).find(
+              (entry) => entry.id === id,
+            );
+            if (
+              !base.root ||
+              !prior ||
+              prior.generation !== generation ||
+              prior.status !== "starting" ||
+              prior.revoked ||
+              (launch.identity
+                ? !prior.launch ||
+                  prior.launch.identity !== undefined ||
+                  prior.launch.monitorId !== launch.monitorId ||
+                  prior.launch.leaseId !== launch.leaseId
+                : prior.launch !== undefined)
+            )
+              throw new BusinessError("STALE");
+            await app.verifyDispatch(host.reader(base.root), prior);
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+              facts: [
+                {
+                  table: "executions",
+                  key: id,
+                  value: { ...prior, launch },
+                  version: journal.factVersion("executions", scope, id) + 1,
+                },
+              ],
+            };
+          },
+        });
+      },
       async resolveRole(scope: string, roleId: string, signal: AbortSignal) {
         if (!app || journal.blocked(scope))
           throw new BusinessError("UNAVAILABLE");
@@ -956,6 +1042,20 @@ export async function managedPublication(
             )
               throw new BusinessError("INVALID_ARGUMENT");
             if (
+              prior?.launch &&
+              (value.status === "finished" || value.isolated || value.reusable)
+            ) {
+              const { monitorId, identity } = prior.launch;
+              if (
+                !identity ||
+                (await readTreeEvidence(
+                  { directory: launchDirectory, id: monitorId },
+                  identity,
+                )) !== "empty"
+              )
+                throw new BusinessError("BUSY");
+            }
+            if (
               (!prior || prior.status === "starting") &&
               (value.status === "starting" || value.status === "running")
             ) {
@@ -981,15 +1081,18 @@ export async function managedPublication(
               )
                 throw new BusinessError("BUSY");
             }
-            const next = prior?.revoked
-              ? {
-                  ...value,
-                  revoked: true,
-                  ...(prior.andonRev === undefined
-                    ? {}
-                    : { andonRev: prior.andonRev }),
-                }
-              : value;
+            const next: StoredExecution = {
+              ...value,
+              ...(prior?.launch === undefined ? {} : { launch: prior.launch }),
+              ...(prior?.revoked
+                ? {
+                    revoked: true,
+                    ...(prior.andonRev === undefined
+                      ? {}
+                      : { andonRev: prior.andonRev }),
+                  }
+                : {}),
+            };
             if (prior && canonical(prior) === canonical(next))
               return { candidate: base.root, generation, result: null };
             return {

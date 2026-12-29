@@ -12,7 +12,7 @@ const linuxHelper = fileURLToPath(
   new URL("../dist/linux-monitor", import.meta.url),
 );
 
-type IsolationIdentity = { pid: number; created: string };
+export type IsolationIdentity = { pid: number; created: string };
 type TreeEvidence = { directory: string; id: string };
 export type HeldLaunch = {
   beforeRelease(
