@@ -88,7 +88,7 @@ function checkerFiles(
   wabt,
   id,
   verdict,
-  { trap = false, rework = false, holdFirst = false } = {},
+  { fault, rework = false, holdFirst = false } = {},
 ) {
   const suffixFor = (value) =>
     `,"verdict":"${value}","reason":${value === "fail" ? '"revise delivery"' : "null"},` +
@@ -109,14 +109,25 @@ function checkerFiles(
         (local $suffix i32)
         (local $size i32)
         ${
-          trap
+          fault === "trap"
             ? "unreachable"
-            : `
+            : fault === "timeout"
+              ? "(loop $forever (br $forever)) unreachable"
+              : fault === "output"
+                ? `i64.const ${(16n << 32n) | 1n}`
+                : `
           (loop $binding
             (local.set $i (i32.add (local.get $i) (i32.const 1)))
             (br_if $binding
               (i32.ne (i32.load8_u (i32.add (local.get $ptr)
                 (i32.sub (local.get $i) (i32.const 1)))) (i32.const 125))))
+          ${
+            fault === "digest"
+              ? `
+          (i32.store8 (i32.add (local.get $ptr) (i32.sub (local.get $i) (i32.const 3)))
+            (i32.const 120))`
+              : ""
+          }
           (local.set $suffix (i32.const 16))
           (local.set $size (i32.const ${suffix.length}))
           ${
@@ -289,7 +300,10 @@ async function fixture(fn) {
       await rm(root, { force: true, recursive: true, maxRetries: 10 });
     } catch (error) {
       if (failure)
-        throw new AggregateError([failure, error], "Host fixture and cleanup failed");
+        throw new AggregateError(
+          [failure, error],
+          "Host fixture and cleanup failed",
+        );
       throw error;
     }
   }
@@ -2720,6 +2734,9 @@ for (const [mode, diagnostic, expectedCalls] of [
   ["http", "APPEND_REQUIRED", ["initialize"]],
   ["auth", "AUTH_REQUIRED", ["initialize", "auth/status"]],
   ["runtime-fixed", "MODEL_UNVERIFIED", ["initialize", "session/new"]],
+  ["bad-workspace", "CWD", []],
+  ["bad-start-dir", "CWD", []],
+  ["startup-exit", "DISCONNECTED", []],
   [
     "runtime-text-only",
     "EXECUTION_RECEIPT_MISSING",
@@ -2732,20 +2749,24 @@ for (const [mode, diagnostic, expectedCalls] of [
   ],
   ["runtime-disconnect", null],
   ["runtime-rework", null],
+  ["runtime-review-rework", null],
 ])
   test(
     diagnostic
       ? `Runner records ${diagnostic} for ${mode ?? "unbound configuration"}`
       : mode === "runtime-rework"
         ? "Runner automatically reworks a Checker rejection from the frozen delivery"
-        : "Runner automatically stages, submits and reviews without replay after ACP disconnect",
+        : mode === "runtime-review-rework"
+          ? "Runner automatically reworks role and user rejections from frozen deliveries"
+          : "Runner automatically stages, submits and reviews without replay after ACP disconnect",
     async () => {
       await fixture(async (home, stateDir) => {
         const sources = new Set();
         const trace = join(home, "agent-trace.jsonl");
         const bound = mode !== null;
         const rework = mode === "runtime-rework";
-        const expectedRuns = rework ? 5 : 3;
+        const reviewRework = mode === "runtime-review-rework";
+        const expectedRuns = reviewRework ? 6 : rework ? 5 : 3;
         if (bound)
           await writeFile(
             join(home, "adapters.json"),
@@ -2756,13 +2777,19 @@ for (const [mode, diagnostic, expectedCalls] of [
                   id: "fixture",
                   name: "Fixture",
                   command: process.execPath,
-                  args: [
-                    fileURLToPath(new URL("./agent.mjs", import.meta.url)),
-                    mode,
-                    join(home, "agent-state.json"),
-                    trace,
-                  ],
-                  startDir: home,
+                  args:
+                    mode === "startup-exit"
+                      ? ["-e", "process.exit(17)"]
+                      : [
+                          fileURLToPath(
+                            new URL("./agent.mjs", import.meta.url),
+                          ),
+                          mode,
+                          join(home, "agent-state.json"),
+                          trace,
+                        ],
+                  startDir:
+                    mode === "bad-start-dir" ? join(home, "missing") : home,
                 },
               ],
             }),
@@ -2852,7 +2879,7 @@ for (const [mode, diagnostic, expectedCalls] of [
                 expectedRef: null,
               });
             }
-            if (!diagnostic) {
+            if (!diagnostic && !reviewRework) {
               const source = await sourceTree(
                 factories.createClient(stateDir).localContent.private,
                 "/checkers/runner-accept",
@@ -2887,7 +2914,7 @@ for (const [mode, diagnostic, expectedCalls] of [
             title: "Work",
             description: "",
             priority: "normal",
-            workspace: "",
+            workspace: mode === "bad-workspace" ? join(home, "missing") : "",
             plan: {
               kind: "inline",
               stages: [
@@ -2898,7 +2925,9 @@ for (const [mode, diagnostic, expectedCalls] of [
                   gates: diagnostic
                     ? []
                     : [
-                        { kind: "check", checkerRef, params: {} },
+                        ...(reviewRework
+                          ? []
+                          : [{ kind: "check", checkerRef, params: {} }]),
                         { kind: "review", reviewer: "qa" },
                         { kind: "review", reviewer: "user" },
                       ],
@@ -2907,7 +2936,8 @@ for (const [mode, diagnostic, expectedCalls] of [
             },
             activate: false,
           });
-          const dependent = !diagnostic && !rework ? "after-review" : null;
+          const dependent =
+            !diagnostic && !rework && !reviewRework ? "after-review" : null;
           if (dependent)
             await invoke("task.create", {
               generation,
@@ -2957,6 +2987,7 @@ for (const [mode, diagnostic, expectedCalls] of [
           const executions = () =>
             invoke("execution.list", { scope: [], filter: [], page: all });
           let terminal;
+          let userRejected = false;
           try {
             assert.equal((await events.next()).value.event, "bundle");
             assert.equal((await events.next()).value.event, "runtime");
@@ -2973,6 +3004,36 @@ for (const [mode, diagnostic, expectedCalls] of [
               if (light) break;
               if (!diagnostic) {
                 const { items } = await executions();
+                if (
+                  reviewRework &&
+                  !userRejected &&
+                  items.length === 4 &&
+                  items.every(({ status }) => status === "finished")
+                ) {
+                  const {
+                    value: [stage],
+                  } = await invoke("task.stage.list", { taskId });
+                  const gate = stage.gates.find(
+                    ({ spec }) => spec.reviewer === "user",
+                  );
+                  assert.equal(gate.status, "ready");
+                  await invoke("task.stage.submission.review", {
+                    generation,
+                    taskId,
+                    stageId: "work",
+                    submissionId: stage.currentSubmissionId,
+                    gateId: gate.gateId,
+                    reviewAs: {
+                      kind: "user",
+                      confirmation: "confirmed revision request",
+                    },
+                    decision: {
+                      kind: "reject",
+                      reason: "user requested revision",
+                    },
+                  });
+                  userRejected = true;
+                }
                 if (
                   items.length >= expectedRuns &&
                   items.every(({ status }) => status === "finished")
@@ -2993,7 +3054,10 @@ for (const [mode, diagnostic, expectedCalls] of [
               const workerRuns = terminal.filter(
                 ({ kind }) => kind === "worker",
               );
-              assert.equal(workerRuns.length, rework ? 3 : 2);
+              assert.equal(
+                workerRuns.length,
+                reviewRework ? 6 : rework ? 3 : 2,
+              );
               for (const { id } of workerRuns)
                 assert.deepEqual(
                   (await invoke("execution.get", { executionId: id })).result,
@@ -3004,7 +3068,10 @@ for (const [mode, diagnostic, expectedCalls] of [
                 stageId: "work",
                 page: all,
               });
-              assert.equal(submissions.value.items.length, rework ? 2 : 1);
+              assert.equal(
+                submissions.value.items.length,
+                reviewRework ? 3 : rework ? 2 : 1,
+              );
               const {
                 value: [stage],
               } = await invoke("task.stage.list", { taskId });
@@ -3016,8 +3083,24 @@ for (const [mode, diagnostic, expectedCalls] of [
               assert.equal(
                 stage.gates.filter(({ status }) => status === "satisfied")
                   .length,
-                2,
+                reviewRework ? 1 : 2,
               );
+              if (reviewRework) {
+                assert.equal(userRejected, true);
+                const ordered = [...submissions.value.items].sort(
+                  (a, b) => a.submissionId - b.submissionId,
+                );
+                assert.deepEqual(
+                  ordered.map(({ status }) => status),
+                  ["rejected", "rejected", "pending"],
+                );
+                assert.deepEqual(
+                  ordered.map(
+                    ({ previousSubmissionId }) => previousSubmissionId,
+                  ),
+                  [null, ordered[0].submissionId, ordered[1].submissionId],
+                );
+              }
               if (rework) {
                 const rejected = submissions.value.items.find(
                   ({ status }) => status === "rejected",
@@ -3045,17 +3128,24 @@ for (const [mode, diagnostic, expectedCalls] of [
                     ["session/new", "session/load"].includes(method),
                   )
                   .map(([method]) => method),
-                rework
-                  ? ["session/new", "session/load", "session/new"]
-                  : ["session/new", "session/new"],
+                reviewRework
+                  ? Array(6).fill("session/new")
+                  : rework
+                    ? ["session/new", "session/load", "session/new"]
+                    : ["session/new", "session/new"],
               );
               assert.deepEqual(
                 calls.filter(([method]) => method === "committed"),
-                [
-                  ["committed", "proposal"],
-                  ...(rework ? [["committed", "proposal"]] : []),
-                  ["committed", "review"],
-                ],
+                reviewRework
+                  ? Array.from({ length: 6 }, (_, index) => [
+                      "committed",
+                      index % 2 === 0 ? "proposal" : "review",
+                    ])
+                  : [
+                      ["committed", "proposal"],
+                      ...(rework ? [["committed", "proposal"]] : []),
+                      ["committed", "review"],
+                    ],
               );
               const assistant = await mcp(
                 daemon.addresses.mcp,
@@ -3104,14 +3194,12 @@ for (const [mode, diagnostic, expectedCalls] of [
                 calls.filter(
                   ([method]) => method === "session/set_config_option",
                 ),
-                [
-                  [
-                    "session/set_config_option",
-                    "vendor-model",
-                    "model-b",
-                    null,
-                  ],
-                ],
+                Array.from({ length: reviewRework ? 3 : 1 }, () => [
+                  "session/set_config_option",
+                  "vendor-model",
+                  "model-b",
+                  null,
+                ]),
               );
               await daemon.stop();
               daemon = await start(false);
@@ -3136,11 +3224,15 @@ for (const [mode, diagnostic, expectedCalls] of [
             code: diagnostic,
           });
           if (bound) {
-            const calls = (await readFile(trace, "utf8"))
-              .trim()
-              .split("\n")
-              .map((line) => JSON.parse(line)[0]);
-            assert.deepEqual(calls, expectedCalls);
+            if (expectedCalls.length) {
+              const calls = (await readFile(trace, "utf8"))
+                .trim()
+                .split("\n")
+                .map((line) => JSON.parse(line)[0]);
+              assert.deepEqual(calls, expectedCalls);
+            } else {
+              await assert.rejects(access(trace), { code: "ENOENT" });
+            }
             const submissions = await invoke("task.stage.submission.list", {
               taskId,
               stageId: "work",
@@ -3212,8 +3304,8 @@ for (const [mode, diagnostic, expectedCalls] of [
   );
 
 test(
-  "Runner signs frozen Checker decisions once but stops on a WASM trap",
-  { timeout: 120_000 },
+  "Runner signs frozen Checker decisions once but stops on Checker faults",
+  { timeout: 180_000 },
   async () => {
     await fixture(async (home, stateDir) => {
       const sources = new Set();
@@ -3320,11 +3412,17 @@ test(
         });
         const wabt = await wabtFactory();
         const submissionIds = new Map();
-        for (const taskId of ["pass", "fail", "trap"]) {
+        const faults = new Map([
+          ["trap", "CHECK_TRAP"],
+          ["timeout", "TIMEOUT"],
+          ["output", "CHECK_OUTPUT"],
+          ["digest", "BINDING_MISMATCH"],
+        ]);
+        for (const taskId of ["pass", "fail", ...faults.keys()]) {
           const checker = await source(
             `/checker-fixtures/${taskId}`,
             checkerFiles(wabt, taskId, taskId === "fail" ? "fail" : "pass", {
-              trap: taskId === "trap",
+              fault: faults.has(taskId) ? taskId : undefined,
             }),
           );
           const { value: checkerRef } = await invoke("checker.put", {
@@ -3457,8 +3555,8 @@ test(
               scope: [],
               page: all,
             });
-            const light = items.find(
-              ({ kind, taskId }) => kind === "andon" && taskId === "trap",
+            const lights = items.filter(
+              ({ kind, taskId }) => kind === "andon" && faults.has(taskId),
             );
             const {
               value: [passed],
@@ -3466,7 +3564,7 @@ test(
             const rejected = await submission("fail", deadline);
             last = { items, passed, rejected };
             if (
-              !light ||
+              lights.length !== faults.size ||
               passed.consensusRev === null ||
               rejected.status !== "rejected"
             )
@@ -3489,22 +3587,30 @@ test(
                 code: "ADAPTER_MISSING",
               });
             }
-            const {
-              value: [trapped],
-            } = await invoke("task.stage.list", { taskId: "trap" }, deadline);
-            assert.equal(trapped.gates[0].status, "ready");
-            assert.equal(light.executionIds.length, 1);
-            const failed = await invoke("execution.get", {
-              executionId: light.executionIds[0],
-            });
-            assert.deepEqual(failed.result, {
-              kind: "error",
-              code: "CHECK_TRAP",
-            });
+            for (const light of lights) {
+              const { taskId, executionIds } = light;
+              const {
+                value: [stage],
+              } = await invoke("task.stage.list", { taskId }, deadline);
+              assert.equal(stage.gates[0].status, "ready");
+              assert.deepEqual(
+                (await submission(taskId, deadline)).reviews,
+                [],
+              );
+              assert.equal(executionIds.length, 1);
+              const failed = await invoke("execution.get", {
+                executionId: executionIds[0],
+              });
+              assert.equal(failed.status, "finished");
+              assert.deepEqual(failed.result, {
+                kind: "error",
+                code: faults.get(taskId),
+              });
+            }
             outcomes = {
               passed: await submission("pass", deadline),
               rejected,
-              light,
+              lights,
             };
             break;
           }
@@ -3537,8 +3643,17 @@ test(
           page: all,
         });
         assert.deepEqual(
-          items.find(({ taskId }) => taskId === "trap"),
-          outcomes.light,
+          items.filter(({ taskId }) => faults.has(taskId)),
+          outcomes.lights,
+        );
+        const checks = await invoke("execution.list", {
+          scope: [],
+          filter: [{ field: "kind", value: "check" }],
+          page: all,
+        });
+        assert.deepEqual(
+          checks.items.map(({ taskId }) => taskId).sort(),
+          ["pass", "fail", ...faults.keys()].sort(),
         );
       } finally {
         await daemon.stop();

@@ -442,7 +442,20 @@ for await (const line of createInterface({
           )
         )
           process.exit(82);
-        if (mode === "runtime-rework" && !revising)
+        if (
+          mode === "runtime-review-rework" &&
+          revising &&
+          !feedback.some(
+            ({ decision, reason }) =>
+              decision === "reject" &&
+              /^(role|user) requested revision$/.test(reason),
+          )
+        )
+          process.exit(82);
+        if (
+          ["runtime-rework", "runtime-review-rework"].includes(mode) &&
+          !revising
+        )
           await runTool("ipab.stage.put", {
             path: "preserved.md",
             base64: Buffer.from("keep across rework\n").toString("base64"),
@@ -514,15 +527,21 @@ for await (const line of createInterface({
         if (!attachment.value.items.some(({ path }) => path === "result.md"))
           process.exit(81);
         if (
-          mode === "runtime-rework" &&
+          ["runtime-rework", "runtime-review-rework"].includes(mode) &&
           !attachment.value.items.some(({ path }) => path === "preserved.md")
         )
           process.exit(83);
+        const reject =
+          mode === "runtime-review-rework" &&
+          !(await readFile(traceFile, "utf8")).includes('["role-rejected"]');
+        if (reject) await trace("role-rejected");
         await runTool("task.stage.submission.review", {
           ...common,
           submissionId: assignment.submissionId,
           gateId: assignment.gateId,
-          decision: { kind: "approve", comment: "controlled review" },
+          decision: reject
+            ? { kind: "reject", reason: "role requested revision" }
+            : { kind: "approve", comment: "controlled review" },
           reviewAs: { kind: "worker" },
         });
       }
