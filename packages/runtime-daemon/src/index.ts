@@ -6,6 +6,10 @@ import { startTransport } from "./transport.js";
 import { bindWindowsPipe } from "./windows-pipe.js";
 import { Executions } from "./executions.js";
 import { spawnSquad } from "./squad-process.js";
+import {
+  managedPublication,
+  type PublicationConfig,
+} from "./managed-publication.js";
 
 export { Grants } from "./gateway.js";
 export type {
@@ -24,6 +28,7 @@ export { Executions } from "./executions.js";
 export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
 export { routeServices } from "./services.js";
+export type { PublicationConfig } from "./managed-publication.js";
 
 type Options = {
   home: string;
@@ -34,12 +39,14 @@ type Options = {
         executions: Executions;
       }) => Application);
   squadModule?: string;
-  receipts: Receipts;
   recover: (home: string, bootId: string) => Promise<void>;
   admitWorker?: ConstructorParameters<typeof Grants>[1];
   stopExecutions: () => Promise<void>;
   report: NonNullable<ConstructorParameters<typeof Gateway>[0]["report"]>;
-};
+} & (
+  | { publication: PublicationConfig; receipts?: never }
+  | { publication?: never; receipts: Receipts }
+);
 
 export async function startDaemon(options: Options) {
   const owner = await acquireHome(options.home);
@@ -47,7 +54,7 @@ export async function startDaemon(options: Options) {
   const resources = new ResourcePool();
   let gateway: Gateway | undefined;
   const blocked = (scope: string) =>
-    gateway?.blocked(scope) ?? options.receipts.blocked(scope);
+    gateway?.blocked(scope) ?? options.receipts?.blocked(scope) ?? true;
   const executions = new Executions(
     resources,
     (executionId) =>
@@ -77,6 +84,7 @@ export async function startDaemon(options: Options) {
     () => options.report("DEPENDENCY_FAILURE"),
   );
   let close: (() => Promise<void>) | undefined;
+  let publication: Awaited<ReturnType<typeof managedPublication>> | undefined;
   let hostCleaned = false;
   const cleanProcesses = async () => {
     await cleanup([
@@ -90,7 +98,21 @@ export async function startDaemon(options: Options) {
     ]);
   };
   try {
-    await options.recover(owner.home, owner.bootId);
+    if (options.publication) {
+      const { restore } = options.publication;
+      publication = await managedPublication(
+        owner.home,
+        {
+          ...options.publication,
+          restore: async (blocked) => {
+            await options.recover(owner.home, owner.bootId);
+            await restore?.(blocked);
+          },
+        },
+        options.report,
+        owner.verify,
+      );
+    } else await options.recover(owner.home, owner.bootId);
     const application =
       typeof options.application === "function"
         ? options.application({ squads, executions })
@@ -98,7 +120,9 @@ export async function startDaemon(options: Options) {
     const activeGateway = new Gateway({
       grants,
       application,
-      receipts: options.receipts,
+      ...(publication
+        ? { publication: publication.driver }
+        : { receipts: options.receipts! }),
       squadAvailable: (squadId) => squads.available(squadId),
       report: options.report,
     });
@@ -134,6 +158,7 @@ export async function startDaemon(options: Options) {
                   abortable(activeGateway.drain(), AbortSignal.timeout(8000)),
                 cleanProcesses,
               ]);
+              await publication?.close();
               await owner.release();
               stopped = true;
             })().finally(() => {
@@ -159,6 +184,7 @@ export async function startDaemon(options: Options) {
             throw error;
         },
       ]);
+      await publication?.close();
       await owner.release();
     } catch (rollback) {
       throw new AggregateError(

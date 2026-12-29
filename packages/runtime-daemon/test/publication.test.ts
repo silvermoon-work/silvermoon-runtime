@@ -56,7 +56,11 @@ test.each(["published", "in-flight", "diverged"] as const)(
       authorize: () => {},
       build: async () => {
         builds++;
-        return { candidate: "candidate", generation: "generation", result: { value: 42 } };
+        return {
+          candidate: "candidate",
+          generation: "generation",
+          result: { value: 42 },
+        };
       },
     };
     try {

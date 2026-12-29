@@ -1,0 +1,67 @@
+name: Private publication Host
+on:
+  pull_request:
+  push:
+    branches: ["silvermoon/**"]
+    paths:
+      - .github/workflows/publication-host.yml
+      - packages/runtime-daemon/**
+      - packages/runtime-protocol/**
+      - test/publication-host.mjs
+permissions:
+  contents: read
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    env:
+      SM_IPAB: ${{ github.workspace }}/.pinned-ipab
+      SM_CORE: ${{ github.workspace }}/.pinned-core
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
+        with:
+          repository: silvermoon-work/ipab
+          ref: 5143ac18b616317c30915dd26ae83c6dd8e73d3e
+          path: .pinned-ipab
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: silvermoon-work/silvermoon-core
+          ref: 69280b0aa8e378baddf9fafe8e0b5a7129323e16
+          path: .pinned-core
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .pinned-ipab/.node-version
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: .pinned-ipab/package.json
+          run_install: false
+      - name: Build exact IPAB Host
+        shell: pwsh
+        working-directory: .pinned-ipab
+        run: |
+          if ((git rev-parse HEAD) -ne '5143ac18b616317c30915dd26ae83c6dd8e73d3e') { exit 1 }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm exec turbo run build --filter=@ipab/host
+      - name: Build exact Core ABI
+        shell: pwsh
+        working-directory: .pinned-core
+        run: |
+          if ((git rev-parse HEAD) -ne '69280b0aa8e378baddf9fafe8e0b5a7129323e16') { exit 1 }
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter @silvermoon-ai/core run build
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .node-version
+      - run: npm install --global npm@11.9.0
+      - run: npm ci
+      - run: npm run build
+      - run: node --test test/publication-host.mjs
