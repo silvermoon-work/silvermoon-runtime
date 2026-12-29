@@ -458,6 +458,48 @@ test("application uses real Core for positional batch reads and atomic failures"
         reconnect.destroy();
         await latest.return();
       }
+      const observer = daemon.grants.issue({
+        actor: "Observer",
+        principalId: "subscription-observer",
+        squadIds: [squadId],
+        methods: ["runtime.subscribe", "runtime.status"],
+        expiresAt: Date.now() + 60_000,
+      });
+      const subscribe = () =>
+        channel(
+          daemon.addresses.ipc,
+          observer.token,
+          "/events",
+          "text/event-stream",
+          "runtime.subscribe",
+          { squadId },
+        );
+      const observed = await subscribe();
+      const updates = versionEvents(observed);
+      try {
+        assert.equal(observed.statusCode, 200);
+        assert.equal((await updates.next()).value.event, "bundle");
+        assert.equal((await updates.next()).value.event, "runtime");
+        daemon.grants.revoke(observer.grant.id);
+        assert.ok(
+          (await request("squad.setName", { generation, name: "after revoke" }))
+            .result,
+        );
+        const closed = await updates.next().catch((error) => {
+          assert.equal(error.code, "ECONNRESET");
+          return { done: true };
+        });
+        assert.equal(closed.done, true);
+        const denied = await subscribe();
+        try {
+          assert.equal(denied.statusCode, 401);
+        } finally {
+          denied.destroy();
+        }
+      } finally {
+        observed.destroy();
+        await updates.return();
+      }
     } finally {
       await daemon.stop();
     }
@@ -468,12 +510,59 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
   await fixture(async (home, stateDir) => {
     let allowedCid;
     let authorizations = 0;
+    let drafts = 0;
+    let migrationFault = false;
+    let interrupted = false;
     const daemon = await startDaemon({
       home,
       publication: {
         homeId,
         initialize: true,
-        host: factories,
+        host: {
+          ...factories,
+          createClient(dir) {
+            const ipc = factories.createClient(dir);
+            const route = ipc.localContent.private;
+            const create = route.createTemporaryRoot;
+            route.createTemporaryRoot = async (input) => {
+              drafts++;
+              const capability = await create(input);
+              const commit = capability.client.content.commit;
+              const upload = capability.client.uploadFile;
+              let migratedTags = 0;
+              capability.client.uploadFile = async (body) => {
+                if (migrationFault === "tag" && ++migratedTags === 2) {
+                  interrupted = true;
+                  throw new Error("failed while staging migrated Wiki tags");
+                }
+                return upload(body);
+              };
+              capability.client.content.commit = async (request) => {
+                if (
+                  migrationFault === "ack" &&
+                  request.changes.some(({ path }) => path === "/wiki/c/d")
+                ) {
+                  assert.ok(
+                    request.changes.some(({ path }) => path === "/wiki/a/b"),
+                  );
+                  assert.ok(
+                    request.changes.some(
+                      ({ path }) => path === "/tags/count.json",
+                    ),
+                  );
+                  await commit(request);
+                  interrupted = true;
+                  throw new Error(
+                    "temporary Wiki/Tag commit acknowledgement lost",
+                  );
+                }
+                return commit(request);
+              };
+              return capability;
+            };
+            return ipc;
+          },
+        },
         core: { abiVersion, SilvermoonCore },
         authorizeSource: (_call, source, fixed) => {
           if (!fixed) authorizations++;
@@ -589,29 +678,71 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
       const source = listed.value.items.find(({ path }) => path === "a/b");
       assert.ok(source);
       const target = { kind: "wiki", path: "a/b/doc" };
-      const changed = await request("batch", {
+      const tags = [
+        ["count", "number", [], 0],
+        ["present", "flag", [], true],
+        ["text", "string", [], ""],
+        ["choice", "enum", ["accepted", "alternative"], "accepted"],
+        ["date", "date", [], "2024-02-29"],
+      ];
+      await request("batch", {
         mode: { kind: "write", generation },
-        operations: [
+        operations: tags.flatMap(([tagId, type, options, value]) => [
           {
             method: "tag.create",
             params: {
-              tagId: "count",
-              type: "number",
+              tagId,
+              type,
               description: "",
-              options: [],
+              options,
             },
           },
-          { method: "tag.set", params: { tagId: "count", target, value: 0 } },
+          { method: "tag.set", params: { tagId, target, value } },
+        ]),
+      });
+      const tagReads = tags.map(([tagId]) => ({ tagId, filter: [], page }));
+      const readTags = () =>
+        Promise.all(tagReads.map((tag) => request("tag.get", tag)));
+      const before = await readTags();
+      const move = {
+        mode: { kind: "write", generation },
+        operations: [
           {
             method: "wiki.move",
             params: { fromPath: "a/b", toPath: "c/d", expectedRef: source.ref },
           },
-          { method: "tag.get", params: { tagId: "count", filter: [], page } },
+          ...tagReads.map((params) => ({ method: "tag.get", params })),
         ],
-      });
-      assert.deepEqual(changed.results[3].bindings.items, [
-        { target: { kind: "wiki", path: "c/d/doc" }, value: 0 },
-      ]);
+      };
+      for (const fault of ["tag", "ack"]) {
+        migrationFault = fault;
+        interrupted = false;
+        const failed = await rpc(daemon.addresses.ipc, token, "batch", {
+          squadId,
+          ...move,
+        });
+        migrationFault = false;
+        assert.equal(interrupted, true);
+        assert.equal(failed.error.data.code, "UNAVAILABLE");
+        assert.deepEqual(await readTags(), before);
+        assert.deepEqual(
+          (
+            await request("wiki.list", {
+              snapshot: { kind: "latest" },
+              path: "",
+              recursive: true,
+              filter: [],
+              page,
+            })
+          ).value,
+          listed.value,
+        );
+      }
+      const changed = await request("batch", move);
+      for (const [index, tag] of tags.entries())
+        assert.deepEqual(changed.results[index + 1].bindings.items, [
+          { target: { kind: "wiki", path: "c/d/doc" }, value: tag[3] },
+        ]);
       const after = await request("wiki.list", {
         snapshot: { kind: "latest" },
         path: "",
@@ -624,16 +755,21 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
       assert.ok(after.value.items.some(({ path }) => path === "c/d/doc"));
       assert.ok(!after.value.items.some(({ path }) => path === "a/b/doc"));
       const moved = after.value.items.find(({ path }) => path === "c/d");
+      assert.equal(
+        (
+          await host.content.inspect({
+            target: { root: changed.bundleCid, path: "/wiki/c/d/doc" },
+          })
+        ).cid,
+        cid,
+      );
       await request("wiki.remove", {
         generation,
         path: "c/d",
         expectedRef: moved.ref,
       });
-      assert.deepEqual(
-        (await request("tag.get", { tagId: "count", filter: [], page })).value
-          .bindings.items,
-        [],
-      );
+      for (const tag of await readTags())
+        assert.deepEqual(tag.value.bindings.items, []);
       const old = await request("wiki.list", {
         snapshot: { kind: "fixed", bundleCid: changed.bundleCid },
         path: "c/d",
@@ -645,6 +781,16 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         old.value.items.map(({ path }) => path),
         ["c/d/doc"],
       );
+      const beforeRead = drafts;
+      const fixed = await request("batch", {
+        mode: {
+          kind: "read",
+          snapshot: { kind: "fixed", bundleCid: changed.bundleCid },
+        },
+        operations: [{ method: "tag.get", params: tagReads[0] }],
+      });
+      assert.deepEqual(fixed.results, [changed.results[1]]);
+      assert.equal(drafts, beforeRead);
       const unauthorized = await rpc(daemon.addresses.ipc, token, "wiki.put", {
         squadId,
         generation,
@@ -653,6 +799,7 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         source: { kind: "ipab", path: "/fixture/C:/caller/private.txt" },
       });
       assert.equal(unauthorized.error.data.code, "INVALID_ARGUMENT");
+      const beforeMixed = { authorizations, drafts };
       const mixed = await rpc(daemon.addresses.ipc, token, "batch", {
         squadId,
         mode: { kind: "write", generation },
@@ -669,6 +816,7 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         ],
       });
       assert.ok(mixed.error);
+      assert.deepEqual({ authorizations, drafts }, beforeMixed);
       assert.equal(
         (
           await request("wiki.list", {
@@ -682,26 +830,16 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         false,
       );
       assert.equal((await request("squad.get", {})).rev, created.result.rev);
-      const typed = [
-        ["present", "flag", [], true],
-        ["text", "string", [], ""],
-        ["choice", "enum", ["accepted", "alternative"], "accepted"],
-        ["date", "date", [], "2024-02-29"],
-      ];
       const tagged = { kind: "wiki", path: "a/bc/doc" };
       const roundTrip = await request("batch", {
         mode: { kind: "write", generation },
-        operations: typed.flatMap(([tagId, type, options, value]) => [
-          {
-            method: "tag.create",
-            params: { tagId, type, options, description: "" },
-          },
+        operations: tags.flatMap(([tagId, , , value]) => [
           { method: "tag.set", params: { tagId, value, target: tagged } },
           { method: "tag.get", params: { tagId, filter: [], page } },
         ]),
       });
-      for (const [index, tag] of typed.entries())
-        assert.deepEqual(roundTrip.results[index * 3 + 2].bindings.items, [
+      for (const [index, tag] of tags.entries())
+        assert.deepEqual(roundTrip.results[index * 2 + 1].bindings.items, [
           { target: tagged, value: tag[3] },
         ]);
       const invalid = await rpc(daemon.addresses.ipc, token, "tag.set", {
@@ -1036,12 +1174,34 @@ test("application imports SDK assets and keeps in-use Checker content after remo
 test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
   await fixture(async (home, stateDir) => {
     let deliveryCid;
+    let officialPath;
+    let publicationBarrier;
     const daemon = await startDaemon({
       home,
       publication: {
         homeId,
         initialize: true,
-        host: factories,
+        host: {
+          ...factories,
+          createClient(dir) {
+            const ipc = factories.createClient(dir);
+            const route = ipc.localContent.private;
+            const commit = route.content.commit;
+            route.content.commit = async (input) => {
+              const barrier = publicationBarrier;
+              if (
+                barrier &&
+                input.changes.some(({ path }) => path === officialPath)
+              ) {
+                publicationBarrier = undefined;
+                barrier.entered.resolve(true);
+                await barrier.release.promise;
+              }
+              return commit(input);
+            };
+            return ipc;
+          },
+        },
         core: { abiVersion, SilvermoonCore },
         authorizeSource: (_call, source) =>
           source.kind === "cid" && source.cid === deliveryCid,
@@ -1064,6 +1224,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "task.stage.list",
             "task.resolveAndon",
             "runtime.attention",
+            "runtime.status",
             "task.stage.submission.review",
             "task.stage.submission.get",
             "artifact.read",
@@ -1081,6 +1242,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         generation,
         value: { id: squadId },
       } = created.result;
+      officialPath = `/homes/${homeId}/squads/${squadId}`;
       const token = issue([squadId]);
       const invoke = (token, method, params) =>
         rpc(daemon.addresses.ipc, token, method, { squadId, ...params });
@@ -1144,7 +1306,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       }));
       const observed = async () => {
         const official = await host.content.inspect({
-          target: { root: null, path: `/homes/${homeId}/squads/${squadId}` },
+          target: { root: null, path: officialPath },
         });
         const core = new SilvermoonCore({
           root: {
@@ -1179,7 +1341,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         diagnostics: [],
       };
       await daemon.recordExecution(squadId, execution);
-      const issueWorker = (expectedTaskRev) =>
+      const issueWorker = (expectedTaskRev, binding = execution) =>
         daemon.grants.issue({
           actor: "Worker",
           principalId: "dev",
@@ -1188,6 +1350,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "task.raiseAndon",
             "task.resolveAndon",
             "task.stage.submission.propose",
+            "note.save",
           ],
           expiresAt: Date.now() + 60_000,
           dispatch: {
@@ -1196,8 +1359,8 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             taskId,
             stageId,
             role: dev,
-            executionId,
-            dispatchId,
+            executionId: binding.id,
+            dispatchId: binding.dispatchId,
             runtimeId: daemon.addresses.bootId,
             expectedTaskRev,
             active: true,
@@ -1205,17 +1368,74 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             createdBacklogIds: new Set(),
           },
         }).token;
-      const proposed = await invoke(
-        issueWorker(before.task.rev),
-        "task.stage.submission.propose",
-        {
+      const competing = async (first, secondToken, second) => {
+        const barrier = {
+          entered: Promise.withResolvers(),
+          release: Promise.withResolvers(),
+        };
+        const secondGrant = daemon.grants.resolve(`Bearer ${secondToken}`);
+        assert.ok(secondGrant);
+        const authenticated = Promise.withResolvers();
+        const valid = daemon.grants.valid.bind(daemon.grants);
+        let checks = 0;
+        publicationBarrier = barrier;
+        const write = first();
+        try {
+          assert.equal(
+            await Promise.race([
+              barrier.entered.promise,
+              write.then((reply) => {
+                throw new Error(JSON.stringify(reply));
+              }),
+            ]),
+            true,
+          );
+          daemon.grants.valid = (grant) => {
+            const allowed = valid(grant);
+            // The second check happens after the transport has read the RPC body.
+            if (grant === secondGrant && ++checks === 2)
+              authenticated.resolve(allowed);
+            return allowed;
+          };
+          const other = second(secondToken);
+          assert.equal(
+            await Promise.race([
+              authenticated.promise,
+              other.then((reply) => {
+                throw new Error(JSON.stringify(reply));
+              }),
+            ]),
+            true,
+          );
+          barrier.release.resolve();
+          return await Promise.all([write, other]);
+        } finally {
+          daemon.grants.valid = valid;
+          barrier.release.resolve();
+          publicationBarrier = undefined;
+        }
+      };
+      const propose = (worker, expectedTaskRev) =>
+        invoke(worker, "task.stage.submission.propose", {
           generation,
-          expectedTaskRev: before.task.rev,
+          expectedTaskRev,
           summary: "reviewable",
           source: { kind: "cid", cid: deliveryCid },
-        },
+        });
+      const raise = (worker, expectedTaskRev) =>
+        invoke(worker, "task.raiseAndon", {
+          generation,
+          expectedTaskRev,
+          reason: "needs isolation",
+        });
+      const firstWorker = issueWorker(before.task.rev);
+      const [proposed, staleRaise] = await competing(
+        () => propose(firstWorker, before.task.rev),
+        issueWorker(before.task.rev),
+        (worker) => raise(worker, before.task.rev),
       );
       assert.ok(proposed.result, JSON.stringify(proposed));
+      assert.equal(staleRaise.error.data.code, "STALE");
       const { submissionId } = proposed.result.value;
       assert.equal(submissionId, before.squad.rev + 1);
       const delivery = await channel(
@@ -1268,6 +1488,26 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       );
       const afterReview = await observed();
       const worker = issueWorker(afterReview.task.rev);
+      const noteId = uuidV7();
+      const note = (token, id) =>
+        rpc(
+          daemon.addresses.ipc,
+          token,
+          "note.save",
+          {
+            squadId,
+            text: "saved during the dispatch",
+          },
+          id,
+        );
+      const runtimeStatus = async () => {
+        const reply = await invoke(token, "runtime.status", { scope: [] });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const beforeNote = await runtimeStatus();
+      assert.deepEqual((await note(worker, noteId)).result, { version: 1 });
+      assert.deepEqual(await runtimeStatus(), beforeNote);
       const denied = await invoke(worker, "task.resolveAndon", {
         generation,
         taskId,
@@ -1296,12 +1536,22 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         ).error.code,
         -32602,
       );
-      const raised = await invoke(worker, "task.raiseAndon", {
-        generation,
-        expectedTaskRev: afterReview.task.rev,
-        reason: "needs isolation",
-      });
+      const [raised, lateProposal] = await competing(
+        () => raise(worker, afterReview.task.rev),
+        issueWorker(afterReview.task.rev),
+        (worker) => propose(worker, afterReview.task.rev),
+      );
       assert.ok(raised.result, JSON.stringify(raised));
+      assert.equal(
+        lateProposal.error?.data?.code,
+        "FORBIDDEN",
+        JSON.stringify(lateProposal),
+      );
+      assert.equal((await note(worker, uuidV7())).httpStatus, 401);
+      assert.equal((await note(worker, noteId)).httpStatus, 401);
+      assert.throws(() => issueWorker(afterReview.task.rev), {
+        message: "WORKER_ISOLATION_UNAVAILABLE",
+      });
       const expectedAndonRev = raised.result.value.andonRev;
       const resolve = (rev) =>
         invoke(token, "task.resolveAndon", {
@@ -1316,15 +1566,30 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         page: { limit: 10, cursor: null },
       });
       assert.deepEqual(attention.result.items[0].executionIds, [executionId]);
-      await daemon.recordExecution(squadId, {
+      const finished = {
         ...execution,
         status: "finished",
         finishedAt: Date.now(),
         result: { kind: "cancelled" },
+      };
+      for (const facts of [
+        finished,
+        { ...finished, isolated: true },
+        { ...finished, isolated: true, reusable: true },
+      ]) {
+        await daemon.recordExecution(squadId, facts);
+        assert.equal((await resolve(expectedAndonRev)).error.data.code, "BUSY");
+      }
+      const verified = {
+        ...finished,
         isolated: true,
         reusable: true,
         sideEffectsVerified: true,
-      });
+      };
+      await daemon.recordExecution(squadId, verified);
+      const beforeDuplicate = await runtimeStatus();
+      await daemon.recordExecution(squadId, verified);
+      assert.deepEqual(await runtimeStatus(), beforeDuplicate);
       assert.equal(
         (await resolve(expectedAndonRev - 1)).error.data.code,
         "STALE",
@@ -1347,6 +1612,18 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       });
       assert.equal(history.result.value.status, "invalidated");
       assert.equal(history.result.value.reviews[0].outcome, "approved");
+      const replacement = {
+        ...execution,
+        id: uuidV7(),
+        dispatchId: uuidV7(),
+        startedAt: Date.now(),
+      };
+      await daemon.recordExecution(squadId, replacement);
+      const nextWorker = issueWorker((await observed()).task.rev, replacement);
+      assert.equal((await note(worker, uuidV7())).httpStatus, 401);
+      assert.deepEqual((await note(nextWorker, uuidV7())).result, {
+        version: 2,
+      });
     } finally {
       await daemon.stop();
     }
@@ -1363,6 +1640,212 @@ function attached(host) {
     }),
   };
 }
+
+test("application reconciles a lost publication ACK after restart and rejects a real Host CAS conflict", async (t) => {
+  for (const fault of ["ack", "cas"]) {
+    await t.test(fault, () =>
+      fixture(async (home, stateDir) => {
+        let squadId;
+        let currentFault;
+        let publications = 0;
+        let sourceResolutions = 0;
+        const entered = Promise.withResolvers();
+        const proceed = Promise.withResolvers();
+        const sourcePath = "/fixture-source";
+        const official = () => `/homes/${homeId}/squads/${squadId}`;
+        const config = {
+          home,
+          publication: {
+            homeId,
+            initialize: true,
+            core: { abiVersion, SilvermoonCore },
+            host: {
+              ...factories,
+              createClient(dir) {
+                const ipc = factories.createClient(dir);
+                const route = ipc.localContent.private;
+                const commit = route.content.commit;
+                route.content.commit = async (input) => {
+                  if (!input.changes.some(({ path }) => path === official()))
+                    return commit(input);
+                  publications++;
+                  if (currentFault === "ack") {
+                    entered.resolve(true);
+                    await proceed.promise;
+                  }
+                  if (currentFault === "cas") {
+                    const fence = input.changes.find(
+                      ({ path }) =>
+                        path === `/homes/${homeId}/control/${squadId}/fence`,
+                    );
+                    assert.ok(fence);
+                    const { cid } = await host.uploadFile(
+                      Buffer.from("competing fence"),
+                    );
+                    await host.content.commit({
+                      expectedHead: null,
+                      changes: [{ ...fence, cid }],
+                    });
+                  }
+                  const result = await commit(input);
+                  if (currentFault === "ack")
+                    throw new Error(
+                      "official publication acknowledgement lost",
+                    );
+                  return result;
+                };
+                return ipc;
+              },
+            },
+            authorizeSource(_call, source, fixed) {
+              if (!fixed) sourceResolutions++;
+              return source.kind === "ipab" && source.path === sourcePath;
+            },
+          },
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        };
+        let daemon = await startDaemon(config);
+        const host = factories.createClient(stateDir).localContent.private;
+        const issue = (squadIds) =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "application-recovery",
+            squadIds,
+            methods: [
+              "squad.create",
+              "wiki.put",
+              "wiki.list",
+              "runtime.status",
+            ],
+            expiresAt: Date.now() + 120_000,
+          }).token;
+        try {
+          const created = await rpc(
+            daemon.addresses.ipc,
+            issue([]),
+            "squad.create",
+            {
+              name: "publication recovery",
+              description: "",
+            },
+          );
+          assert.ok(created.result, JSON.stringify(created));
+          squadId = created.result.value.id;
+          let token = issue([squadId]);
+          const root = async () =>
+            (
+              await host.content.inspect({
+                target: { root: null, path: official() },
+              })
+            ).cid;
+          const before = await root();
+          const source = async (bytes, prior) => {
+            const { cid } = await host.uploadFile(Buffer.from(bytes));
+            await host.content.commit({
+              expectedHead: null,
+              changes: [
+                {
+                  path: sourcePath,
+                  kind: "bind",
+                  cid,
+                  expect: prior
+                    ? { kind: "equal", cid: prior }
+                    : { kind: "absent" },
+                },
+              ],
+            });
+            return cid;
+          };
+          const original = await source("original source content");
+          const id = uuidV7();
+          const params = {
+            squadId,
+            generation: created.result.generation,
+            path: "result.md",
+            expectedRef: null,
+            source: { kind: "ipab", path: sourcePath },
+          };
+          const writeWiki = (requestId = id, payload = params) =>
+            rpc(daemon.addresses.ipc, token, "wiki.put", payload, requestId);
+          assert.equal(
+            (await writeWiki(uuidV7(Date.now() + 120_000))).error.data.code,
+            "INVALID_ARGUMENT",
+          );
+          currentFault = fault;
+          const pending = writeWiki();
+          if (fault === "ack") {
+            try {
+              assert.equal(
+                await Promise.race([
+                  entered.promise,
+                  pending.then((reply) => {
+                    throw new Error(JSON.stringify(reply));
+                  }),
+                ]),
+                true,
+              );
+              assert.equal((await writeWiki()).error.data.code, "BUSY");
+              assert.equal(
+                (await writeWiki(id, { ...params, path: "other.md" })).error
+                  .data.code,
+                "INVALID_ARGUMENT",
+              );
+              assert.equal(await root(), before);
+            } finally {
+              proceed.resolve();
+            }
+          }
+          const failed = await pending;
+          currentFault = undefined;
+          assert.equal(
+            failed.error.data.code,
+            fault === "ack" ? "COMMIT_UNKNOWN" : "STALE",
+          );
+          assert.equal(publications, 1);
+          assert.equal(sourceResolutions, 1);
+          const after = await root();
+          if (fault === "cas") {
+            assert.equal(after, before);
+            return;
+          }
+          assert.notEqual(after, before);
+          assert.equal(
+            (await writeWiki(uuidV7())).error.data.code,
+            "COMMIT_UNKNOWN",
+          );
+          await source("replacement source content", original);
+          const oldBoot = daemon.addresses.bootId;
+          await daemon.stop();
+          daemon = await startDaemon({
+            ...config,
+            publication: { ...config.publication, initialize: false },
+          });
+          assert.notEqual(daemon.addresses.bootId, oldBoot);
+          token = issue([squadId]);
+          const replay = await writeWiki();
+          assert.ok(replay.result, JSON.stringify(replay));
+          assert.equal(replay.result.bundleCid, after);
+          assert.deepEqual(await writeWiki(), replay);
+          assert.equal(publications, 1);
+          assert.equal(sourceResolutions, 1);
+          assert.equal(await root(), after);
+          assert.equal(
+            (
+              await host.content.inspect({
+                target: { root: after, path: "/wiki/result.md" },
+              })
+            ).cid,
+            original,
+          );
+        } finally {
+          await daemon.stop();
+        }
+      }),
+    );
+  }
+});
 
 async function fixedHost(home, stateDir, fn) {
   await ensureSecureDirectory(stateDir);

@@ -796,8 +796,6 @@ export async function managedPublication(
               )
                 throw new BusinessError("BUSY");
             }
-            if (prior && canonical(prior) === canonical(value))
-              return { candidate: base.root, generation, result: null };
             const next = prior?.revoked
               ? {
                   ...value,
@@ -807,6 +805,8 @@ export async function managedPublication(
                     : { andonRev: prior.andonRev }),
                 }
               : value;
+            if (prior && canonical(prior) === canonical(next))
+              return { candidate: base.root, generation, result: null };
             return {
               candidate: base.root,
               generation,
