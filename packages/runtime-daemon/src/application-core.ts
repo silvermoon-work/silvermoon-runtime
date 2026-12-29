@@ -13,7 +13,9 @@ type Query = { type: string } & Fields;
 type Operation =
   { kind: "query"; query: Query } | { kind: "apply"; action: Query };
 type Identity = {
-  actor: { kind: "assistant" } | { kind: "worker"; role: string };
+  actor:
+    | { kind: "assistant" | "runner" | "check" }
+    | { kind: "worker"; role: string };
   expectedGeneration: string;
 };
 type CoreBatch = { operations: readonly Operation[] } & (

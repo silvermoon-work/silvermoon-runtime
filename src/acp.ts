@@ -210,8 +210,7 @@ export async function initialize(
     options: record(session.options),
   };
   checked(caps);
-  if (!caps.append) fail("APPEND_REQUIRED");
-  if (!caps.http) fail("HTTP_REQUIRED");
+  if (!caps.append || !caps.http) fail("APPEND_REQUIRED");
   if (record(agent.auth) && record(agent.auth.status)) {
     if (!(await conn.authReady())) {
       if (!methodId) fail("AUTH_REQUIRED");

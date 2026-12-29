@@ -6,6 +6,7 @@ import fs from "node:fs";
 import {
   access,
   mkdtemp,
+  mkdir,
   readFile,
   realpath,
   rm,
@@ -15,8 +16,10 @@ import { createServer, request } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import wabtFactory from "wabt";
 import { startCheck } from "../dist/checker.js";
@@ -27,6 +30,8 @@ import { restoreIndexes } from "../packages/runtime-daemon/dist/derived-index.js
 import { acquireHome } from "../packages/runtime-daemon/dist/home.js";
 import { openPrivatePublisher } from "../packages/runtime-daemon/dist/private-publisher.js";
 import { openPublication } from "../packages/runtime-daemon/dist/publication.js";
+import { readTreeEvidence } from "../packages/runtime-daemon/dist/process-host.js";
+import { publicationKernelOptions } from "./publication-kernel.mjs";
 import { getCheckerFixtureSupervisor } from "./execution-fixtures.mjs";
 
 async function load(env, ...path) {
@@ -66,7 +71,11 @@ const { SilvermoonCore, abiVersion } = await load(
 assert.equal(abiVersion, "0.2.0");
 const homeId = "fixture";
 const report = (code) => process.stderr.write(`${code}\n`);
-const options = { initTrust: true, maintenanceIntervalMs: 0 };
+const options = {
+  initTrust: true,
+  maintenanceIntervalMs: 0,
+  ...(await publicationKernelOptions(process.env.SM_IPAB)),
+};
 const factories = {
   createStateDirectory: ensureSecureDirectory,
   createHost: (stateDir) => new L1Host({ stateDir, ...options }),
@@ -75,10 +84,107 @@ const factories = {
 const all = { limit: 20, cursor: null };
 const latest = { kind: "latest" };
 
-async function roleSource(host, roleId, title = roleId) {
+function checkerFiles(
+  wabt,
+  id,
+  verdict,
+  { fault, rework = false, holdFirst = false } = {},
+) {
+  const suffixFor = (value) =>
+    `,"verdict":"${value}","reason":${value === "fail" ? '"revise delivery"' : "null"},` +
+    '"evidence":[{"path":"result.md","rule":"fixture","line":1}]}';
+  const suffix = suffixFor(verdict);
+  const retry = suffixFor("fail");
+  // The rework fixture makes result.md the final sorted file: its first payload
+  // is base64-padded, while the revised payload has no padding.
+  const wat = wabt.parseWat(
+    `${id}.wat`,
+    `(module
+      (memory (export "memory") 1 1)
+      (data (i32.const 16) "${suffix.replaceAll('"', '\\"')}")
+      (data (i32.const 192) "${retry.replaceAll('"', '\\"')}")
+      (func (export "alloc") (param i32) (result i32) i32.const 512)
+      (func (export "check") (param $ptr i32) (param $len i32) (result i64)
+        (local $i i32)
+        (local $suffix i32)
+        (local $size i32)
+        ${
+          fault === "trap"
+            ? "unreachable"
+            : fault === "timeout"
+              ? "(loop $forever (br $forever)) unreachable"
+              : fault === "output"
+                ? `i64.const ${(16n << 32n) | 1n}`
+                : `
+          (loop $binding
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br_if $binding
+              (i32.ne (i32.load8_u (i32.add (local.get $ptr)
+                (i32.sub (local.get $i) (i32.const 1)))) (i32.const 125))))
+          ${
+            fault === "digest"
+              ? `
+          (i32.store8 (i32.add (local.get $ptr) (i32.sub (local.get $i) (i32.const 3)))
+            (i32.const 120))`
+              : ""
+          }
+          (local.set $suffix (i32.const 16))
+          (local.set $size (i32.const ${suffix.length}))
+          ${
+            holdFirst
+              ? `
+          (if (i32.eq (i32.load8_u (i32.sub (i32.add (local.get $ptr) (local.get $len)) (i32.const 5))) (i32.const 61))
+            (then (loop $held (br $held))))`
+              : rework
+                ? `
+          (if (i32.eq (i32.load8_u (i32.sub (i32.add (local.get $ptr) (local.get $len)) (i32.const 5))) (i32.const 61))
+            (then (local.set $suffix (i32.const 192)) (local.set $size (i32.const ${retry.length}))))`
+                : ""
+          }
+          (memory.copy (i32.add (local.get $ptr) (local.get $i)) (local.get $suffix) (local.get $size))
+          (i64.or (i64.const ${512n << 32n}) (i64.extend_i32_u (i32.add (local.get $i) (local.get $size))))`
+        }))`,
+  );
+  const bytes = Buffer.from(wat.toBinary({}).buffer);
+  wat.destroy();
+  return [
+    ["check.wasm", bytes],
+    [
+      "asset.json",
+      JSON.stringify({
+        key: `checker:${id}`,
+        id,
+        title: id,
+        kind: "checker",
+        entry: "check.wasm",
+        parameters: [],
+        files: [{ path: "check.wasm", size: bytes.length }],
+      }),
+    ],
+  ];
+}
+
+async function sourceTree(host, path, files) {
+  const changes = [];
+  for (const [name, bytes] of files) {
+    const { cid } = await host.uploadFile(Buffer.from(bytes));
+    changes.push({
+      path: `${path}/${name}`,
+      kind: "bind",
+      expect: { kind: "absent" },
+      cid,
+    });
+  }
+  await host.content.commit({ expectedHead: null, changes });
+  const { cid } = await host.content.inspect({ target: { root: null, path } });
+  return { kind: "cid", cid };
+}
+
+async function roleSource(host, roleId, title = roleId, skill = null) {
   const path = `/fixture-role/${randomUUID()}`;
   const files = [
     ["prompt.md", title],
+    ...(skill ? [[skill, "# Required fixture skill\n"]] : []),
     [
       "asset.json",
       JSON.stringify({
@@ -88,8 +194,18 @@ async function roleSource(host, roleId, title = roleId) {
         kind: "role",
         description: "",
         promptPath: "prompt.md",
-        skills: [],
-        files: [{ path: "prompt.md", size: Buffer.byteLength(title) }],
+        skills: skill ? [{ id: "required", path: skill }] : [],
+        files: [
+          { path: "prompt.md", size: Buffer.byteLength(title) },
+          ...(skill
+            ? [
+                {
+                  path: skill,
+                  size: Buffer.byteLength("# Required fixture skill\n"),
+                },
+              ]
+            : []),
+        ],
       }),
     ],
   ];
@@ -181,13 +297,26 @@ async function checkRestrictedChecker() {
 async function fixture(fn) {
   const root = await mkdtemp(join(tmpdir(), "sm-host-"));
   const home = join(root, "home");
+  let failure;
   try {
     await ensureSecureDirectory(home);
     await ensureSecureDirectory(join(home, "run"));
     const physical = await realpath(home);
     await fn(physical, join(physical, "publication-host"));
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
-    await rm(root, { force: true, recursive: true });
+    try {
+      await rm(root, { force: true, recursive: true, maxRetries: 10 });
+    } catch (error) {
+      if (failure)
+        throw new AggregateError(
+          [failure, error],
+          "Host fixture and cleanup failed",
+        );
+      throw error;
+    }
   }
 }
 
@@ -1974,6 +2103,2296 @@ test("application imports SDK assets and keeps in-use Checker content after remo
   });
 });
 
+test(
+  "Runner revokes a native Checker and Worker on the same task before explicit restart",
+  {
+    timeout: 120_000,
+  },
+  async () => {
+    await fixture(async (home, stateDir) => {
+      const sources = new Set();
+      const releaseReview = Promise.withResolvers();
+      let firstReview = true;
+      const control = createServer((_req, res) => {
+        if (!firstReview) {
+          res.end("approve");
+          return;
+        }
+        firstReview = false;
+        void releaseReview.promise.then(() => res.end("andon"));
+      });
+      control.listen(0, "127.0.0.1");
+      await once(control, "listening");
+      let daemon;
+      let effectsVerified = false;
+      const deadline = AbortSignal.timeout(90_000);
+      async function until(label, read, timeout = deadline) {
+        for (;;) {
+          assert.ok(!timeout.aborted, `Timed out waiting for ${label}`);
+          const value = await read();
+          if (value) return value;
+          await delay(25);
+        }
+      }
+      try {
+        await writeFile(
+          join(home, "adapters.json"),
+          JSON.stringify({
+            version: 1,
+            adapters: [
+              {
+                id: "fixture",
+                name: "Fixture",
+                command: process.execPath,
+                args: [
+                  fileURLToPath(new URL("./agent.mjs", import.meta.url)),
+                  "runtime-parallel-andon",
+                  join(home, "parallel-agent-state"),
+                  join(home, "parallel-agent-trace"),
+                  `http://127.0.0.1:${control.address().port}`,
+                ],
+                startDir: home,
+              },
+            ],
+          }),
+        );
+        daemon = await startDaemon({
+          home,
+          publication: {
+            homeId,
+            initialize: true,
+            host: factories,
+            core: { abiVersion, SilvermoonCore },
+            runner: true,
+            validatePolicy: () => true,
+            verifyWorkerEffects: async () => effectsVerified,
+            authorizeSource: (_call, source) =>
+              source.kind === "cid" && sources.has(source.cid),
+          },
+          admitWorker: () => true,
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        });
+        const issue = (squadIds, methods) =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "parallel-fixture",
+            squadIds,
+            methods,
+            expiresAt: Date.now() + 120_000,
+          }).token;
+        const call = (token, method, params) =>
+          rpc(daemon.addresses.ipc, token, method, params);
+        const created = await call(
+          issue([], ["squad.create"]),
+          "squad.create",
+          {
+            name: "Parallel",
+            description: "",
+          },
+        );
+        assert.ok(created.result, JSON.stringify(created));
+        const {
+          generation,
+          value: { id: squadId },
+        } = created.result;
+        const token = issue(
+          [squadId],
+          [
+            "role.put",
+            "checker.put",
+            "policy.put",
+            "task.create",
+            "execution.list",
+            "task.stage.submission.list",
+            "runtime.attention",
+            "task.resolveAndon",
+          ],
+        );
+        const invoke = async (method, params) => {
+          for (;;) {
+            const reply = await call(token, method, { squadId, ...params });
+            // Read-only observations can race the private root CAS and journal commit.
+            if (
+              [
+                "runtime.attention",
+                "task.stage.submission.list",
+                "execution.list",
+              ].includes(method) &&
+              reply.error?.data?.code === "UNAVAILABLE" &&
+              !deadline.aborted
+            ) {
+              await delay(25, undefined, { signal: deadline });
+              continue;
+            }
+            assert.ok(reply.result, JSON.stringify(reply));
+            return reply.result;
+          }
+        };
+        const host = factories.createClient(stateDir).localContent.private;
+        for (const id of ["dev", "qa"]) {
+          const source = await roleSource(host, id);
+          sources.add(source.cid);
+          await invoke("role.put", {
+            generation,
+            id,
+            source,
+            expectedRef: null,
+          });
+        }
+        const source = await sourceTree(
+          host,
+          "/parallel-checker",
+          checkerFiles(await wabtFactory(), "parallel", "pass", {
+            holdFirst: true,
+          }),
+        );
+        sources.add(source.cid);
+        const { value: checkerRef } = await invoke("checker.put", {
+          generation,
+          id: "parallel",
+          source,
+          expectedRef: null,
+        });
+        const policy = await invoke("policy.put", {
+          expectedVersion: 0,
+          concurrency: 3,
+          defaultBinding: { adapter: "fixture", model: "model-a", options: {} },
+          roleBindings: {},
+        });
+        const createTask = (taskId, workspace, gates) =>
+          invoke("task.create", {
+            generation,
+            identity: { kind: "specified", taskId },
+            title: taskId,
+            description: "",
+            priority: "normal",
+            workspace,
+            activate: true,
+            plan: {
+              kind: "inline",
+              stages: [
+                {
+                  stageId: "work",
+                  proposer: "dev",
+                  contract: { text: "Parallel fixtures", attachments: [] },
+                  gates,
+                },
+              ],
+            },
+          });
+        const independent = join(home, "independent");
+        await mkdir(independent);
+        await createTask("parallel", "", [
+          { kind: "check", checkerRef, params: {} },
+          { kind: "review", reviewer: "qa" },
+        ]);
+        const database = new DatabaseSync(join(home, "runtime.sqlite"), {
+          readOnly: true,
+        });
+        try {
+          const executions = () =>
+            database
+              .prepare(
+                "SELECT value FROM executions WHERE scope=? AND (key, version) IN (SELECT key, max(version) FROM executions WHERE scope=? GROUP BY key)",
+              )
+              .all(squadId, squadId)
+              .map(({ value }) => JSON.parse(value));
+          const evidence = ({ launch }) =>
+            readTreeEvidence(
+              {
+                directory: join(home, "run", "launches"),
+                id: launch.monitorId,
+              },
+              launch.identity,
+            );
+          const pending = await until(
+            "both native launches",
+            async () => {
+              const rows = executions().filter(
+                ({ taskId, status, launch }) =>
+                  taskId === "parallel" &&
+                  status !== "finished" &&
+                  launch?.identity,
+              );
+              return rows.length === 2 && rows;
+            },
+            AbortSignal.timeout(35_000),
+          );
+          await until(
+            "role review barrier",
+            () => !firstReview,
+            AbortSignal.timeout(8_000),
+          );
+          assert.deepEqual(pending.map(({ kind }) => kind).sort(), [
+            "check",
+            "worker",
+          ]);
+          assert.deepEqual(await Promise.all(pending.map(evidence)), [
+            "unknown",
+            "unknown",
+          ]);
+          const history = executions().find(
+            ({ taskId, status }) =>
+              taskId === "parallel" && status === "finished",
+          );
+          assert.deepEqual(history.result, { kind: "completed" });
+          await invoke("policy.put", {
+            expectedVersion: policy.version,
+            concurrency: 1,
+            defaultBinding: {
+              adapter: "fixture",
+              model: "model-a",
+              options: {},
+            },
+            roleBindings: {},
+          });
+          releaseReview.resolve();
+          const attention = () =>
+            invoke("runtime.attention", { scope: [], page: all });
+          const light = await until("task Andon", async () =>
+            (await attention()).items.find(
+              ({ kind, taskId }) => kind === "andon" && taskId === "parallel",
+            ),
+          );
+          assert.deepEqual(
+            [...light.executionIds].sort(),
+            pending.map(({ id }) => id).sort(),
+          );
+          await createTask("independent", independent, []);
+          await until("independent task completion", async () =>
+            executions().find(
+              ({ taskId, status, result }) =>
+                taskId === "independent" &&
+                status === "finished" &&
+                result.kind === "completed",
+            ),
+          );
+          await until("revoked executions to finish", async () =>
+            pending.every(({ id }) => {
+              const row = executions().find((entry) => entry.id === id);
+              return row?.status === "finished" && row.revoked;
+            }),
+          );
+          assert.deepEqual(await Promise.all(pending.map(evidence)), [
+            "empty",
+            "empty",
+          ]);
+          assert.deepEqual(
+            executions().find(({ id }) =>
+              pending.some(
+                (entry) => entry.kind === "worker" && entry.id === id,
+              ),
+            ).result,
+            { kind: "completed" },
+          );
+          const cancellationTrace = (
+            await readFile(join(home, "parallel-agent-trace"), "utf8")
+          )
+            .trim()
+            .split("\n")
+            .map((line) => JSON.parse(line));
+          assert.ok(
+            cancellationTrace.some(([method]) => method === "session/cancel"),
+          );
+          assert.ok(
+            cancellationTrace.some(
+              ([method]) => method === "revoked-grant-denied",
+            ),
+          );
+          assert.deepEqual(
+            cancellationTrace.find(
+              ([method, id]) => method === "reverse/reply" && id === 102,
+            ),
+            ["reverse/reply", 102, { outcome: "cancelled" }],
+          );
+          assert.deepEqual(
+            executions().find(({ id }) => id === history.id),
+            history,
+          );
+          const submissions = async () =>
+            (
+              await invoke("task.stage.submission.list", {
+                taskId: "parallel",
+                stageId: "work",
+                page: all,
+              })
+            ).value.items;
+          const [original] = await submissions();
+          assert.deepEqual(original.reviews, []);
+          const resume = (expectedAndonRev) =>
+            call(token, "task.resolveAndon", {
+              squadId,
+              generation,
+              taskId: "parallel",
+              expectedAndonRev,
+              reason: "verified",
+            });
+          assert.equal(
+            (await resume(light.andonRev)).error?.data?.code,
+            "BUSY",
+          );
+          effectsVerified = true;
+          assert.ok((await resume(light.andonRev - 1)).error);
+          assert.deepEqual(
+            (await attention()).items.filter(({ kind }) => kind === "andon"),
+            [light],
+          );
+          const resumed = await resume(light.andonRev);
+          assert.ok(resumed.result, JSON.stringify(resumed));
+          const revised = await until("new submission consensus", async () =>
+            (await submissions()).find(({ status }) => status === "approved"),
+          );
+          assert.equal(revised.previousSubmissionId, original.submissionId);
+          assert.deepEqual(
+            revised.reviews.map(({ outcome }) => outcome).sort(),
+            ["approved", "pass"],
+          );
+          const allSubmissions = await submissions();
+          assert.equal(allSubmissions.length, 2);
+          assert.equal(
+            allSubmissions.find(
+              ({ submissionId }) => submissionId === original.submissionId,
+            ).status,
+            "invalidated",
+          );
+          const finished = await until("all execution trees to finish", () => {
+            const rows = executions();
+            return rows.every(({ status }) => status === "finished") && rows;
+          });
+          assert.deepEqual(
+            await Promise.all(
+              finished.filter(({ launch }) => launch?.identity).map(evidence),
+            ),
+            finished
+              .filter(({ launch }) => launch?.identity)
+              .map(() => "empty"),
+          );
+        } finally {
+          database.close();
+        }
+      } finally {
+        releaseReview.resolve();
+        try {
+          await daemon?.stop();
+        } finally {
+          control.closeAllConnections();
+          await new Promise((resolve) => control.close(resolve));
+        }
+      }
+    });
+  },
+);
+
+for (const boundary of [
+  "claim",
+  "identity",
+  "prepared",
+  "published",
+  "cancelling",
+  "cancel-deactivate",
+  "cancel-reject",
+  "late-proof",
+  "runtime-late-proof",
+  "checker-claim",
+  "checker-identity",
+])
+  test(
+    boundary === "runtime-late-proof"
+      ? "Runner quarantines a committed execution locally until tree evidence arrives"
+      : `Runner recovers an abnormal daemon exit at ${boundary}`,
+    { timeout: 120_000 },
+    async ({ mock }) => {
+      await fixture(async (home, stateDir) => {
+        const checking = boundary.startsWith("checker-");
+        const cancelling = boundary.startsWith("cancel-");
+        const rejection = boundary === "cancel-reject";
+        const runtimeLate = boundary === "runtime-late-proof";
+        const lateProof = boundary === "late-proof" || runtimeLate;
+        const start = (initialize, runner) =>
+          startDaemon({
+            home,
+            publication: {
+              homeId,
+              initialize,
+              runner,
+              host: factories,
+              core: { abiVersion, SilvermoonCore },
+              validatePolicy: () => true,
+              authorizeSource: (_call, source) =>
+                source.kind === "cid" &&
+                [role, reviewer, checkerSource].some(
+                  (item) => item?.cid === source.cid,
+                ),
+              verifyWorkerEffects: async () => true,
+            },
+            admitWorker: () => true,
+            recover: async () => {},
+            stopExecutions: async () => {},
+            report,
+          });
+        let role, reviewer, checkerSource;
+        let daemon = await start(true, false);
+        let worker;
+        let restoreEvidenceRead;
+        try {
+          await writeFile(
+            join(home, "adapters.json"),
+            JSON.stringify({
+              version: 1,
+              adapters: [
+                {
+                  id: "fixture",
+                  name: "Fixture",
+                  command: process.execPath,
+                  args: [
+                    fileURLToPath(new URL("./agent.mjs", import.meta.url)),
+                    boundary === "cancelling"
+                      ? "runtime-raise"
+                      : cancelling
+                        ? `runtime-${boundary}`
+                        : "runtime-disconnect",
+                    join(home, "crash-agent-state"),
+                    join(home, "crash-agent-trace"),
+                  ],
+                  startDir: home,
+                },
+              ],
+            }),
+          );
+          const issue = (squadIds, methods) =>
+            daemon.grants.issue({
+              actor: "Assistant",
+              principalId: "crash-fixture",
+              squadIds,
+              methods,
+              expiresAt: Date.now() + 120_000,
+            }).token;
+          const created = await rpc(
+            daemon.addresses.ipc,
+            issue([], ["squad.create"]),
+            "squad.create",
+            {
+              name: "Crash",
+              description: "",
+            },
+          );
+          assert.ok(created.result, JSON.stringify(created));
+          const {
+            generation,
+            value: { id: squadId },
+          } = created.result;
+          const methods = [
+            "role.put",
+            "checker.put",
+            "policy.put",
+            "task.create",
+            "task.get",
+            "task.stage.submission.list",
+            "runtime.attention",
+            "execution.list",
+            "execution.get",
+            "task.activate",
+            "task.resolveAndon",
+          ];
+          let token = issue([squadId], methods);
+          const invoke = async (method, params) => {
+            const signal = AbortSignal.timeout(10_000);
+            for (;;) {
+              const reply = await rpc(daemon.addresses.ipc, token, method, {
+                squadId,
+                ...params,
+              });
+              if (
+                (method.endsWith(".list") ||
+                  method.endsWith(".get") ||
+                  method === "runtime.attention") &&
+                reply.error?.data?.code === "UNAVAILABLE"
+              ) {
+                await delay(25, undefined, { signal });
+                continue;
+              }
+              assert.ok(reply.result, JSON.stringify(reply));
+              return reply.result;
+            }
+          };
+          role = await roleSource(
+            factories.createClient(stateDir).localContent.private,
+            "dev",
+          );
+          await invoke("role.put", {
+            generation,
+            id: "dev",
+            source: role,
+            expectedRef: null,
+          });
+          let gates = [];
+          if (lateProof || rejection)
+            gates.push({ kind: "review", reviewer: "user" });
+          if (rejection) {
+            reviewer = await roleSource(
+              factories.createClient(stateDir).localContent.private,
+              "qa",
+            );
+            await invoke("role.put", {
+              generation,
+              id: "qa",
+              source: reviewer,
+              expectedRef: null,
+            });
+            gates.push({ kind: "review", reviewer: "qa" });
+          }
+          if (checking) {
+            checkerSource = await sourceTree(
+              factories.createClient(stateDir).localContent.private,
+              "/crash-checker",
+              checkerFiles(await wabtFactory(), "crash-checker", "pass"),
+            );
+            const { value: checkerRef } = await invoke("checker.put", {
+              generation,
+              id: "crash-checker",
+              source: checkerSource,
+              expectedRef: null,
+            });
+            gates = [{ kind: "check", checkerRef, params: {} }];
+          }
+          await invoke("policy.put", {
+            expectedVersion: 0,
+            concurrency: runtimeLate ? 2 : 1,
+            defaultBinding: {
+              adapter: "fixture",
+              model: "model-a",
+              options: {},
+            },
+            roleBindings: {},
+          });
+          const taskId = "interrupted";
+          await invoke("task.create", {
+            generation,
+            identity: { kind: "specified", taskId },
+            title: taskId,
+            description: "",
+            priority: "normal",
+            workspace: "",
+            activate: true,
+            plan: {
+              kind: "inline",
+              stages: [
+                {
+                  stageId: "work",
+                  proposer: "dev",
+                  contract: { text: "Verify crash recovery", attachments: [] },
+                  gates,
+                },
+              ],
+            },
+          });
+          const independentWorkspace = join(home, "independent-workspace");
+          if (runtimeLate) await mkdir(independentWorkspace);
+          if (cancelling || lateProof)
+            await invoke("task.create", {
+              generation,
+              identity: { kind: "specified", taskId: "independent" },
+              title: "Independent",
+              description: "",
+              priority: "urgent",
+              workspace: runtimeLate ? independentWorkspace : "",
+              activate: false,
+              plan: {
+                kind: "inline",
+                stages: [
+                  {
+                    stageId: "work",
+                    proposer: "dev",
+                    contract: { text: "Verify released slot", attachments: [] },
+                    gates: [],
+                  },
+                ],
+              },
+            });
+          await daemon.stop();
+          daemon = undefined;
+
+          const until = async (label, observe, match) => {
+            const end = Date.now() + 35_000;
+            for (;;) {
+              const value = await observe();
+              if (match(value)) return value;
+              assert.ok(Date.now() < end, `${label}: ${JSON.stringify(value)}`);
+              await delay(50);
+            }
+          };
+          if (runtimeLate) {
+            let withheldPath;
+            const original = fs.promises.lstat;
+            const spy = mock.method(
+              fs.promises,
+              "lstat",
+              async function (path, ...args) {
+                if (
+                  String(path).startsWith(
+                    join(home, "run", "launches") + sep,
+                  ) &&
+                  String(path).endsWith(".empty")
+                ) {
+                  withheldPath ??= path;
+                  if (path === withheldPath)
+                    throw Object.assign(
+                      new Error("Fixture withheld evidence"),
+                      { code: "ENOENT" },
+                    );
+                }
+                return original.call(this, path, ...args);
+              },
+            );
+            restoreEvidenceRead = () => {
+              spy.mock.restore();
+              syncBuiltinESMExports();
+              restoreEvidenceRead = undefined;
+            };
+            syncBuiltinESMExports();
+            daemon = await start(false, true);
+            token = issue([squadId], methods);
+            const attention = async () =>
+              (
+                await invoke("runtime.attention", { scope: [], page: all })
+              ).items.filter(({ kind }) => kind === "andon");
+            const list = async () =>
+              (
+                await invoke("execution.list", {
+                  scope: [],
+                  filter: [],
+                  page: all,
+                })
+              ).items;
+            const findLight = (items) =>
+              items.find(
+                (item) => item.kind === "andon" && item.taskId === taskId,
+              );
+            const light = findLight(
+              await until("running task's Andon", attention, findLight),
+            );
+            assert.deepEqual(
+              light.executionIds,
+              (await list()).map(({ id }) => id),
+            );
+            const [executionId] = light.executionIds;
+            const resolution = {
+              generation,
+              taskId,
+              expectedAndonRev: light.andonRev,
+              reason: "isolated and verified",
+            };
+            assert.equal(
+              (
+                await rpc(daemon.addresses.ipc, token, "task.resolveAndon", {
+                  squadId,
+                  ...resolution,
+                })
+              ).error?.data?.code,
+              "BUSY",
+            );
+            await invoke("task.activate", {
+              generation,
+              taskId: "independent",
+              plan: { kind: "none" },
+            });
+            await until("independent task during quarantine", list, (items) =>
+              items.some(
+                ({ taskId, status }) =>
+                  taskId === "independent" && status === "finished",
+              ),
+            );
+            assert.equal(
+              (await invoke("execution.get", { executionId })).status,
+              "cancelling",
+            );
+            restoreEvidenceRead();
+            const db = new DatabaseSync(join(home, "runtime.sqlite"), {
+              readOnly: true,
+            });
+            try {
+              const { launch } = JSON.parse(
+                db
+                  .prepare(
+                    "SELECT value FROM executions WHERE key=? ORDER BY version DESC LIMIT 1",
+                  )
+                  .get(executionId).value,
+              );
+              assert.equal(
+                await readTreeEvidence(
+                  {
+                    directory: join(home, "run", "launches"),
+                    id: launch.monitorId,
+                  },
+                  launch.identity,
+                ),
+                "empty",
+                "fixture only withholds genuine native evidence",
+              );
+            } finally {
+              db.close();
+            }
+            const prior = await until(
+              "running execution's late proof",
+              () => invoke("execution.get", { executionId }),
+              ({ status }) => status === "finished",
+            );
+            assert.deepEqual(prior.result, { kind: "completed" });
+            assert.deepEqual(await attention(), [light]);
+            assert.equal(
+              (
+                await invoke("task.stage.submission.list", {
+                  taskId,
+                  stageId: "work",
+                  page: all,
+                })
+              ).value.items.length,
+              1,
+            );
+            await invoke("task.resolveAndon", resolution);
+            assert.deepEqual(await attention(), []);
+            return;
+          }
+
+          worker = fork(
+            fileURLToPath(new URL("./runner-crash-child.mjs", import.meta.url)),
+            [home, squadId, boundary],
+            { execArgv: [], stdio: ["ignore", "pipe", "inherit", "ipc"] },
+          );
+          const exited = once(worker, "exit");
+          const lines = createInterface({ input: worker.stdout });
+          const trigger = cancelling
+            ? (async () => {
+                const signal = AbortSignal.timeout(35_000);
+                const [{ socketPath, token }] = await once(worker, "message", {
+                  signal,
+                });
+                for (;;) {
+                  const trace = await readFile(
+                    join(home, "crash-agent-trace"),
+                    "utf8",
+                  ).catch((error) => {
+                    if (error.code !== "ENOENT") throw error;
+                    return "";
+                  });
+                  if (trace.includes('["awaiting-cancel"]')) break;
+                  await delay(25, undefined, { signal });
+                }
+                if (!rejection)
+                  return rpc(socketPath, token, "task.deactivate", {
+                    squadId,
+                    generation,
+                    taskId,
+                    reason: "expected cancellation",
+                  });
+                else {
+                  const {
+                    result: {
+                      value: [stage],
+                    },
+                  } = await rpc(socketPath, token, "task.stage.list", {
+                    squadId,
+                    taskId,
+                  });
+                  const user = stage.gates.find(
+                    ({ spec }) => spec.reviewer === "user",
+                  );
+                  return rpc(
+                    socketPath,
+                    token,
+                    "task.stage.submission.review",
+                    {
+                      squadId,
+                      generation,
+                      taskId,
+                      stageId: "work",
+                      submissionId: stage.currentSubmissionId,
+                      gateId: user.gateId,
+                      reviewAs: {
+                        kind: "user",
+                        confirmation: "confirmed fixture",
+                      },
+                      decision: {
+                        kind: "reject",
+                        reason: "expected cancellation",
+                      },
+                    },
+                  );
+                }
+              })()
+            : undefined;
+          try {
+            const reached = await Promise.race([
+              once(lines, "line", { signal: AbortSignal.timeout(45_000) }),
+              exited.then(([code, signal]) =>
+                assert.fail(
+                  `Daemon exited before ${boundary}: ${code}/${signal}`,
+                ),
+              ),
+              ...(trigger
+                ? [
+                    trigger.then((reply) =>
+                      assert.fail(
+                        `Expected crash before cancellation response: ${JSON.stringify(reply)}`,
+                      ),
+                    ),
+                  ]
+                : []),
+            ]);
+            assert.deepEqual(reached, [boundary]);
+            if (lateProof) {
+              const db = new DatabaseSync(join(home, "runtime.sqlite"), {
+                readOnly: true,
+              });
+              try {
+                const { launch } = JSON.parse(
+                  db
+                    .prepare(
+                      "SELECT value FROM executions WHERE scope=? ORDER BY version DESC LIMIT 1",
+                    )
+                    .get(squadId).value,
+                );
+                assert.equal(
+                  await readTreeEvidence(
+                    {
+                      directory: join(home, "run", "launches"),
+                      id: launch.monitorId,
+                    },
+                    launch.identity,
+                  ),
+                  "unknown",
+                );
+              } finally {
+                db.close();
+              }
+            }
+          } finally {
+            lines.close();
+            worker.kill("SIGKILL");
+            await exited;
+            await trigger?.catch(() => {});
+            worker = undefined;
+          }
+
+          const db = new DatabaseSync(join(home, "runtime.sqlite"), {
+            readOnly: true,
+          });
+          let prior;
+          try {
+            const entries = db
+              .prepare(
+                "SELECT value FROM executions WHERE scope=? AND json_extract(value, '$.kind')=? ORDER BY IIF(json_extract(value, '$.status')='cancelling', 1, 0) DESC, version DESC",
+              )
+              .all(squadId, checking ? "check" : "worker");
+            prior = JSON.parse(entries[0].value);
+            assert.ok(
+              rejection ||
+                entries.every(({ value }) => JSON.parse(value).id === prior.id),
+            );
+          } finally {
+            db.close();
+          }
+          let proof;
+          let proofPath;
+          if (boundary.endsWith("claim")) assert.equal(prior.launch, undefined);
+          else {
+            const { identity, monitorId } = prior.launch;
+            const deadline = AbortSignal.timeout(15_000);
+            const location = {
+              directory: join(home, "run", "launches"),
+              id: monitorId,
+            };
+            while ((await readTreeEvidence(location, identity)) !== "empty")
+              await delay(25, undefined, { signal: deadline });
+            if (lateProof) {
+              proofPath = join(location.directory, `${monitorId}.empty`);
+              proof = await readFile(proofPath);
+              await writeFile(proofPath, `v1 ${monitorId} 1 1\n`);
+            }
+          }
+          if (boundary === "identity")
+            await assert.rejects(access(join(home, "crash-agent-trace")), {
+              code: "ENOENT",
+            });
+
+          daemon = await start(false, true);
+          token = issue([squadId], methods);
+          const rows = (
+            await invoke("execution.list", { scope: [], filter: [], page: all })
+          ).items;
+          if (cancelling || lateProof) {
+            const readExecution = () =>
+              invoke("execution.get", { executionId: prior.id });
+            const attention = async () =>
+              (
+                await invoke("runtime.attention", { scope: [], page: all })
+              ).items.filter(({ kind }) => kind === "andon");
+            const activate = {
+              generation,
+              taskId: "independent",
+              plan: { kind: "none" },
+            };
+            if (lateProof) {
+              assert.equal((await readExecution()).status, "cancelling");
+              const [light] = await attention();
+              assert.deepEqual(light?.executionIds, [prior.id]);
+              assert.equal(
+                (
+                  await rpc(daemon.addresses.ipc, token, "task.activate", {
+                    squadId,
+                    ...activate,
+                  })
+                ).error?.data?.code,
+                "BUSY",
+              );
+              await daemon.stop();
+              daemon = await start(false, true);
+              token = issue([squadId], methods);
+              assert.equal((await readExecution()).status, "cancelling");
+              assert.deepEqual(await attention(), [light]);
+              await writeFile(proofPath, proof);
+              await until(
+                "inherited execution's late proof",
+                readExecution,
+                ({ status }) => status === "finished",
+              );
+              assert.deepEqual((await readExecution()).result, {
+                kind: "completed",
+              });
+              assert.deepEqual(await attention(), [light]);
+              const submissions = await invoke("task.stage.submission.list", {
+                taskId,
+                stageId: "work",
+                page: all,
+              });
+              assert.equal(submissions.value.items.length, 1);
+              await invoke("task.resolveAndon", {
+                generation,
+                taskId,
+                expectedAndonRev: light.andonRev,
+                reason: "isolated and verified",
+              });
+            } else {
+              assert.equal((await readExecution()).status, "finished");
+              assert.deepEqual((await readExecution()).result, {
+                kind: "cancelled",
+              });
+            }
+            await invoke("task.activate", activate);
+            await until(
+              "independent task reusing the slot",
+              () =>
+                invoke("execution.list", {
+                  scope: [],
+                  filter: [],
+                  page: all,
+                }),
+              ({ items }) => {
+                const independent = items.filter(
+                  ({ taskId }) => taskId === "independent",
+                );
+                assert.ok(independent.length <= 1);
+                return independent[0]?.status === "finished";
+              },
+            );
+            assert.deepEqual(await attention(), []);
+            return;
+          }
+          assert.equal(rows.length, checking ? 2 : 1);
+          assert.equal(
+            rows.find(({ id }) => id === prior.id)?.status,
+            "finished",
+          );
+          const submissions = (
+            await invoke("task.stage.submission.list", {
+              taskId,
+              stageId: "work",
+              page: all,
+            })
+          ).value.items;
+          const attention = (
+            await invoke("runtime.attention", { scope: [], page: all })
+          ).items;
+          if (boundary === "published") {
+            assert.equal(submissions.length, 1);
+            assert.equal(submissions[0].status, "approved");
+            assert.deepEqual(
+              (await invoke("execution.get", { executionId: prior.id })).result,
+              { kind: "completed" },
+            );
+            assert.deepEqual(attention, []);
+          } else {
+            if (checking) {
+              assert.equal(submissions.length, 1);
+              assert.deepEqual(submissions[0].reviews, []);
+              assert.equal(
+                rows.find(({ kind }) => kind === "worker")?.status,
+                "finished",
+              );
+            } else assert.deepEqual(submissions, []);
+            assert.equal(attention.length, 1);
+            assert.equal(attention[0].kind, "andon");
+            assert.deepEqual(attention[0].executionIds, [prior.id]);
+            if (boundary === "cancelling")
+              assert.equal(attention[0].andonRev, prior.andonRev);
+          }
+        } finally {
+          restoreEvidenceRead?.();
+          if (worker) worker.kill("SIGKILL");
+          await daemon?.stop();
+        }
+      });
+    },
+  );
+
+for (const [mode, diagnostic, expectedCalls] of [
+  [null, "BINDING_MISSING"],
+  ["missing-role", "ROLE_INVALID", []],
+  ["missing-skill", "ROLE_INVALID", []],
+  ["append-absent", "APPEND_REQUIRED", ["initialize"]],
+  ["http", "APPEND_REQUIRED", ["initialize"]],
+  ["auth", "AUTH_REQUIRED", ["initialize", "auth/status"]],
+  ["runtime-fixed", "MODEL_UNVERIFIED", ["initialize", "session/new"]],
+  ["bad-workspace", "CWD", []],
+  ["bad-start-dir", "CWD", []],
+  ["startup-exit", "DISCONNECTED", []],
+  [
+    "runtime-text-only",
+    "EXECUTION_RECEIPT_MISSING",
+    ["initialize", "session/new", "session/prompt"],
+  ],
+  [
+    "runtime-note-only",
+    "EXECUTION_RECEIPT_MISSING",
+    ["initialize", "session/new", "session/prompt", "note-saved"],
+  ],
+  ["runtime-disconnect", null],
+  ["runtime-rework", null],
+  ["runtime-review-rework", null],
+])
+  test(
+    diagnostic
+      ? `Runner records ${diagnostic} for ${mode ?? "unbound configuration"}`
+      : mode === "runtime-rework"
+        ? "Runner automatically reworks a Checker rejection from the frozen delivery"
+        : mode === "runtime-review-rework"
+          ? "Runner automatically reworks role and user rejections from frozen deliveries"
+          : "Runner automatically stages, submits and reviews without replay after ACP disconnect",
+    async () => {
+      await fixture(async (home, stateDir) => {
+        const sources = new Set();
+        const trace = join(home, "agent-trace.jsonl");
+        const bound = mode !== null;
+        const rework = mode === "runtime-rework";
+        const control = join(home, "rework-control");
+        const skill = "skills/required/SKILL.md";
+        if (rework) await writeFile(control, "wait");
+        let failSkillRead = false;
+        let failedSkillReads = 0;
+        const host = {
+          ...factories,
+          createClient(stateDir) {
+            const client = factories.createClient(stateDir);
+            const route = client.localContent.private;
+            const download = route.downloadFile.bind(route);
+            route.downloadFile = async (input) => {
+              const file = await download(input);
+              if (
+                !failSkillRead ||
+                !input.target.path.endsWith(`/dev/${skill}`)
+              )
+                return file;
+              failedSkillReads++;
+              return { ...file, status: 404 };
+            };
+            return client;
+          },
+        };
+        const reviewRework = mode === "runtime-review-rework";
+        const expectedRuns = reviewRework ? 6 : rework ? 4 : 3;
+        if (bound)
+          await writeFile(
+            join(home, "adapters.json"),
+            JSON.stringify({
+              version: 1,
+              adapters: [
+                {
+                  id: "fixture",
+                  name: "Fixture",
+                  command: process.execPath,
+                  args:
+                    mode === "startup-exit"
+                      ? ["-e", "process.exit(17)"]
+                      : [
+                          fileURLToPath(
+                            new URL("./agent.mjs", import.meta.url),
+                          ),
+                          mode,
+                          join(home, "agent-state.json"),
+                          trace,
+                          ...(rework ? [control] : []),
+                        ],
+                  startDir:
+                    mode === "bad-start-dir" ? join(home, "missing") : home,
+                },
+              ],
+            }),
+          );
+        const start = (initialize) =>
+          startDaemon({
+            home,
+            publication: {
+              homeId,
+              initialize,
+              host,
+              core: { abiVersion, SilvermoonCore },
+              runner: true,
+              validatePolicy: () => true,
+              verifyWorkerEffects: async (execution, signal) =>
+                !signal.aborted &&
+                effectsVerified &&
+                execution.taskId === "unbound",
+              authorizeSource: (_call, source) =>
+                source.kind === "cid" && sources.has(source.cid),
+            },
+            admitWorker: () => true,
+            recover: async () => {},
+            stopExecutions: async () => {},
+            report,
+          });
+        let effectsVerified = false;
+        let daemon = await start(true);
+        try {
+          const issue = (squadIds) =>
+            daemon.grants.issue({
+              actor: "Assistant",
+              principalId: "runner-fixture",
+              squadIds,
+              methods: [
+                "squad.create",
+                "policy.put",
+                "role.put",
+                "bulletin.post",
+                "bulletin.remove",
+                "checker.put",
+                "task.create",
+                "task.deactivate",
+                "task.activate",
+                "task.resolveAndon",
+                "runtime.attention",
+                "runtime.subscribe",
+                "execution.get",
+                "execution.list",
+                "task.stage.submission.list",
+                "task.stage.submission.review",
+                "task.stage.list",
+              ],
+              expiresAt: Date.now() + 180_000,
+            }).token;
+          const created = await rpc(
+            daemon.addresses.ipc,
+            issue([]),
+            "squad.create",
+            { name: "Runner", description: "" },
+          );
+          assert.ok(created.result, JSON.stringify(created));
+          const {
+            generation,
+            value: { id: squadId },
+          } = created.result;
+          let token = issue([squadId]);
+          const taskId = "unbound";
+          const invoke = async (method, params) => {
+            const reply = await rpc(daemon.addresses.ipc, token, method, {
+              squadId,
+              ...params,
+            });
+            assert.ok(reply.result, JSON.stringify(reply));
+            return reply.result;
+          };
+          let checkerRef;
+          let roleRef;
+          let replacement;
+          let initialBulletin;
+          if (bound) {
+            for (const id of diagnostic ? ["dev"] : ["dev", "qa"]) {
+              if (mode === "missing-role") continue;
+              const role = await roleSource(
+                factories.createClient(stateDir).localContent.private,
+                id,
+                id,
+                mode === "missing-skill" ? skill : null,
+              );
+              sources.add(role.cid);
+              const { value } = await invoke("role.put", {
+                generation,
+                id,
+                source: role,
+                expectedRef: null,
+              });
+              if (id === "dev") roleRef = value;
+            }
+            if (rework) {
+              replacement = await roleSource(
+                factories.createClient(stateDir).localContent.private,
+                "dev",
+                "new developer prompt",
+              );
+              sources.add(replacement.cid);
+              initialBulletin = (
+                await invoke("bulletin.post", {
+                  generation,
+                  text: "initial bulletin",
+                })
+              ).value.bulletinId;
+            }
+            if (!diagnostic && !reviewRework) {
+              const source = await sourceTree(
+                factories.createClient(stateDir).localContent.private,
+                "/checkers/runner-accept",
+                checkerFiles(await wabtFactory(), "runner-accept", "pass", {
+                  rework,
+                }),
+              );
+              sources.add(source.cid);
+              ({ value: checkerRef } = await invoke("checker.put", {
+                generation,
+                id: "runner-accept",
+                source,
+                expectedRef: null,
+              }));
+            }
+            await invoke("policy.put", {
+              expectedVersion: 0,
+              concurrency: 1,
+              defaultBinding: {
+                adapter: "fixture",
+                model: "model-a",
+                options: {},
+              },
+              roleBindings: diagnostic
+                ? {}
+                : { qa: { adapter: "fixture", model: "model-b", options: {} } },
+            });
+            failSkillRead = mode === "missing-skill";
+          }
+          await invoke("task.create", {
+            generation,
+            identity: { kind: "specified", taskId },
+            title: "Work",
+            description: "",
+            priority: "normal",
+            workspace: mode === "bad-workspace" ? join(home, "missing") : "",
+            plan: {
+              kind: "inline",
+              stages: [
+                {
+                  stageId: "work",
+                  proposer: "dev",
+                  contract: { text: "A contract", attachments: [] },
+                  gates: diagnostic
+                    ? []
+                    : [
+                        ...(reviewRework
+                          ? []
+                          : [{ kind: "check", checkerRef, params: {} }]),
+                        ...(rework ? [] : [{ kind: "review", reviewer: "qa" }]),
+                        { kind: "review", reviewer: "user" },
+                      ],
+                },
+              ],
+            },
+            activate: false,
+          });
+          const dependent =
+            !diagnostic && !rework && !reviewRework ? "after-review" : null;
+          if (dependent)
+            await invoke("task.create", {
+              generation,
+              identity: { kind: "specified", taskId: dependent },
+              title: "Requires confirmed review",
+              description: "",
+              priority: "normal",
+              workspace: "",
+              plan: {
+                kind: "inline",
+                stages: [
+                  {
+                    stageId: "work",
+                    proposer: "dev",
+                    contract: {
+                      text: "Wait for prerequisite",
+                      attachments: [],
+                    },
+                    gates: [
+                      { kind: "dependency", taskId, statuses: ["completed"] },
+                    ],
+                  },
+                ],
+              },
+              activate: true,
+            });
+          const attention = () =>
+            invoke("runtime.attention", { scope: [], page: all });
+          assert.deepEqual((await attention()).items, []);
+          const stream = await channel(
+            daemon.addresses.ipc,
+            token,
+            "/events",
+            "text/event-stream",
+            "runtime.subscribe",
+            { squadId },
+          );
+          assert.equal(stream.statusCode, 200);
+          const events = versionEvents(stream);
+          const deadline = AbortSignal.timeout(
+            diagnostic ? (bound ? 45_000 : 20_000) : 120_000,
+          );
+          const expired = () =>
+            stream.destroy(new Error("Runner Andon timed out"));
+          deadline.addEventListener("abort", expired, { once: true });
+          let light;
+          const executions = () =>
+            invoke("execution.list", { scope: [], filter: [], page: all });
+          let terminal;
+          let userRejected = false;
+          try {
+            assert.equal((await events.next()).value.event, "bundle");
+            assert.equal((await events.next()).value.event, "runtime");
+            await invoke("task.activate", {
+              generation,
+              taskId,
+              plan: { kind: "none" },
+            });
+            let replacementRef;
+            if (rework) {
+              for (;;) {
+                const calls = await readFile(trace, "utf8").catch((error) => {
+                  if (error.code !== "ENOENT") throw error;
+                  return "";
+                });
+                if (calls.includes('["session/prompt",')) break;
+                await delay(25, undefined, { signal: deadline });
+              }
+              replacementRef = (
+                await invoke("role.put", {
+                  generation,
+                  id: "dev",
+                  source: replacement,
+                  expectedRef: roleRef,
+                })
+              ).value;
+              await invoke("bulletin.remove", {
+                generation,
+                bulletinId: initialBulletin,
+              });
+              await invoke("bulletin.post", {
+                generation,
+                text: "replacement bulletin",
+              });
+              await writeFile(control, "go");
+            }
+            for await (const event of events) {
+              if (event.event !== "runtime") continue;
+              light = (await attention()).items.find(
+                ({ kind }) => kind === "andon",
+              );
+              if (light) break;
+              if (!diagnostic) {
+                const { items } = await executions();
+                if (
+                  reviewRework &&
+                  !userRejected &&
+                  items.length === 4 &&
+                  items.every(({ status }) => status === "finished")
+                ) {
+                  const {
+                    value: [stage],
+                  } = await invoke("task.stage.list", { taskId });
+                  const gate = stage.gates.find(
+                    ({ spec }) => spec.reviewer === "user",
+                  );
+                  assert.equal(gate.status, "ready");
+                  await invoke("task.stage.submission.review", {
+                    generation,
+                    taskId,
+                    stageId: "work",
+                    submissionId: stage.currentSubmissionId,
+                    gateId: gate.gateId,
+                    reviewAs: {
+                      kind: "user",
+                      confirmation: "confirmed revision request",
+                    },
+                    decision: {
+                      kind: "reject",
+                      reason: "user requested revision",
+                    },
+                  });
+                  userRejected = true;
+                }
+                if (
+                  items.length >= expectedRuns &&
+                  items.every(({ status }) => status === "finished")
+                ) {
+                  terminal = items;
+                  break;
+                }
+              }
+            }
+            if (!diagnostic) {
+              assert.equal(
+                light,
+                undefined,
+                `${JSON.stringify(light)}\n${await readFile(trace, "utf8")}`,
+              );
+              assert.equal(terminal?.length, expectedRuns);
+              assert.ok(terminal.every((run) => run.taskId === taskId));
+              const workerRuns = terminal.filter(
+                ({ kind }) => kind === "worker",
+              );
+              assert.equal(workerRuns.length, reviewRework ? 6 : 2);
+              for (const { id } of workerRuns)
+                assert.deepEqual(
+                  (await invoke("execution.get", { executionId: id })).result,
+                  { kind: "completed" },
+                );
+              const submissions = await invoke("task.stage.submission.list", {
+                taskId,
+                stageId: "work",
+                page: all,
+              });
+              assert.equal(
+                submissions.value.items.length,
+                reviewRework ? 3 : rework ? 2 : 1,
+              );
+              const {
+                value: [stage],
+              } = await invoke("task.stage.list", { taskId });
+              assert.equal(stage.consensusRev, null);
+              const user = stage.gates.find(
+                ({ spec }) => spec.reviewer === "user",
+              );
+              assert.equal(user.status, "ready");
+              assert.equal(
+                stage.gates.filter(({ status }) => status === "satisfied")
+                  .length,
+                reviewRework || rework ? 1 : 2,
+              );
+              if (reviewRework) {
+                assert.equal(userRejected, true);
+                const ordered = [...submissions.value.items].sort(
+                  (a, b) => a.submissionId - b.submissionId,
+                );
+                assert.deepEqual(
+                  ordered.map(({ status }) => status),
+                  ["rejected", "rejected", "pending"],
+                );
+                assert.deepEqual(
+                  ordered.map(
+                    ({ previousSubmissionId }) => previousSubmissionId,
+                  ),
+                  [null, ordered[0].submissionId, ordered[1].submissionId],
+                );
+              }
+              if (rework) {
+                const rejected = submissions.value.items.find(
+                  ({ status }) => status === "rejected",
+                );
+                const revised = submissions.value.items.find(
+                  ({ submissionId }) =>
+                    submissionId === stage.currentSubmissionId,
+                );
+                assert.deepEqual(
+                  rejected.reviews.map(({ outcome }) => outcome),
+                  ["fail"],
+                );
+                assert.equal(
+                  revised.previousSubmissionId,
+                  rejected.submissionId,
+                );
+              }
+              const calls = (await readFile(trace, "utf8"))
+                .trim()
+                .split("\n")
+                .map((line) => JSON.parse(line));
+              if (rework) {
+                const prompts = calls
+                  .filter(([method]) => method === "session/prompt")
+                  .map(([, payload]) => JSON.parse(payload));
+                assert.deepEqual(
+                  prompts.map(({ bulletins }) =>
+                    bulletins.map(({ text }) => text),
+                  ),
+                  [["initial bulletin"], ["replacement bulletin"]],
+                );
+                const setup = calls.filter(([method]) =>
+                  ["session/new", "session/load"].includes(method),
+                );
+                assert.match(setup[0][2], /dev/);
+                assert.match(setup[1][2], /new developer prompt/);
+                const db = new DatabaseSync(join(home, "runtime.sqlite"), {
+                  readOnly: true,
+                });
+                try {
+                  const roleCid = (id) =>
+                    JSON.parse(
+                      db
+                        .prepare(
+                          "SELECT value FROM executions WHERE key=? ORDER BY version DESC LIMIT 1",
+                        )
+                        .get(id).value,
+                    ).roleCid;
+                  assert.deepEqual(
+                    prompts
+                      .slice(0, 2)
+                      .map(({ executionId }) => roleCid(executionId)),
+                    [
+                      roleRef.split(".").at(-1),
+                      replacementRef.split(".").at(-1),
+                    ],
+                  );
+                } finally {
+                  db.close();
+                }
+              }
+              assert.deepEqual(
+                calls
+                  .filter(([method]) =>
+                    ["session/new", "session/load"].includes(method),
+                  )
+                  .map(([method]) => method),
+                reviewRework
+                  ? Array(6).fill("session/new")
+                  : rework
+                    ? ["session/new", "session/load"]
+                    : ["session/new", "session/new"],
+              );
+              assert.deepEqual(
+                calls.filter(([method]) => method === "committed"),
+                reviewRework
+                  ? Array.from({ length: 6 }, (_, index) => [
+                      "committed",
+                      index % 2 === 0 ? "proposal" : "review",
+                    ])
+                  : [
+                      ["committed", "proposal"],
+                      ...(rework ? [["committed", "proposal"]] : []),
+                      ...(rework ? [] : [["committed", "review"]]),
+                    ],
+              );
+              const assistant = await mcp(
+                daemon.addresses.mcp,
+                "assistant",
+                token,
+              );
+              const reviewed = await assistant("tools/call", {
+                name: "task.stage.submission.review",
+                arguments: {
+                  squadId,
+                  generation,
+                  taskId,
+                  stageId: "work",
+                  submissionId: stage.currentSubmissionId,
+                  gateId: user.gateId,
+                  reviewAs: { kind: "user", confirmation: "confirmed fixture" },
+                  decision: { kind: "approve", comment: "confirmed" },
+                },
+              });
+              assert.ok(
+                reviewed.result?.structuredContent?.value.consensusRev,
+                JSON.stringify(reviewed),
+              );
+              if (dependent) {
+                const wait = AbortSignal.timeout(35_000);
+                for (;;) {
+                  const { items } = await executions();
+                  const after = items.filter((run) => run.taskId === dependent);
+                  assert.ok(after.length <= 1);
+                  if (after[0]?.status === "finished") {
+                    assert.deepEqual(
+                      (
+                        await invoke("execution.get", {
+                          executionId: after[0].id,
+                        })
+                      ).result,
+                      { kind: "completed" },
+                    );
+                    terminal = items;
+                    break;
+                  }
+                  await delay(50, undefined, { signal: wait });
+                }
+              }
+              assert.deepEqual(
+                calls.filter(
+                  ([method]) => method === "session/set_config_option",
+                ),
+                Array.from(
+                  { length: reviewRework ? 3 : rework ? 0 : 1 },
+                  () => [
+                    "session/set_config_option",
+                    "vendor-model",
+                    "model-b",
+                    null,
+                  ],
+                ),
+              );
+              await daemon.stop();
+              daemon = await start(false);
+              token = issue([squadId]);
+              assert.deepEqual((await executions()).items, terminal);
+              assert.deepEqual((await attention()).items, []);
+              return;
+            }
+          } finally {
+            deadline.removeEventListener("abort", expired);
+            stream.destroy();
+            await events.return();
+          }
+          assert.equal(light?.kind, "andon");
+          assert.equal(light.taskId, taskId);
+          assert.equal(light.executionIds.length, 1);
+          const [executionId] = light.executionIds;
+          const failed = await invoke("execution.get", { executionId });
+          assert.equal(failed.status, "finished");
+          assert.deepEqual(failed.result, {
+            kind: "error",
+            code: diagnostic,
+          });
+          if (mode === "missing-skill") assert.equal(failedSkillReads, 1);
+          if (bound) {
+            if (expectedCalls.length) {
+              const calls = (await readFile(trace, "utf8"))
+                .trim()
+                .split("\n")
+                .map((line) => JSON.parse(line)[0]);
+              assert.deepEqual(calls, expectedCalls);
+            } else {
+              await assert.rejects(access(trace), { code: "ENOENT" });
+            }
+            const submissions = await invoke("task.stage.submission.list", {
+              taskId,
+              stageId: "work",
+              page: all,
+            });
+            assert.deepEqual(submissions.value.items, []);
+          }
+          await invoke("task.deactivate", {
+            generation,
+            taskId,
+            reason: "fixture",
+          });
+          await invoke("task.activate", {
+            generation,
+            taskId,
+            plan: { kind: "none" },
+          });
+          const [remaining] = (await attention()).items;
+          assert.equal(remaining.andonRev, light.andonRev);
+          assert.deepEqual(remaining.executionIds, [executionId]);
+          await daemon.stop();
+          daemon = await start(false);
+          token = issue([squadId]);
+          const [restored] = (await attention()).items;
+          assert.deepEqual(restored, remaining);
+          assert.deepEqual(
+            await invoke("execution.get", { executionId }),
+            failed,
+          );
+          if (mode === "runtime-text-only") {
+            const params = {
+              squadId,
+              generation,
+              taskId,
+              expectedAndonRev: restored.andonRev,
+              reason: "a reason is not evidence",
+            };
+            const blocked = await rpc(
+              daemon.addresses.ipc,
+              token,
+              "task.resolveAndon",
+              params,
+            );
+            assert.equal(blocked.error.data.code, "BUSY");
+            effectsVerified = true;
+            assert.deepEqual((await attention()).items, [restored]);
+            const config = JSON.parse(
+              await readFile(join(home, "adapters.json"), "utf8"),
+            );
+            config.adapters[0].args[1] = "runtime-disconnect";
+            await writeFile(
+              join(home, "adapters.json"),
+              JSON.stringify(config),
+            );
+            const resumed = await rpc(
+              daemon.addresses.ipc,
+              token,
+              "task.resolveAndon",
+              params,
+            );
+            assert.ok(resumed.result, JSON.stringify(resumed));
+            assert.deepEqual((await attention()).items, []);
+          }
+        } finally {
+          await daemon.stop();
+        }
+      });
+    },
+  );
+
+test(
+  "Runner signs frozen Checker decisions once but stops on Checker faults",
+  { timeout: 180_000 },
+  async () => {
+    await fixture(async (home, stateDir) => {
+      const sources = new Set();
+      const start = (initialize) =>
+        startDaemon({
+          home,
+          publication: {
+            homeId,
+            initialize,
+            host: factories,
+            core: { abiVersion, SilvermoonCore },
+            runner: !initialize,
+            validatePolicy: () => true,
+            authorizeSource: (_call, source) =>
+              source.kind === "cid" && sources.has(source.cid),
+          },
+          admitWorker: () => true,
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        });
+      let daemon = await start(true);
+      try {
+        const {
+          value: { id: squadId },
+          generation,
+        } = (
+          await rpc(
+            daemon.addresses.ipc,
+            daemon.grants.issue({
+              actor: "Assistant",
+              principalId: "checker-fixture",
+              squadIds: [],
+              methods: ["squad.create"],
+              expiresAt: Date.now() + 60_000,
+            }).token,
+            "squad.create",
+            { name: "Checks", description: "" },
+          )
+        ).result;
+        const issue = () =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "checker-fixture",
+            squadIds: [squadId],
+            methods: [
+              "role.put",
+              "checker.put",
+              "policy.put",
+              "task.create",
+              "task.stage.list",
+              "task.stage.submission.get",
+              "runtime.attention",
+              "runtime.subscribe",
+              "execution.get",
+              "execution.list",
+            ],
+            expiresAt: Date.now() + 60_000,
+          }).token;
+        let token = issue();
+        const invoke = async (method, params, observationDeadline) => {
+          for (;;) {
+            const reply = await rpc(daemon.addresses.ipc, token, method, {
+              squadId,
+              ...params,
+            });
+            // An observation can race the private root CAS and its journal commit.
+            if (
+              observationDeadline &&
+              (method === "task.stage.list" ||
+                method === "task.stage.submission.get") &&
+              reply.error?.data?.code === "UNAVAILABLE" &&
+              !observationDeadline.aborted
+            ) {
+              await delay(25);
+              continue;
+            }
+            assert.ok(reply.result, JSON.stringify(reply));
+            return reply.result;
+          }
+        };
+        const host = factories.createClient(stateDir).localContent.private;
+        const source = async (path, files) => {
+          const fixed = await sourceTree(host, path, files);
+          sources.add(fixed.cid);
+          return fixed;
+        };
+        const role = await roleSource(host, "dev");
+        sources.add(role.cid);
+        await invoke("role.put", {
+          generation,
+          id: "dev",
+          source: role,
+          expectedRef: null,
+        });
+        const artifact = await source("/checker-delivery", [
+          ["result.md", "delivery\n"],
+        ]);
+        await invoke("policy.put", {
+          expectedVersion: 0,
+          concurrency: 2,
+          defaultBinding: { adapter: "fixture", model: "fixture", options: {} },
+          roleBindings: {},
+        });
+        const wabt = await wabtFactory();
+        const submissionIds = new Map();
+        const faults = new Map([
+          ["trap", "CHECK_TRAP"],
+          ["timeout", "TIMEOUT"],
+          ["output", "CHECK_OUTPUT"],
+          ["digest", "BINDING_MISMATCH"],
+        ]);
+        for (const taskId of ["pass", "fail", ...faults.keys()]) {
+          const checker = await source(
+            `/checker-fixtures/${taskId}`,
+            checkerFiles(wabt, taskId, taskId === "fail" ? "fail" : "pass", {
+              fault: faults.has(taskId) ? taskId : undefined,
+            }),
+          );
+          const { value: checkerRef } = await invoke("checker.put", {
+            generation,
+            id: taskId,
+            source: checker,
+            expectedRef: null,
+          });
+          const stageId = "work";
+          await invoke("task.create", {
+            generation,
+            identity: { kind: "specified", taskId },
+            title: taskId,
+            description: "",
+            priority: "normal",
+            workspace: "",
+            activate: true,
+            plan: {
+              kind: "inline",
+              stages: [
+                {
+                  stageId,
+                  proposer: "dev",
+                  contract: { text: "Check frozen delivery", attachments: [] },
+                  gates: [{ kind: "check", checkerRef, params: {} }],
+                },
+              ],
+            },
+          });
+          const { core } = await fixedCore(host, squadId);
+          const { rev: expectedTaskRev } = await core.query({
+            type: "task.get",
+            taskId,
+          });
+          const id = uuidV7();
+          const dispatchId = uuidV7();
+          const execution = {
+            id,
+            dispatchId,
+            generation,
+            taskId,
+            stageId,
+            role: "dev",
+            kind: "worker",
+            status: "running",
+            startedAt: Date.now(),
+            finishedAt: null,
+            result: { kind: "pending" },
+            diagnostics: [],
+          };
+          await daemon.recordExecution(squadId, execution);
+          const worker = daemon.grants.issue({
+            actor: "Worker",
+            principalId: "checker-fixture-dev",
+            squadIds: [squadId],
+            methods: ["task.stage.submission.propose"],
+            expiresAt: Date.now() + 60_000,
+            dispatch: {
+              squadId,
+              generation,
+              taskId,
+              stageId,
+              role: "dev",
+              executionId: id,
+              dispatchId,
+              runtimeId: daemon.addresses.bootId,
+              expectedTaskRev,
+              active: true,
+              assignment: { kind: "proposal" },
+              createdBacklogIds: new Set(),
+            },
+          }).token;
+          const proposed = await rpc(
+            daemon.addresses.ipc,
+            worker,
+            "task.stage.submission.propose",
+            {
+              squadId,
+              generation,
+              expectedTaskRev,
+              source: artifact,
+              summary: taskId,
+            },
+          );
+          assert.ok(proposed.result, JSON.stringify(proposed));
+          submissionIds.set(taskId, proposed.result.value.submissionId);
+          await daemon.recordExecution(squadId, {
+            ...execution,
+            status: "finished",
+            finishedAt: Date.now(),
+            result: { kind: "completed" },
+          });
+        }
+        await daemon.stop();
+        daemon = await start(false);
+        token = issue();
+        const stream = await channel(
+          daemon.addresses.ipc,
+          token,
+          "/events",
+          "text/event-stream",
+          "runtime.subscribe",
+          { squadId },
+        );
+        const submission = async (taskId, observationDeadline) =>
+          (
+            await invoke(
+              "task.stage.submission.get",
+              {
+                taskId,
+                stageId: "work",
+                submissionId: submissionIds.get(taskId),
+              },
+              observationDeadline,
+            )
+          ).value;
+        const events = versionEvents(stream);
+        let last = {};
+        const deadline = AbortSignal.timeout(45_000);
+        const expired = () =>
+          stream.destroy(
+            new Error(`Checker Runner timed out: ${JSON.stringify(last)}`),
+          );
+        deadline.addEventListener("abort", expired, { once: true });
+        let outcomes;
+        try {
+          for await (const event of events) {
+            if (event.event !== "runtime" && event.event !== "bundle") continue;
+            const { items } = await invoke("runtime.attention", {
+              scope: [],
+              page: all,
+            });
+            const lights = items.filter(
+              ({ kind, taskId }) => kind === "andon" && faults.has(taskId),
+            );
+            const {
+              value: [passed],
+            } = await invoke("task.stage.list", { taskId: "pass" }, deadline);
+            const rejected = await submission("fail", deadline);
+            last = { items, passed, rejected };
+            if (
+              lights.length !== faults.size ||
+              passed.consensusRev === null ||
+              rejected.status !== "rejected"
+            )
+              continue;
+            assert.equal(passed.gates[0].status, "satisfied");
+            assert.deepEqual(
+              rejected.reviews.map(({ outcome }) => outcome),
+              ["fail"],
+            );
+            const retryFault = items.find(
+              ({ kind, taskId }) => kind === "andon" && taskId === "fail",
+            );
+            if (retryFault) {
+              const retry = await invoke("execution.get", {
+                executionId: retryFault.executionIds[0],
+              });
+              assert.equal(retry.kind, "worker");
+              assert.deepEqual(retry.result, {
+                kind: "error",
+                code: "ADAPTER_MISSING",
+              });
+            }
+            for (const light of lights) {
+              const { taskId, executionIds } = light;
+              const {
+                value: [stage],
+              } = await invoke("task.stage.list", { taskId }, deadline);
+              assert.equal(stage.gates[0].status, "ready");
+              assert.deepEqual(
+                (await submission(taskId, deadline)).reviews,
+                [],
+              );
+              assert.equal(executionIds.length, 1);
+              const failed = await invoke("execution.get", {
+                executionId: executionIds[0],
+              });
+              assert.equal(failed.status, "finished");
+              assert.deepEqual(failed.result, {
+                kind: "error",
+                code: faults.get(taskId),
+              });
+            }
+            outcomes = {
+              passed: await submission("pass", deadline),
+              rejected,
+              lights,
+            };
+            break;
+          }
+          assert.ok(
+            outcomes,
+            "Checker Runner event stream ended before all outcomes",
+          );
+        } catch (error) {
+          const listed = await invoke("execution.list", {
+            scope: [],
+            filter: [{ field: "kind", value: "check" }],
+            page: all,
+          });
+          throw new Error(
+            `${error.message}; executions: ${JSON.stringify(listed.items)}`,
+            { cause: error },
+          );
+        } finally {
+          deadline.removeEventListener("abort", expired);
+          stream.destroy();
+          await events.return();
+        }
+        await daemon.stop();
+        daemon = await start(false);
+        token = issue();
+        assert.deepEqual(await submission("pass"), outcomes.passed);
+        assert.deepEqual(await submission("fail"), outcomes.rejected);
+        const { items } = await invoke("runtime.attention", {
+          scope: [],
+          page: all,
+        });
+        assert.deepEqual(
+          items.filter(({ taskId }) => faults.has(taskId)),
+          outcomes.lights,
+        );
+        const checks = await invoke("execution.list", {
+          scope: [],
+          filter: [{ field: "kind", value: "check" }],
+          page: all,
+        });
+        assert.deepEqual(
+          checks.items.map(({ taskId }) => taskId).sort(),
+          ["pass", "fail", ...faults.keys()].sort(),
+        );
+      } finally {
+        await daemon.stop();
+      }
+    });
+  },
+);
+
+test(
+  "guarded execution persists its native identity before releasing business code",
+  { timeout: 60_000 },
+  async () => {
+    await fixture(async (home) => {
+      const start = (initialize) =>
+        startDaemon({
+          home,
+          publication: {
+            homeId,
+            initialize,
+            host: factories,
+            core: { abiVersion, SilvermoonCore },
+          },
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        });
+      let daemon = await start(true);
+      try {
+        const issue = (squadIds) =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "guarded-launch-fixture",
+            squadIds,
+            methods: [
+              "squad.create",
+              "task.create",
+              "task.setTitle",
+              "execution.get",
+            ],
+            expiresAt: Date.now() + 60_000,
+          }).token;
+        const created = await rpc(
+          daemon.addresses.ipc,
+          issue([]),
+          "squad.create",
+          { name: "Guard", description: "" },
+        );
+        const {
+          generation,
+          value: { id: squadId },
+        } = created.result;
+        let token = issue([squadId]);
+        const taskId = "guarded";
+        const stageId = "work";
+        const task = await rpc(daemon.addresses.ipc, token, "task.create", {
+          squadId,
+          generation,
+          identity: { kind: "specified", taskId },
+          title: "Work",
+          description: "",
+          priority: "normal",
+          workspace: "",
+          plan: {
+            kind: "inline",
+            stages: [
+              {
+                stageId,
+                proposer: "dev",
+                contract: { text: "A contract", attachments: [] },
+                gates: [],
+              },
+            ],
+          },
+          activate: true,
+        });
+        assert.ok(task.result, JSON.stringify(task));
+        const id = uuidV7();
+        const execution = {
+          id,
+          taskId,
+          stageId,
+          generation,
+          kind: "check",
+          status: "starting",
+          startedAt: null,
+          finishedAt: null,
+          result: { kind: "pending" },
+          diagnostics: [],
+        };
+        await daemon.recordExecution(squadId, execution);
+        const dbPath = join(home, "runtime.sqlite");
+        const source = `
+        const { DatabaseSync } = require("node:sqlite");
+        const db = new DatabaseSync(process.argv[1], { readOnly: true });
+        const { value } = db.prepare("SELECT value FROM executions WHERE key = ? ORDER BY version DESC LIMIT 1").get(process.argv[2]);
+        const { launch } = JSON.parse(value);
+        if (launch.identity.pid !== process.pid || !launch.leaseId) process.exit(2);
+        process.stdout.write(launch.monitorId);
+        process.stdin.resume();
+      `;
+        const child = await daemon.startBusinessExecution(
+          squadId,
+          generation,
+          id,
+          [],
+          {
+            command: process.execPath,
+            args: ["--eval", source, dbPath, id],
+            cwd: home,
+          },
+        );
+        const [launchId] = await once(child.child.stdout, "data", {
+          signal: AbortSignal.timeout(10_000),
+        });
+        assert.equal(launchId.toString(), child.instance);
+        await daemon.recordExecution(squadId, {
+          ...execution,
+          status: "running",
+        });
+        const terminal = {
+          ...execution,
+          status: "finished",
+          finishedAt: Date.now(),
+          result: { kind: "completed" },
+        };
+        await assert.rejects(daemon.recordExecution(squadId, terminal), {
+          code: "BUSY",
+        });
+        child.child.stdin.end();
+        assert.deepEqual(await child.exit, { code: 0, signal: null });
+        await daemon.stop();
+        const evidencePath = join(
+          home,
+          "run",
+          "launches",
+          `${child.instance}.empty`,
+        );
+        const proof = await readFile(evidencePath);
+        await writeFile(evidencePath, `v1 ${child.instance} 1 1\n`);
+        daemon = await start(false);
+        token = issue([squadId]);
+        const held = await rpc(daemon.addresses.ipc, token, "execution.get", {
+          squadId,
+          executionId: id,
+        });
+        assert.ok(held.result, JSON.stringify(held));
+        assert.equal(held.result.status, "cancelling");
+        assert.deepEqual(held.result.result, {
+          kind: "error",
+          code: "PROCESS_CLEANUP_UNCONFIRMED",
+        });
+        const blockedWrite = await rpc(
+          daemon.addresses.ipc,
+          token,
+          "task.setTitle",
+          { squadId, generation, taskId, title: "Not now" },
+        );
+        assert.equal(blockedWrite.error?.data?.code, "BUSY");
+        await assert.rejects(daemon.recordExecution(squadId, terminal), {
+          code: "BUSY",
+        });
+        await daemon.stop();
+        await writeFile(evidencePath, proof);
+        daemon = await start(false);
+        token = issue([squadId]);
+        const recovered = await rpc(
+          daemon.addresses.ipc,
+          token,
+          "execution.get",
+          { squadId, executionId: id },
+        );
+        assert.ok(recovered.result, JSON.stringify(recovered));
+        assert.equal(recovered.result.status, "cancelling");
+        assert.deepEqual(recovered.result.result, {
+          kind: "error",
+          code: "EXECUTION_RECEIPT_MISSING",
+        });
+        assert.equal(Object.hasOwn(recovered.result, "launch"), false);
+        await daemon.recordExecution(squadId, terminal);
+        await assert.rejects(
+          daemon.startBusinessExecution(squadId, generation, id, [], {
+            command: process.execPath,
+            args: [],
+            cwd: home,
+          }),
+          { code: "STALE" },
+        );
+        const view = await rpc(daemon.addresses.ipc, token, "execution.get", {
+          squadId,
+          executionId: id,
+        });
+        assert.ok(view.result, JSON.stringify(view));
+        assert.equal(Object.hasOwn(view.result, "launch"), false);
+      } finally {
+        await daemon.stop();
+      }
+    });
+  },
+);
+
 test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
   await fixture(async (home, stateDir) => {
     let deliveryCid;
@@ -1989,42 +4408,44 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         return super.batch(input);
       }
     }
-    const daemon = await startDaemon({
-      home,
-      publication: {
-        homeId,
-        initialize: true,
-        host: {
-          ...factories,
-          createClient(dir) {
-            const ipc = factories.createClient(dir);
-            const route = ipc.localContent.private;
-            const commit = route.content.commit;
-            route.content.commit = async (input) => {
-              const barrier = publicationBarrier;
-              if (
-                barrier &&
-                input.changes.some(({ path }) => path === officialPath)
-              ) {
-                publicationBarrier = undefined;
-                barrier.entered.resolve(true);
-                await barrier.release.promise;
-              }
-              return commit(input);
-            };
-            return ipc;
+    const start = (initialize) =>
+      startDaemon({
+        home,
+        publication: {
+          homeId,
+          initialize,
+          host: {
+            ...factories,
+            createClient(dir) {
+              const ipc = factories.createClient(dir);
+              const route = ipc.localContent.private;
+              const commit = route.content.commit;
+              route.content.commit = async (input) => {
+                const barrier = publicationBarrier;
+                if (
+                  barrier &&
+                  input.changes.some(({ path }) => path === officialPath)
+                ) {
+                  publicationBarrier = undefined;
+                  barrier.entered.resolve(true);
+                  await barrier.release.promise;
+                }
+                return commit(input);
+              };
+              return ipc;
+            },
           },
+          core: { abiVersion, SilvermoonCore: ObservedCore },
+          authorizeSource: (_call, source) =>
+            source.kind === "cid" &&
+            (source.cid === deliveryCid || roleCids.has(source.cid)),
         },
-        core: { abiVersion, SilvermoonCore: ObservedCore },
-        authorizeSource: (_call, source) =>
-          source.kind === "cid" &&
-          (source.cid === deliveryCid || roleCids.has(source.cid)),
-      },
-      admitWorker: () => true,
-      recover: async () => {},
-      stopExecutions: async () => {},
-      report,
-    });
+        admitWorker: () => true,
+        recover: async () => {},
+        stopExecutions: async () => {},
+        report,
+      });
+    let daemon = await start(true);
     try {
       const issue = (squadIds) =>
         daemon.grants.issue({
@@ -2044,6 +4465,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "task.resolveAndon",
             "runtime.attention",
             "runtime.status",
+            "execution.get",
             "task.stage.submission.review",
             "task.stage.submission.get",
             "artifact.read",
@@ -2055,7 +4477,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "role.put",
             "role.remove",
           ],
-          expiresAt: Date.now() + 60_000,
+          expiresAt: Date.now() + 180_000,
         }).token;
       const created = await rpc(
         daemon.addresses.ipc,
@@ -2150,9 +4572,9 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       };
       const before = await observed();
       assert.notEqual(before.task.rev, before.squad.rev);
-      const executionId = uuidV7();
+      let executionId = uuidV7();
       const dispatchId = uuidV7();
-      const execution = {
+      let execution = {
         id: executionId,
         dispatchId,
         generation,
@@ -2191,6 +4613,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         expectedTaskRev,
         binding = execution,
         assignment = { kind: "proposal" },
+        runtimeId = daemon.addresses.bootId,
       ) =>
         daemon.grants.issue({
           actor: "Worker",
@@ -2217,13 +4640,23 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             role: dev,
             executionId: binding.id,
             dispatchId: binding.dispatchId,
-            runtimeId: daemon.addresses.bootId,
+            runtimeId,
             expectedTaskRev,
             active: true,
             assignment,
             createdBacklogIds: new Set(),
           },
         }).token;
+      assert.throws(
+        () =>
+          issueWorker(
+            before.task.rev,
+            execution,
+            { kind: "proposal" },
+            uuidV7(),
+          ),
+        { message: "WORKER_ISOLATION_UNAVAILABLE" },
+      );
       const competing = async (first, secondToken, second) => {
         const barrier = {
           entered: Promise.withResolvers(),
@@ -2271,13 +4704,20 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           publicationBarrier = undefined;
         }
       };
-      const propose = (worker, expectedTaskRev) =>
-        invoke(worker, "task.stage.submission.propose", {
-          generation,
-          expectedTaskRev,
-          summary: "reviewable",
-          source: { kind: "cid", cid: deliveryCid },
-        });
+      const propose = (worker, expectedTaskRev, id) =>
+        rpc(
+          daemon.addresses.ipc,
+          worker,
+          "task.stage.submission.propose",
+          {
+            squadId,
+            generation,
+            expectedTaskRev,
+            summary: "reviewable",
+            source: { kind: "cid", cid: deliveryCid },
+          },
+          id,
+        );
       const raise = (worker, expectedTaskRev) =>
         invoke(worker, "task.raiseAndon", {
           generation,
@@ -2285,13 +4725,35 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           reason: "needs isolation",
         });
       const firstWorker = issueWorker(before.task.rev);
+      const proposalRequestId = uuidV7();
       const [proposed, staleRaise] = await competing(
-        () => propose(firstWorker, before.task.rev),
+        () => propose(firstWorker, before.task.rev, proposalRequestId),
         issueWorker(before.task.rev),
         (worker) => raise(worker, before.task.rev),
       );
       assert.ok(proposed.result, JSON.stringify(proposed));
       assert.equal(staleRaise.error.data.code, "STALE");
+      assert.deepEqual(
+        await propose(firstWorker, before.task.rev, proposalRequestId),
+        proposed,
+      );
+      const latestRev = (await observed()).task.rev;
+      const reused = await raise(issueWorker(latestRev), latestRev);
+      assert.equal(reused.error?.data?.code, "STALE", JSON.stringify(reused));
+      await daemon.recordExecution(squadId, {
+        ...execution,
+        status: "finished",
+        finishedAt: Date.now(),
+        result: { kind: "completed" },
+      });
+      assert.equal(
+        (await propose(firstWorker, before.task.rev, proposalRequestId))
+          .httpStatus,
+        401,
+      );
+      executionId = uuidV7();
+      execution = { ...execution, id: executionId, dispatchId: uuidV7() };
+      await daemon.recordExecution(squadId, execution);
       const { submissionId } = proposed.result.value;
       assert.equal(submissionId, before.squad.rev + 1);
       const diff = (
@@ -2848,10 +5310,41 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       assert.ok(
         (await diff(secondSubmission, { kind: "previous" }, "other")).error,
       );
+      assert.deepEqual((await note(nextWorker, uuidV7())).result, {
+        version: 2,
+      });
+      await daemon.recordExecution(squadId, {
+        ...replacement,
+        status: "finished",
+        finishedAt: Date.now(),
+        result: { kind: "completed" },
+      });
+      const reviewExecution = {
+        ...replacement,
+        id: uuidV7(),
+        dispatchId: uuidV7(),
+      };
+      await daemon.recordExecution(squadId, {
+        ...reviewExecution,
+        status: "starting",
+        startedAt: null,
+      });
+      const reviewer = await daemon.startBusinessExecution(
+        squadId,
+        generation,
+        reviewExecution.id,
+        [],
+        {
+          command: process.execPath,
+          args: ["--eval", "process.stdin.resume()"],
+          cwd: home,
+        },
+      );
+      await daemon.recordExecution(squadId, reviewExecution);
       const { gateId } = workerGate;
       const roleReviewer = issueWorker(
         (await observed()).task.rev,
-        replacement,
+        reviewExecution,
         {
           kind: "review",
           taskId,
@@ -2889,9 +5382,30 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         { code: "NOT_FOUND" },
       );
       assert.equal((await note(worker, uuidV7())).httpStatus, 401);
-      assert.deepEqual((await note(nextWorker, uuidV7())).result, {
-        version: 2,
+      assert.equal((await note(nextWorker, uuidV7())).httpStatus, 401);
+      reviewer.child.stdin.end();
+      assert.deepEqual(await reviewer.exit, { code: 0, signal: null });
+      await daemon.stop();
+      daemon = await start(false);
+      const recoveredToken = issue([squadId]);
+      const recovered = await invoke(recoveredToken, "execution.get", {
+        executionId: reviewExecution.id,
       });
+      assert.ok(recovered.result, JSON.stringify(recovered));
+      assert.equal(recovered.result.status, "finished");
+      assert.deepEqual(recovered.result.result, { kind: "completed" });
+      const retained = await invoke(
+        recoveredToken,
+        "task.stage.submission.get",
+        { taskId, stageId, submissionId: secondSubmission },
+      );
+      assert.ok(retained.result, JSON.stringify(retained));
+      assert.deepEqual(
+        retained.result.value.reviews.filter(
+          (review) => review.gateId === gateId,
+        ),
+        [{ gateId, outcome: "approved", summary: "role review" }],
+      );
     } finally {
       await daemon.stop();
     }

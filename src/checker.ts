@@ -1,12 +1,14 @@
 import { mkdtemp, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import type { Params, Result } from "@silvermoon-ai/runtime-protocol";
 import {
   deadline,
   decode,
   diagnostic,
+  errorCode,
   exact,
   fail,
   observer,
@@ -34,7 +36,7 @@ export interface CheckPlan {
   checker: readonly File[];
   input: readonly File[];
   timeoutMs: number;
-  parameters: Readonly<Record<string, string | boolean>>;
+  parameters: Readonly<Record<string, string | boolean | number>>;
   authorized(ref: string): boolean;
   verifyArtifact(files: readonly File[]): boolean;
   isCurrent(): boolean;
@@ -118,7 +120,7 @@ function entry(
     if (!text(id) || !record(spec) || typeof spec.required !== "boolean")
       fail("CHECK_MANIFEST");
     if (
-      spec.type === "boolean"
+      spec.type === "boolean" || spec.type === "number"
         ? !exact(spec, ["type", "required"])
         : spec.type !== "string" ||
           (!exact(spec, ["type", "required"]) &&
@@ -140,6 +142,7 @@ function entry(
       const value = parameters[id];
       if (
         typeof value !== spec.type ||
+        (typeof value === "number" && !Number.isFinite(value)) ||
         (Array.isArray(values) &&
           (typeof value !== "string" || !values.includes(value)))
       ) {
@@ -315,14 +318,15 @@ export function startCheck(
       const frames: Buffer[] = [];
       let total = 0;
       if (cancellation) fail(cancellation);
-      const closed = new Promise<void>((resolve, reject) => {
-        hostChild.once("close", () => resolve());
-        hostChild.stdout.once("error", () => reject(new Error("CHECK_IO")));
-        hostChild.stdout.on("data", (chunk: Buffer) => {
-          total += chunk.length;
-          if (total > outputLimit) cancel("LIMIT");
-          else frames.push(chunk);
-        });
+      const closed = finished(hostChild.stdout, {
+        readable: true,
+        writable: false,
+        cleanup: true,
+      });
+      hostChild.stdout.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > outputLimit) cancel("LIMIT");
+        else frames.push(chunk);
       });
       const interrupted = new Promise<never>((_, reject) => {
         interrupt = () => reject(new Error("CHECK_INTERRUPTED"));
@@ -353,6 +357,11 @@ export function startCheck(
         );
       result = decision(Buffer.concat(frames), binding, files);
     } catch (error) {
+      if (errorCode(error) === "PROCESS_CLEANUP_UNCONFIRMED") {
+        change("cancelling");
+        emit({ phase, diagnostic: "ISOLATION" });
+        return unresolved();
+      }
       result = { kind: "error", diagnostic: diagnostic(error, "CHECK_IO") };
     } finally {
       clear?.();

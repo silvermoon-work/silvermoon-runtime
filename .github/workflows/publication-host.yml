@@ -7,8 +7,13 @@ on:
       - .github/workflows/publication-host.yml
       - packages/runtime-daemon/**
       - packages/runtime-protocol/**
+      - src/**
+      - test/agent.mjs
+      - test/guarded-execution.mjs
       - test/publication-host.mjs
       - test/publication-crash.mjs
+      - test/publication-kernel.mjs
+      - test/runner-crash-child.mjs
 permissions:
   contents: read
 jobs:
@@ -65,5 +70,6 @@ jobs:
       - run: npm install --global npm@11.9.0
       - run: npm ci
       - run: npm run build
+      - run: node --test test/guarded-execution.mjs
       - run: node --test test/publication-crash.mjs
       - run: node --test test/publication-host.mjs

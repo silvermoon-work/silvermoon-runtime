@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
 import {
   access,
@@ -22,13 +22,13 @@ export interface ProcessSpec {
 }
 export type Exit = { code: number | null; signal: NodeJS.Signals | null };
 export interface ManagedProcess {
-  child: ChildProcessWithoutNullStreams;
+  child: { stdin: Writable; stdout: Readable; stderr: Readable };
   instance: string;
   exit: Promise<Exit>;
   stop(): Promise<"exited" | "isolated" | null>;
 }
 export interface Supervisor {
-  /** Rejection asserts no process started; otherwise stop must return proof or null. */
+  /** Rejection asserts no process started unless its code is PROCESS_CLEANUP_UNCONFIRMED. */
   start(spec: ProcessSpec): Promise<ManagedProcess>;
 }
 

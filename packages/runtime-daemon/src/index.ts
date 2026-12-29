@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { Gateway, Grants } from "./gateway.js";
 import type { Application, Receipts } from "./gateway.js";
-import { acquireHome } from "./home.js";
+import { acquireHome, ensureLaunchDirectory } from "./home.js";
 import { abortable, ResourcePool, SquadRouter } from "./supervisor.js";
 import { startTransport } from "./transport.js";
 import { bindWindowsPipe } from "./windows-pipe.js";
-import { Executions } from "./executions.js";
+import { Executions, type BusinessSpec } from "./executions.js";
 import { spawnSquad } from "./squad-process.js";
 import {
   managedPublication,
@@ -25,7 +26,7 @@ export type {
 export { BusinessError, NotDelivered } from "./rpc.js";
 export { ResourcePool, SquadRouter } from "./supervisor.js";
 export type { SquadInstance } from "./supervisor.js";
-export { startControlled } from "./process-host.js";
+export { publicationKernel, startControlled } from "./process-host.js";
 export { Executions } from "./executions.js";
 export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
@@ -57,6 +58,7 @@ export async function startDaemon(options: Options) {
   const resources = new ResourcePool();
   let gateway: Gateway | undefined;
   let publication: Awaited<ReturnType<typeof managedPublication>> | undefined;
+  let mcpEndpoint: string | undefined;
   const rollingBack = new Set<string>();
   const blocked = (scope: string) =>
     rollingBack.has(scope) ||
@@ -111,6 +113,38 @@ export async function startDaemon(options: Options) {
       },
     ]);
   };
+  const startBusinessExecution = async (
+    squadId: string,
+    generation: string,
+    executionId: string,
+    keys: readonly string[],
+    spec: BusinessSpec,
+  ) => {
+    const managed = publication;
+    if (!managed) throw new BusinessError("UNAVAILABLE");
+    const directory = managed.launchDirectory;
+    await ensureLaunchDirectory(directory);
+    const monitorId = randomUUID();
+    return executions.startBusiness(squadId, executionId, keys, spec, {
+      evidence: { directory, id: monitorId },
+      beforeStart: (leaseId, signal) =>
+        managed.recordLaunch(
+          squadId,
+          generation,
+          executionId,
+          { monitorId, leaseId },
+          signal,
+        ),
+      beforeRelease: (identity, leaseId, signal) =>
+        managed.recordLaunch(
+          squadId,
+          generation,
+          executionId,
+          { monitorId, leaseId, identity },
+          signal,
+        ),
+    });
+  };
   try {
     if (options.publication) {
       const { restore } = options.publication;
@@ -129,6 +163,14 @@ export async function startDaemon(options: Options) {
         (id) => executions.cancel(id),
         revokeExecution,
         (id) => squads.loaded(id),
+        startBusinessExecution,
+        {
+          grants,
+          endpoint: () => mcpEndpoint,
+          hasExecutionLease: (id) => resources.hasExecution(id),
+          confirmIsolation: (id, leaseId) =>
+            executions.confirmIsolation(id, leaseId),
+        },
       );
     } else await options.recover(owner.home, owner.bootId);
     const application =
@@ -149,11 +191,14 @@ export async function startDaemon(options: Options) {
     const transport = await startTransport({
       gateway: activeGateway,
       ipc: owner.ipc,
+      ...(publication ? { worker: publication.workerTools } : {}),
       ...(options.squadModule ? { squads } : {}),
       ...(process.platform === "win32" ? { bindIpc: bindWindowsPipe } : {}),
     });
     close = transport.stop;
+    mcpEndpoint = `http://127.0.0.1:${transport.port}/mcp/worker`;
     await owner.publish(transport.port);
+    publication?.startRunner();
     const addresses = {
       bootId: owner.bootId,
       ipc: owner.ipc,
@@ -180,6 +225,22 @@ export async function startDaemon(options: Options) {
           throw new BusinessError("UNAVAILABLE");
         return publication.recordExecution(squadId, fact);
       },
+      async startBusinessExecution(
+        squadId: string,
+        generation: string,
+        executionId: string,
+        keys: readonly string[],
+        spec: BusinessSpec,
+      ) {
+        if (stopped || stopping) throw new BusinessError("UNAVAILABLE");
+        return startBusinessExecution(
+          squadId,
+          generation,
+          executionId,
+          keys,
+          spec,
+        );
+      },
       rollback: async (intent: Rollback) => {
         if (!publication || stopped || stopping)
           throw new BusinessError("UNAVAILABLE");
@@ -203,6 +264,7 @@ export async function startDaemon(options: Options) {
         stopped
           ? Promise.resolve()
           : (stopping ??= (async () => {
+              await publication?.stopRunner();
               await cleanup([
                 transport.stop,
                 () =>

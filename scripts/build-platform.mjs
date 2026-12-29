@@ -30,22 +30,30 @@ if (process.platform === "win32") {
   if (result.error) throw result.error;
   if (result.status !== 0) process.exitCode = 1;
 } else if (process.platform === "linux") {
-  const result = spawnSync(
-    "cc",
-    [
-      "-std=c11",
-      "-Wall",
-      "-Wextra",
-      "-Werror",
-      "-O2",
-      join(daemon, "native", "linux.c"),
-      "-o",
-      join(out, "linux-monitor"),
-    ],
-    { stdio: "inherit" },
-  );
-  if (result.error) throw result.error;
-  if (result.status !== 0) process.exitCode = 1;
+  for (const [source, executable] of [
+    ["linux.c", "linux-monitor"],
+    ["publication-kernel.c", "linux-publication-kernel"],
+  ]) {
+    const result = spawnSync(
+      "cc",
+      [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+        join(daemon, "native", source),
+        "-o",
+        join(out, executable),
+      ],
+      { stdio: "inherit" },
+    );
+    if (result.error) throw result.error;
+    if (result.status !== 0) {
+      process.exitCode = 1;
+      break;
+    }
+  }
 } else {
   throw new Error("UNSUPPORTED_DAEMON_PLATFORM");
 }

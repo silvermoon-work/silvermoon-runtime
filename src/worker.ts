@@ -10,6 +10,7 @@ import type { Adapter } from "./adapters.ts";
 import {
   deadline,
   diagnostic,
+  errorCode,
   fail,
   observer,
   record,
@@ -339,6 +340,7 @@ export function startWorker(
     change("starting");
     let clear: (() => void) | undefined;
     let compatibility: string | undefined;
+    let startUnconfirmed = false;
     try {
       clear = deadline(plan.timeoutMs, () => cancel("TIMEOUT"));
       current();
@@ -517,7 +519,10 @@ export function startWorker(
       if (!stops.has(value.stopReason)) fail("PROTOCOL");
       stopReason = value.stopReason as Stop;
     } catch (error) {
-      const code = diagnostic(error, "WORKER_ERROR");
+      startUnconfirmed = errorCode(error) === "PROCESS_CLEANUP_UNCONFIRMED";
+      const code = startUnconfirmed
+        ? "ISOLATION"
+        : diagnostic(error, "WORKER_ERROR");
       if (code !== "CANCELLED" || !cancellation.signal.aborted) note(code);
     } finally {
       clear?.();
@@ -561,7 +566,7 @@ export function startWorker(
       }
     }
     await revocation;
-    if (!gateSafe) {
+    if (!gateSafe || startUnconfirmed) {
       if (lifecycle.state !== "cancelling") change("cancelling");
       return unresolved();
     }

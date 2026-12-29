@@ -220,6 +220,22 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         ),
       ),
     ]);
+  for (const mode of ["append-absent", "append", "http"]) {
+    await t.test(`required ACP capabilities: ${mode}`, async () => {
+      const round = run(mode);
+      const result = await round.handle.done;
+      assert.deepEqual(result.diagnostics, ["APPEND_REQUIRED"]);
+      assert.equal(result.receipt, "absent");
+      assert.deepEqual(
+        (await round.trace()).map(([method]) => method),
+        ["initialize"],
+      );
+      assert.equal(
+        [...tokens.values()].some((token) => token.id === round.executionId),
+        false,
+      );
+    });
+  }
   await t.test(
     "auth loss during setup prevents activation and prompt",
     async () => {
@@ -250,7 +266,6 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   for (const [mode, code] of [
     ["auth-interactive", "INTERACTIVE"],
     ["auth-newer-update", "AUTH_REQUIRED"],
-    ["append-absent", "APPEND_REQUIRED"],
   ]) {
     const round = run(mode, undefined, {
       ...(mode === "auth-interactive"
@@ -264,7 +279,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     );
     assert.deepEqual(
       (await round.trace()).map(([method]) => method),
-      mode === "append-absent" ? ["initialize"] : ["initialize", "auth/status"],
+      ["initialize", "auth/status"],
     );
     assert.equal(
       [...tokens.values()].some((token) => token.id === round.executionId),
@@ -551,8 +566,6 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   }
   for (const [mode, code] of [
     ["version", "VERSION"],
-    ["append", "APPEND_REQUIRED"],
-    ["http", "HTTP_REQUIRED"],
     ["auth", "AUTH_REQUIRED"],
     ["option", "MODEL_UNVERIFIED"],
     ["ambiguous", "OPTION_MISMATCH"],
@@ -581,7 +594,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         runResult.events.find((e) => e.exitCode !== undefined).exitCode,
         17,
       );
-    if (["version", "append", "http", "auth"].includes(mode))
+    if (["version", "auth"].includes(mode))
       assert.equal(
         seen.some((e) => e[0] === runResult.executionId),
         false,

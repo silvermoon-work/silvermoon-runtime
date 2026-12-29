@@ -13,6 +13,8 @@
 
 以单独 Home 配置 `publication.homeId`（持久不变），首次显式设置 `initialize: true`，随后关闭初始化选项。宿主提供固定版本的 IPAB `L1Host`、`L1IpcClient` 和 `ensureSecureDirectory` 构造函数；状态目录只允许位于受信 Home 的 `publication-host`，不接受外部地址、共享根或缺少私有临时根的客户端。CI 使用 IPAB `5143ac18b616317c30915dd26ae83c6dd8e73d3e` 和 Core `69280b0aa8e378baddf9fafe8e0b5a7129323e16`（ABI `0.2.0`），不编译 Silvermoon 主仓。
 
+Linux 与 Windows 嵌入宿主构造 `L1Host` 时须展开 `publicationKernel(absoluteKernelPath)` 返回的选项，其中路径是受信 IPAB 解析器给出的内核二进制。启动器将两个内核绑定到 Runtime 进程的生命周期，避免 Daemon 崩溃后私有内核仍占有状态目录；不删除锁、不按 PID 回收已有外部进程。
+
 - 正式私有树 `/homes/<homeId>/squads/<squadId>` 保存 `squad.json`、Core `tasks/` 及扩展资产、标签；只有此绑定的 CID 是 `bundleCid`。控制目录分开保存写入栅栏和候选 DAG 引用，不含业务回执。`runtime.sqlite` 以 WAL/FULL 保存 Home 绑定、请求、执行、策略、会话和笔记；备份须包含尚未 checkpoint 的 WAL，不能从业务树补造本机事实。`derived.sqlite` 可丢弃，启动时按各分区来源 CID 和校验摘要重建。
 - SQLite 先持久写 `received`，固定请求身份、指纹和来源。候选闭包完整且保护引用确认后写 `prepared`；正式路径 `P` 和令牌 `F` 在同一次 Host 条件提交中更新。回执、事实 delta 与 SQLite 核对点同事务落盘后才成功应答。无变更及纯本机写不换根。
 - 重启在持 `owner.sqlite` 独占锁时复验 Home、Host 绑定和私有临时根路由。仅丢 ACK 时可对账：证据齐备的 `(B,L)` 补记原计划，仍为 `(A,K)` 则用私有 HEAD 前置条件执行 `K→X`，确认 `(A,X)` 后才终止。已观察到的异常对、候选证据缺失或可信连续性中断，持久写入该队的 `squad_state.quarantine`，保留未决候选；即使 P/F 恢复原值也不自动解封或重放。先对账，再核对所有队的 P/F（含无未决时）、核实执行隔离、重建索引，最后开放入口。未决候选不随租约或回执过期删除；终态条件解绑，回执水位单调推进，回拨时不复活已清理 ID。
@@ -20,4 +22,10 @@
 
 **隔离边界：** Worker/Checker 不获正式发布客户端。物理双内核和应用能力隔离不阻止能任意改写私有库的同用户全权客户端复原 P/F；若部署存在这样的旁路，不能使用自动对账证明提交。Windows 同用户 OS 级命名管道 ACL 加固及独立服务账号是后续 IPAB/部署加固项，不属于本交付。
 
-完整 Core 动作映射与领域投影仍由 #5 接入；完整调度、派发和外部资源恢复由 #6 接入。不能以测试构建器代替生产的领域授权或执行恢复。
+## ACP 派发与停线
+
+使用正式 `publication.core` 时，`publication.runner: true` 启用内部调度。可信宿主在 Home 中配置 `adapters.json`（`version: 1`；每项包含 `id`、`name`、绝对 `command`、`args` 和绝对 `startDir`），用 `validatePolicy` 核准模型绑定，并用 `admitWorker` 核准隔离后的派发。ACP 必须同时支持 `systemPrompt` append 和 HTTP MCP；缺一即 `APPEND_REQUIRED`，不发送业务提示。受控适配器的验证不能替代真实厂商兼容性或部署隔离核验。
+
+提案 Worker 通过 `ipab.stage.put` 写本次派发的私有 IPAB 临时根，再用返回的 `Source` 提交；返工的初始根来自上次冻结提交。评审 Worker 不获暂存写权限。写入草稿、文本回复或 ACP 正常退出均不是提交凭据。正式结果以发布回执为准；撤权或进程退出不能覆盖已提交的回执。
+
+任务停线后，Assistant 只能显式解除当前灯版本。若在途 Worker 已进入业务提示，宿主必须通过可信 `verifyWorkerEffects` 核验外部副作用；理由文本、授权撤销和 ACP 退出不能替代核验。缺少树空、资源可复用或副作用证据时拒绝复线。即使应用能力隔离通过，未核实实际部署的同用户隔离时，仍不宣称正式就绪。

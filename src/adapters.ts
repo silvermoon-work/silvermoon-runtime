@@ -107,7 +107,7 @@ export class AdapterDirectory {
   #probed = new Map<string, { program: string; status: Status }>();
   constructor(
     readonly home: string,
-    readonly supervisor: Supervisor,
+    readonly supervisor?: Supervisor,
     readonly manifests: readonly ModelManifest[] = [],
   ) {}
 
@@ -172,6 +172,11 @@ export class AdapterDirectory {
   #observeConfig(digest: string) {
     if (this.#config !== digest) this.#probed.clear();
     this.#config = digest;
+  }
+
+  async resolve(id: string): Promise<Adapter> {
+    const { rows } = await this.#snapshot();
+    return rows.find((row) => row.id === id) ?? fail("ADAPTER_MISSING");
   }
 
   async list(
@@ -277,6 +282,7 @@ export class AdapterDirectory {
       program = await identity(row.command, false);
       await identity(row.startDir, true);
       if (expired) fail("TIMEOUT");
+      if (!this.supervisor) fail("ISOLATION");
       child = await this.supervisor.start({
         command: row.command,
         args: row.args,
