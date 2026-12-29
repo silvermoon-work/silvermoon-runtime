@@ -1,5 +1,6 @@
-import { checkRequest } from "@silvermoon-ai/runtime-protocol";
+import { actions, checkRequest } from "@silvermoon-ai/runtime-protocol";
 import type { Params } from "@silvermoon-ai/runtime-protocol";
+import { z } from "zod";
 import type { RuntimeClient } from "./client.js";
 import { abortable, cancelled, ClientError } from "./errors.js";
 import {
@@ -18,13 +19,36 @@ import type {
 
 type Source = Params<"role.put">["source"];
 type Batch = Params<"batch"> & { mode: { kind: "write"; generation: string } };
+const { squadId, generation } = actions["role.put"].params.shape;
+const targetSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("existing"), squadId, generation }),
+  actions["squad.create"].params.extend({ kind: z.literal("new") }),
+]);
+
+function readTarget(input: unknown) {
+  const invalid = () =>
+    new ClientError("input", "Invalid Preset import target");
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    throw invalid();
+  const prototype: unknown = Object.getPrototypeOf(input);
+  if (prototype !== Object.prototype && prototype !== null) throw invalid();
+  for (const key of Reflect.ownKeys(input)) {
+    const descriptor = Object.getOwnPropertyDescriptor(input, key);
+    if (
+      typeof key !== "string" ||
+      !descriptor?.enumerable ||
+      !Object.hasOwn(descriptor, "value") ||
+      typeof descriptor.value !== "string"
+    )
+      throw invalid();
+  }
+  const parsed = targetSchema.safeParse(input);
+  if (!parsed.success) throw invalid();
+  return parsed.data;
+}
+
 export type ImportOptions = {
-  target:
-    | ({ kind: "existing" } & Pick<
-        Params<"role.put">,
-        "squadId" | "generation"
-      >)
-    | ({ kind: "new" } & Params<"squad.create">);
+  target: z.output<typeof targetSchema>;
   preset: Preset;
   limits: PresetLimits;
   idMap?: Readonly<Record<string, string>>;
@@ -81,7 +105,7 @@ export async function importPreset(
     prepareSource,
     signal = emptySignal,
   } = options;
-  const target = { ...options.target };
+  const target = readTarget(options.target);
   const maxBytes = Math.min(limits.maxRequestBytes, clientBytes);
   cancelled(signal);
   const { rewritten, mapping, inventory, expected } = plan(
@@ -89,22 +113,25 @@ export async function importPreset(
     idMap,
     limits,
   );
-  let squadId = target.kind === "existing" ? target.squadId : placeholderId;
-  let generation =
-    target.kind === "existing" ? target.generation : placeholderId;
+  type Route = Pick<Params<"role.put">, "squadId" | "generation">;
+  const validationRoute: Route =
+    target.kind === "existing"
+      ? target
+      : { squadId: placeholderId, generation: placeholderId };
   const create =
     target.kind === "new"
       ? { name: target.name, description: target.description }
       : null;
   if (create) preflight("squad.create", create, maxBytes);
-  const batch = (operations: Batch["operations"]): Batch => ({
-    squadId,
-    mode: { kind: "write", generation },
+  const batch = (route: Route, operations: Batch["operations"]): Batch => ({
+    squadId: route.squadId,
+    mode: { kind: "write", generation: route.generation },
     operations,
   });
   preflight(
     "batch",
     batch(
+      validationRoute,
       rewritten.map((entry) => operation(entry, { kind: "cid", cid: "x" })),
     ),
     maxBytes,
@@ -152,7 +179,7 @@ export async function importPreset(
       jsonrpc: "2.0",
       id: placeholderId,
       method: "batch",
-      params: batch([operation(entry, source)]),
+      params: batch(validationRoute, [operation(entry, source)]),
     });
     if (!checked.ok || checked.value.method !== "batch")
       throw new ClientError(
@@ -162,16 +189,25 @@ export async function importPreset(
       );
     operations.push(checked.value.params.operations[0]!);
   }
-  preflight("batch", batch(operations), maxBytes);
-  let created = false;
-  if (create) {
-    const result = await client.call("squad.create", create, { signal });
-    squadId = result.value.id;
-    generation = result.generation;
-    created = true;
-  }
+  preflight("batch", batch(validationRoute, operations), maxBytes);
+  const route: Route =
+    target.kind === "existing"
+      ? target
+      : await client
+          .call(
+            "squad.create",
+            { name: target.name, description: target.description },
+            { signal },
+          )
+          .then((result) => ({
+            squadId: result.value.id,
+            generation: result.generation,
+          }));
+  const { squadId } = route;
   try {
-    const result = await client.call("batch", batch(operations), { signal });
+    const result = await client.call("batch", batch(route, operations), {
+      signal,
+    });
     return { squadId, mapping, result };
   } catch (cause) {
     const error =
@@ -185,7 +221,7 @@ export async function importPreset(
     Object.defineProperty(error, "preset", {
       value: {
         squadId,
-        ...(created &&
+        ...(target.kind === "new" &&
         (error.commit === "rejected" || error.commit === "not-sent")
           ? { retainedEmptySquad: true }
           : {}),

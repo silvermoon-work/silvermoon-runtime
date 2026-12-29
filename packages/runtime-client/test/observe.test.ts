@@ -295,6 +295,112 @@ it.each(["idle", "working", "FORBIDDEN"] as const)(
   },
 );
 
+it.each([false, true])(
+  "only discards a late positive when its version was invalidated (%s)",
+  async (changed) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const feed = events();
+    const first = Promise.withResolvers<string>();
+    const view = {
+      version: { bundleCid: "a", runtimeId: "r", executionRev: 1 },
+      activeExecutions: 0,
+      concurrencyLimit: 2,
+      blockers: [],
+    };
+    const rpc = vi
+      .fn()
+      .mockImplementationOnce((req) =>
+        first.promise.then((squadStatus) =>
+          reply(req, { ...view, squadStatus }),
+        ),
+      )
+      .mockImplementationOnce((req) =>
+        reply(req, { ...view, squadStatus: "working" }),
+      );
+    try {
+      const client = createClient({
+        transport: transport({ subscribe: () => feed.frame, rpc }),
+      });
+      const wait = client.wait({
+        squadId,
+        scope: [],
+        conditions: ["squad-idle"],
+        timeoutMs: 10,
+        finalIoMs: 100,
+      });
+      const assertion = expect(wait).resolves.toMatchObject({
+        outcome: changed ? "timeout" : "matched",
+      });
+      await flush();
+      await feed.emit(bundle("a"));
+      await feed.emit(runtime(1));
+      expect(rpc).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10);
+      if (changed) await feed.emit(runtime(2));
+      first.resolve("idle");
+      await assertion;
+      expect(rpc).toHaveBeenCalledTimes(changed ? 2 : 1);
+      expect(feed.frame.close).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([false, true])(
+  "starts final verification from an idle view and enforces its budget (%s)",
+  async (hangs) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const feed = events();
+    const blocked = Promise.withResolvers<unknown>();
+    const view = {
+      version: { bundleCid: "a", runtimeId: "r", executionRev: 1 },
+      squadStatus: "working",
+      activeExecutions: 0,
+      concurrencyLimit: 2,
+      blockers: [],
+    };
+    const rpc = vi
+      .fn()
+      .mockImplementationOnce((req) => reply(req, view))
+      .mockImplementationOnce((req) =>
+        hangs ? blocked.promise : reply(req, view),
+      );
+    try {
+      const client = createClient({
+        transport: transport({ subscribe: () => feed.frame, rpc }),
+      });
+      const wait = client.wait({
+        squadId,
+        scope: [],
+        conditions: ["squad-idle"],
+        timeoutMs: 10,
+        finalIoMs: 20,
+      });
+      const assertion = hangs
+        ? expect(wait).rejects.toMatchObject({ kind: "limit" })
+        : expect(wait).resolves.toEqual({ outcome: "timeout", matched: [] });
+      await flush();
+      await feed.emit(bundle("a"));
+      await feed.emit(runtime(1));
+      expect(rpc).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rpc).toHaveBeenCalledTimes(2);
+      if (hangs) {
+        expect(feed.frame.close).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(20);
+      }
+      await assertion;
+      expect(feed.frame.close).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      blocked.resolve(undefined);
+      vi.useRealTimers();
+    }
+  },
+);
+
 it("does not mistake cancellation or malformed SSE for a timeout", async () => {
   const feed = events();
   const client = createClient({

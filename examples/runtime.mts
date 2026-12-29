@@ -364,6 +364,20 @@ export function fixture() {
         req.params.scope.some((item) => item.field === "workspace")
       )
         return forbidden(req);
+      if (req.method === "task.list" && taskReadUnavailable)
+        return {
+          jsonrpc: "2.0",
+          id: req.id,
+          error: {
+            code: businessCodes.UNAVAILABLE,
+            message: "Task read unavailable",
+            data: {
+              code: "UNAVAILABLE",
+              message: "Task read unavailable",
+              details: {},
+            },
+          },
+        };
       return rpc(req);
     },
     file: (req) => ({ kind: "rpc", response: forbidden(req) }),
@@ -377,6 +391,7 @@ export function fixture() {
       return subscribe(req);
     },
   };
+  let taskReadUnavailable = false;
   return {
     assistant,
     observer,
@@ -390,6 +405,12 @@ export function fixture() {
           event: "runtime",
           data: { runtimeId: "test-runtime", rev: executionRev },
         });
+    },
+    taskReadAvailability(available: boolean) {
+      taskReadUnavailable = !available;
+      bundleCid = available ? "tasks-recovered" : "tasks-unavailable";
+      for (const feed of feeds)
+        feed.emit({ event: "bundle", data: { cid: bundleCid } });
     },
     disconnect() {
       for (const feed of feeds) feed.close();

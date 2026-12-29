@@ -17,7 +17,7 @@ import { abortable, ClientError, NotSentError, positive } from "./errors.js";
 import { collect, pages } from "./pages.js";
 import type { PageMethod, PageOptions, PageQuery } from "./pages.js";
 import { observe } from "./observe.js";
-import type { ObserveOptions } from "./observe.js";
+import type { Observation, ObserveOptions } from "./observe.js";
 import { wait } from "./wait.js";
 import type { WaitOptions } from "./wait.js";
 import { importPreset } from "./preset-import.js";
@@ -519,7 +519,7 @@ export class RuntimeClient {
     return collect(this, method, query, options);
   }
 
-  observe(options: ObserveOptions) {
+  observe(options: ObserveOptions): Observation {
     return observe(this, options);
   }
 

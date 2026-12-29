@@ -62,7 +62,7 @@ function code(error: ClientError) {
 export function observe(
   client: RuntimeClient,
   options: ObserveOptions,
-): Observation {
+): Observation & { refreshIfIdle(): void } {
   const {
     squadId,
     signal,
@@ -272,6 +272,13 @@ export function observe(
   return {
     done,
     refresh: () => refresh(),
+    refreshIfIdle: () => {
+      for (const state of views) {
+        if (state.busy) continue;
+        state.demand++;
+        pump(state);
+      }
+    },
     close: async () => {
       lifetime.abort();
       await done;

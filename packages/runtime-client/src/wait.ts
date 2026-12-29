@@ -2,8 +2,8 @@ import { checkRequest } from "@silvermoon-ai/runtime-protocol";
 import type { Params, Result } from "@silvermoon-ai/runtime-protocol";
 import type { RuntimeClient } from "./client.js";
 import { cancelled, ClientError, positive } from "./errors.js";
-import { deadline, timeoutValue } from "./observe.js";
-import type { ObserveOptions, Observation, View } from "./observe.js";
+import { deadline, observe, timeoutValue } from "./observe.js";
+import type { ObserveOptions, View } from "./observe.js";
 
 type Attention = Result<"runtime.attention">["items"][number];
 export type WaitCondition =
@@ -129,7 +129,7 @@ export async function wait(
   const result = Promise.withResolvers<WaitResult>();
   let final = timeoutMs === 0;
   let stopFinal: (() => void) | undefined;
-  let session: Observation | undefined;
+  let session: ReturnType<typeof observe> | undefined;
   const expire = () => {
     final = true;
     stopFinal = deadline(finalIoMs, () =>
@@ -137,7 +137,7 @@ export async function wait(
         new ClientError("limit", "Final wait verification did not complete"),
       ),
     );
-    session?.refresh();
+    session?.refreshIfIdle();
   };
   const onAbort = () =>
     result.reject(new ClientError("cancelled", "Wait cancelled"));
@@ -157,13 +157,14 @@ export async function wait(
     onValue({ last, fact }) {
       if (fact) result.resolve({ outcome: "matched", matched: [fact] });
       else if (last) result.resolve({ outcome: "timeout", matched: [] });
+      else if (final) session?.refresh();
     },
     onError(error, phase) {
       if (phase !== "disconnect") result.reject(error);
     },
   };
   try {
-    session = client.observe({ ...options, views: [view] });
+    session = observe(client, { ...options, views: [view] });
     void session.done.catch(result.reject);
     return await result.promise;
   } finally {

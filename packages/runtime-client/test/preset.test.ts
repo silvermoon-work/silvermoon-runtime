@@ -4,7 +4,12 @@ import {
   generation,
   squadId,
 } from "../../runtime-protocol/test/fixtures/actions.js";
-import { createClient, type Preset } from "../src/index.js";
+import {
+  createClient,
+  type PreparedAsset,
+  type Preset,
+  type Transport,
+} from "../src/index.js";
 import { failure, reply, transport } from "./support.js";
 
 const limits = {
@@ -215,6 +220,26 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
   "exports a historical checker closure without falling back (%s)",
   async (mode) => {
     const calls: Request[] = [];
+    const wiki = [
+      {
+        kind: "document",
+        path: "guide.md",
+        ref: "wiki:guide",
+        text: "Guide 原文",
+      },
+      {
+        kind: "document",
+        path: "notes/check.md",
+        ref: "wiki:notes",
+        text: "Notes 原文",
+      },
+    ] as const;
+    const original = new Map([
+      ["prompt.md", "Dev"],
+      ["skill/SKILL.md", "How"],
+      ["check.wasm", "Old"],
+      ["contract.md", "Doc"],
+    ]);
     const file = (path: string) => ({ kind: "file", path, size: 3 });
     const client = createClient({
       transport: transport({
@@ -225,6 +250,11 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
           const { method, params } = req;
           const ext = (value: unknown) =>
             reply(req, { generation, bundleCid: "pinned", value });
+          if (method === "wiki.list")
+            return ext({
+              items: wiki.map(({ kind, path, ref }) => ({ kind, path, ref })),
+              next: null,
+            });
           if (method === "template.list")
             return ext({
               items: [{ id: "workflow", title: "Workflow", ref: "template:1" }],
@@ -272,7 +302,7 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
                   stageId: "dev",
                   proposer: "dev",
                   contract: {
-                    text: "dev",
+                    text: "保留正文 role:dev / checker:check",
                     attachments: [{ kind: "cid", cid: "frozen-attachment" }],
                   },
                   gates: [
@@ -299,6 +329,24 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
         },
         file: (req) => {
           calls.push(req);
+          if (req.method === "wiki.get") {
+            const { path } = req.params;
+            const document = wiki.find((item) => item.path === path);
+            if (!document) throw new Error("unexpected Wiki");
+            const bytes = encode(document.text);
+            return {
+              kind: "file",
+              meta: {
+                path,
+                offset: 0,
+                size: bytes.length,
+                length: bytes.length,
+                ref: document.ref,
+              },
+              bytes: [bytes],
+              close: vi.fn(),
+            };
+          }
           if (
             !(
               req.method === "role.get" ||
@@ -309,19 +357,26 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
           )
             throw new Error("unexpected");
           const size = mode === "size" ? 2 : 3;
+          const text = original.get(req.params.read.path);
+          if (text === undefined) throw new Error("unexpected asset file");
           return {
             kind: "file",
             meta: { path: req.params.read.path, offset: 0, size, length: size },
-            bytes: [new Uint8Array(size)],
+            bytes: [mode === "size" ? new Uint8Array(size) : encode(text)],
             close: vi.fn(),
           };
         },
       }),
     });
-    const publish = vi.fn();
+    const publish = vi.fn<(preset: Preset) => void>();
     const exported = client.exportPreset({
       squadId,
-      selection: [{ kind: "template", id: "workflow" }],
+      selection: [
+        { kind: "template", id: "workflow" },
+        ...(mode === "ok"
+          ? wiki.map(({ path }) => ({ kind: "wiki" as const, path }))
+          : []),
+      ],
       limits,
       publish,
       resolveAttachment: ({ bundleCid, templateRef, source }) => {
@@ -339,6 +394,8 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
         "role:dev",
         "checker:check",
         "template:workflow",
+        "wiki:guide.md",
+        "wiki:notes/check.md",
       ]);
       expect(result.manifest.entries[2]).toMatchObject({
         stages: [
@@ -356,6 +413,172 @@ it.each(["ok", "stale", "attachment", "dependency", "size"] as const)(
       expect(
         calls.filter(({ method }) => method === "checker.get"),
       ).toHaveLength(2);
+      const preset = publish.mock.calls[0]![0];
+      const idMap = {
+        "role:dev": "builder",
+        "checker:check": "verify",
+        "template:workflow": "delivery",
+      };
+      const prepare = vi.fn(({ entry }: PreparedAsset) => ({
+        kind: "cid" as const,
+        cid: entry.key,
+      }));
+      const expectedOps = [
+        {
+          method: "role.put",
+          params: {
+            id: "builder",
+            source: { kind: "cid", cid: "role:dev" },
+            expectedRef: null,
+          },
+        },
+        {
+          method: "checker.put",
+          params: {
+            id: "verify",
+            source: { kind: "cid", cid: "checker:check" },
+            expectedRef: null,
+          },
+        },
+        {
+          method: "template.put",
+          params: {
+            id: "delivery",
+            source: { kind: "cid", cid: "template:workflow" },
+            expectedRef: null,
+          },
+        },
+        {
+          method: "wiki.put",
+          params: {
+            path: "guide.md",
+            source: { kind: "cid", cid: "wiki:guide.md" },
+            expectedRef: null,
+          },
+        },
+        {
+          method: "wiki.put",
+          params: {
+            path: "notes/check.md",
+            source: { kind: "cid", cid: "wiki:notes/check.md" },
+            expectedRef: null,
+          },
+        },
+      ];
+      const write = vi.fn((req: Request) =>
+        reply(req, {
+          generation,
+          bundleCid: "imported",
+          results: [
+            "role:builder",
+            "checker:verify",
+            "template:delivery",
+            "wiki:guide",
+            "wiki:notes",
+          ],
+        }),
+      );
+      const into = (rpc: Transport["rpc"]) =>
+        createClient({ transport: transport({ rpc }) }).importPreset({
+          target: { kind: "existing", squadId, generation },
+          limits,
+          preset,
+          idMap,
+          prepareSource: prepare,
+        });
+      await expect(into(write)).resolves.toMatchObject({
+        squadId,
+        mapping: idMap,
+      });
+      expect(write.mock.calls.map(([r]) => [r.method, r.params])).toEqual([
+        [
+          "batch",
+          {
+            squadId,
+            mode: { kind: "write", generation },
+            operations: expectedOps,
+          },
+        ],
+      ]);
+      const [
+        roleSource,
+        checkerSource,
+        templateSource,
+        guideSource,
+        notesSource,
+      ] = prepare.mock.calls.map(([asset]) => asset);
+      expect(prepare).toHaveBeenCalledTimes(5);
+      expect(roleSource).toMatchObject({
+        entry: {
+          id: "builder",
+          promptPath: "prompt.md",
+          skills: [{ id: "howto", path: "skill/SKILL.md" }],
+        },
+        files: new Map([
+          ["prompt.md", encode("Dev")],
+          ["skill/SKILL.md", encode("How")],
+        ]),
+      });
+      expect(checkerSource).toMatchObject({
+        entry: { id: "verify", title: "Old", entry: "check.wasm" },
+        files: new Map([["check.wasm", encode("Old")]]),
+      });
+      expect(templateSource).toMatchObject({
+        entry: {
+          id: "delivery",
+          stages: [
+            {
+              stageId: "dev",
+              proposer: "builder",
+              contract: {
+                text: "保留正文 role:dev / checker:check",
+                attachments: ["contract.md"],
+              },
+              gates: [
+                { kind: "review", reviewer: "builder" },
+                { kind: "check", checker: "verify", params: { x: 1 } },
+              ],
+            },
+          ],
+        },
+        files: new Map([["contract.md", encode("Doc")]]),
+      });
+      expect(guideSource).toMatchObject({
+        entry: { path: "guide.md" },
+        files: new Map([["document", encode("Guide 原文")]]),
+      });
+      expect(notesSource).toMatchObject({
+        entry: { path: "notes/check.md" },
+        files: new Map([["document", encode("Notes 原文")]]),
+      });
+
+      const wikiConflict = vi.fn((req: Request) => {
+        const { error, ...envelope } = failure(req, "STALE");
+        return {
+          ...envelope,
+          error: {
+            ...error,
+            data: { ...error.data, details: { index: 4, code: "STALE" } },
+          },
+        };
+      });
+      await expect(into(wikiConflict)).rejects.toMatchObject({
+        commit: "rejected",
+        rpc: { data: { code: "STALE", details: { index: 4, code: "STALE" } } },
+        preset: { squadId, entry: "wiki:notes/check.md" },
+      });
+      expect(
+        wikiConflict.mock.calls.map(([r]) => [r.method, r.params]),
+      ).toEqual([
+        [
+          "batch",
+          {
+            squadId,
+            mode: { kind: "write", generation },
+            operations: expectedOps,
+          },
+        ],
+      ]);
     } else {
       await expect(exported).rejects.toMatchObject({
         kind: mode === "stale" ? "business" : "preset",
@@ -388,6 +611,7 @@ it("keeps batch position and ambiguity distinct, without repeating a new squad o
         rev: 0,
         value: { id: squadId, name: "Team" },
       });
+
     return failure(req, "COMMIT_UNKNOWN");
   });
   const client = createClient({ transport: transport({ rpc }) });
@@ -433,6 +657,23 @@ it("keeps batch position and ambiguity distinct, without repeating a new squad o
     rpc: { data: { details: { index: 1, code: "STALE" } } },
     preset: { squadId, entry: "template:workflow" },
   });
+});
+
+it("reports an ambiguous squad creation by request ID without inventing a squad or sending a batch", async () => {
+  const rpc = vi.fn((req: Request) => failure(req, "COMMIT_UNKNOWN"));
+  const client = createClient({ transport: transport({ rpc }) });
+  const result = await client
+    .importPreset({ target, limits, preset: pack(), prepareSource })
+    .catch((error: unknown) => error);
+  expect(result).toMatchObject({
+    method: "squad.create",
+    id: rpc.mock.calls[0]![0].id,
+    kind: "business",
+    commit: "unknown",
+    rpc: { data: { code: "COMMIT_UNKNOWN" } },
+  });
+  expect(result).not.toHaveProperty("preset");
+  expect(rpc.mock.calls.map(([r]) => r.method)).toEqual(["squad.create"]);
 });
 
 it("rejects malformed or over-budget inputs before the first business write", async () => {

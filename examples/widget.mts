@@ -6,11 +6,22 @@ import { fixture, squadId } from "./runtime.mts";
 const mock = fixture();
 const sdk = createClient({ transport: mock.observer });
 let display: { status?: string; tasks?: number; attention?: number } = {};
-let unavailable = false;
+const unavailableByView = { overview: true, tasks: true };
+const unavailable = () => Object.values(unavailableByView).some(Boolean);
 const loaded = { overview: 0, tasks: 0 };
-const status = (error: { rpc?: { code: number } }, phase: string) => {
-  if (phase === "terminal" || error.rpc?.code === -32011) display = {};
-  unavailable = true;
+let taskReadFailures = 0;
+const status = (key: keyof typeof unavailableByView, phase: string) => {
+  if (phase === "terminal") {
+    display = {};
+    unavailableByView.overview = unavailableByView.tasks = true;
+  } else {
+    unavailableByView[key] = true;
+    if (key === "tasks") delete display.tasks;
+    else {
+      delete display.status;
+      delete display.attention;
+    }
+  }
 };
 const overview: View<{ status: string; attention: number }> = {
   key: "overview",
@@ -30,10 +41,12 @@ const overview: View<{ status: string; attention: number }> = {
   },
   onValue(value) {
     Object.assign(display, value);
-    unavailable = false;
+    unavailableByView.overview = false;
     loaded.overview++;
   },
-  onError: status,
+  onError(_error, phase) {
+    status("overview", phase);
+  },
 };
 const tasks: View<number> = {
   key: "tasks",
@@ -49,9 +62,13 @@ const tasks: View<number> = {
   },
   onValue(value) {
     display.tasks = value;
+    unavailableByView.tasks = false;
     loaded.tasks++;
   },
-  onError: status,
+  onError(_error, phase) {
+    if (phase === "read") taskReadFailures++;
+    status("tasks", phase);
+  },
 };
 const ready = async (test: () => boolean) => {
   for (let turn = 0; turn < 200; turn++) {
@@ -67,12 +84,35 @@ const session = sdk.observe({
 });
 try {
   await ready(() => loaded.overview === 1 && loaded.tasks === 1);
-  console.log(JSON.stringify({ ...display, unavailable }));
+  console.log(JSON.stringify({ ...display, unavailable: unavailable() }));
   mock.runtimeChange();
   await ready(() => loaded.overview === 2);
   assert.equal(loaded.tasks, 1);
   mock.disconnect();
   await ready(() => loaded.overview === 3 && loaded.tasks === 2);
+  mock.taskReadAvailability(false);
+  await ready(() => taskReadFailures === 1 && loaded.overview === 4);
+  mock.runtimeChange();
+  await ready(() => loaded.overview === 5);
+  assert.equal(loaded.tasks, 2);
+  assert.equal(
+    unavailable(),
+    true,
+    "Overview success cannot revive unavailable tasks",
+  );
+  assert.deepEqual(unavailableByView, { tasks: true, overview: false });
+  assert.equal(display.tasks, undefined);
+  console.log(
+    JSON.stringify({
+      ...display,
+      unavailable: unavailable(),
+      failedView: "tasks",
+    }),
+  );
+  mock.taskReadAvailability(true);
+  await ready(() => loaded.overview === 6 && loaded.tasks === 3);
+  assert.equal(unavailable(), false, "Task recovery clears its own failure");
+  assert.equal(display.tasks, 0);
   for (const request of [
     () =>
       sdk.call("runtime.status", {
@@ -93,10 +133,10 @@ try {
   ])
     await assert.rejects(request, { kind: "business", message: "FORBIDDEN" });
   mock.revoke();
-  await ready(() => unavailable && Object.keys(display).length === 0);
+  await ready(() => unavailable() && Object.keys(display).length === 0);
   console.log(
     JSON.stringify({
-      unavailable,
+      unavailable: unavailable(),
       message: "权限已撤回，旧数据已清除",
       loaded,
     }),
