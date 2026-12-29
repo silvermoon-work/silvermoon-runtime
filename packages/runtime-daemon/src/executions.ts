@@ -1,4 +1,5 @@
-import { startControlled } from "./process-host.js";
+import { HeldStartRejected, startControlled } from "./process-host.js";
+import type { HeldLaunch } from "./process-host.js";
 import { BusinessError } from "./rpc.js";
 import type { ResourcePool } from "./supervisor.js";
 
@@ -7,6 +8,15 @@ type Managed = {
   squadId: string;
   starting: Promise<Running>;
   state: "starting" | "running" | "cancelling";
+  launch: AbortController;
+};
+
+type Launch = Pick<HeldLaunch, "evidence"> & {
+  beforeRelease(
+    identity: Parameters<HeldLaunch["beforeRelease"]>[0],
+    leaseId: string,
+    signal: AbortSignal,
+  ): Promise<void>;
 };
 
 export class Executions {
@@ -30,14 +40,29 @@ export class Executions {
     keys: readonly string[],
     command: string,
     args: readonly string[],
+    options?: Launch,
   ) {
     if (this.#closed) throw new BusinessError("UNAVAILABLE");
     if (this.blocked(squadId)) throw new BusinessError("COMMIT_UNKNOWN");
     if (!this.available(squadId)) throw new BusinessError("UNAVAILABLE");
     const lease = this.resources.reserve(squadId, id, keys);
     if (!lease) throw new BusinessError("BUSY");
-    const starting = startControlled(command, args);
-    const item: Managed = { squadId, starting, state: "starting" };
+    const launch = new AbortController();
+    const starting = startControlled(
+      command,
+      args,
+      options && {
+        ...options,
+        signal: launch.signal,
+        beforeRelease: async (identity, signal) => {
+          await options.beforeRelease(identity, lease.id, signal);
+          if (this.blocked(squadId)) throw new BusinessError("COMMIT_UNKNOWN");
+          if (this.#closed || !this.available(squadId))
+            throw new BusinessError("UNAVAILABLE");
+        },
+      },
+    );
+    const item: Managed = { squadId, starting, state: "starting", launch };
     this.#managed.set(id, item);
     const confirmed = () => {
       this.resources.release(id, lease.id);
@@ -55,6 +80,10 @@ export class Executions {
         }
       });
     } catch (reason) {
+      if (reason instanceof HeldStartRejected) {
+        confirmed();
+        throw reason.cause;
+      }
       if (
         reason instanceof Error &&
         reason.message === "PROCESS_ISOLATION_UNAVAILABLE"
@@ -73,7 +102,15 @@ export class Executions {
     const item = this.#managed.get(id);
     if (!item) return;
     item.state = "cancelling";
-    await (await item.starting).stop();
+    item.launch.abort(new BusinessError("UNAVAILABLE"));
+    let child: Running;
+    try {
+      child = await item.starting;
+    } catch (error) {
+      if (error instanceof HeldStartRejected) return;
+      throw error;
+    }
+    await child.stop();
   }
 
   async cancelSquad(squadId: string) {

@@ -8,6 +8,8 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -44,39 +46,119 @@ static int contain_group(void) {
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0 ? -1 : 0;
 }
 
+static ssize_t read_byte(int fd, char *byte) {
+    ssize_t n;
+    do { n = read(fd, byte, 1); } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static ssize_t write_byte(int fd, char byte) {
+    ssize_t n;
+    do { n = write(fd, &byte, 1); } while (n < 0 && errno == EINTR);
+    return n;
+}
+
+static unsigned long long process_creation(pid_t pid) {
+    char path[64], line[4096];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    FILE *stat = fopen(path, "r");
+    if (!stat) return 0;
+    char *result = fgets(line, sizeof(line), stat);
+    fclose(stat);
+    if (!result) return 0;
+    char *name_end = strrchr(line, ')');
+    if (!name_end) return 0;
+    char *state = NULL;
+    char *field = strtok_r(name_end + 1, " ", &state);
+    for (int position = 3; field && position < 22; position++)
+        field = strtok_r(NULL, " ", &state);
+    return field ? strtoull(field, NULL, 10) : 0;
+}
+
+static int save_evidence(int dir, int proof, const char *id,
+    const char *pending, const char *empty, pid_t pid, unsigned long long created) {
+    if (proof < 0) return 0;
+    if (created == 0 || dprintf(proof, "v1 %s %d %llu\n", id, pid, created) < 0 ||
+        fsync(proof) != 0 || renameat2(dir, pending, dir, empty, RENAME_NOREPLACE) != 0 ||
+        fsync(dir) != 0) return -1;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2 || prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
         return 2;
-    int setup[2];
-    if (pipe2(setup, O_CLOEXEC) != 0) return 2;
+    int proved = strcmp(argv[1], "--proved") == 0;
+    int held = proved || strcmp(argv[1], "--held") == 0;
+    int command = proved ? 4 : held ? 2 : 1;
+    int dir = -1, proof = -1;
+    char pending[48], empty[48];
+    int setup[2], gate[2];
+    if (argc <= command || pipe2(setup, O_CLOEXEC) != 0 ||
+        (held && pipe2(gate, O_CLOEXEC) != 0)) return 2;
+    if (proved) {
+        if (strlen(argv[3]) != 36 || strspn(argv[3], "0123456789abcdef-") != 36) return 2;
+        snprintf(pending, sizeof(pending), "%s.pending", argv[3]);
+        snprintf(empty, sizeof(empty), "%s.empty", argv[3]);
+        dir = open(argv[2], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir < 0) return 2;
+        proof = openat(dir, pending, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (proof < 0) return 2;
+    }
     pid_t leader = fork();
     if (leader < 0) return 2;
     if (leader == 0) {
         int nil = open("/dev/null", O_RDWR);
         close(setup[0]);
+        if (proved) {
+            close(proof);
+            close(dir);
+        }
+        if (held) close(gate[1]);
         if (nil >= 0 && setpgid(0, 0) == 0 && contain_group() == 0 &&
             dup2(nil, 0) >= 0 && dup2(nil, 1) >= 0 && dup2(nil, 2) >= 0) {
             close(nil);
-            execv(argv[1], argv + 1);
+            if (held) {
+                char release;
+                if (write_byte(setup[1], 'H') != 1) _exit(2);
+                if (read_byte(gate[0], &release) != 1 || release != 'G') _exit(0);
+                close(gate[0]);
+            }
+            execv(argv[command], argv + command);
         }
-        ssize_t written;
-        do {
-            written = write(setup[1], "!", 1);
-        } while (written < 0 && errno == EINTR);
-        if (written != 1) _exit(1);
+        if (write_byte(setup[1], '!') != 1) _exit(1);
         _exit(2);
     }
     close(setup[1]);
+    signal(SIGPIPE, SIG_IGN);
     char ch;
-    ssize_t status;
-    do { status = read(setup[0], &ch, 1); } while (status < 0 && errno == EINTR);
+    ssize_t status = read_byte(setup[0], &ch);
+    unsigned long long created = 0;
+    if (held) {
+        close(gate[0]);
+        if (status == 1 && ch == 'H') {
+            created = process_creation(leader);
+            if (created == 0 || printf("held %d %llu\n", leader, created) < 0 ||
+                fflush(stdout) == EOF || read_byte(STDIN_FILENO, &ch) != 1 || ch != 'G') {
+                close(gate[1]);
+                int exit_status;
+                pid_t waited;
+                do { waited = waitpid(leader, &exit_status, 0); } while (waited < 0 && errno == EINTR);
+                if (waited != leader || !WIFEXITED(exit_status) || WEXITSTATUS(exit_status) != 0 ||
+                    save_evidence(dir, proof, argv[3], pending, empty, leader, created) != 0) return 2;
+                return puts("empty") == EOF || fflush(stdout) == EOF ? 2 : 0;
+            }
+            status = write_byte(gate[1], 'G') == 1 ? read_byte(setup[0], &ch) : -1;
+        } else {
+            status = -1;
+        }
+        close(gate[1]);
+    }
     close(setup[0]);
     if (status != 0) {
         (void)kill(leader, SIGKILL);
         (void)waitpid(leader, NULL, 0);
         return 2;
     }
-    signal(SIGPIPE, SIG_IGN);
     if (puts("ready") == EOF || fflush(stdout) == EOF) {
         (void)kill(-leader, SIGKILL);
     }
@@ -91,6 +173,7 @@ int main(int argc, char **argv) {
             if (finished == leader) leader_done = 1;
         } while (finished > 0);
         if (finished < 0 && errno == ECHILD) {
+            if (save_evidence(dir, proof, proved ? argv[3] : NULL, pending, empty, leader, created) != 0) return 2;
             if (puts("empty") == EOF || fflush(stdout) == EOF) return 2;
             return 0;
         }

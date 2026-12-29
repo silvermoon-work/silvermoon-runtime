@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { request } from "node:http";
 import type { IncomingMessage } from "node:http";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { startControlled } from "../src/process-host.js";
+import { readTreeEvidence, startControlled } from "../src/process-host.js";
 import { startDaemon } from "../src/index.js";
 import { MemoryReceipts, uuidV7 } from "../src/gateway.js";
 import { Executions } from "../src/executions.js";
@@ -22,6 +23,218 @@ const command = `
   writeFileSync(process.argv[1], String(descendant.pid));
   setInterval(() => {}, 1000);
 `;
+
+it("keeps the business process suspended until the caller records the isolation identity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sm-held-"));
+  const marker = join(dir, "started");
+  const release = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<{ pid: number; created: string }>();
+  const execution = startControlled(
+    process.execPath,
+    ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+    {
+      beforeRelease: async (identity) => {
+        held.resolve(identity);
+        await release.promise;
+      },
+    },
+  );
+  try {
+    const identity = await Promise.race([
+      held.promise,
+      delay(2500, undefined, { ref: false }).then(() => {
+        throw new Error("MONITOR_DID_NOT_HOLD");
+      }),
+    ]);
+    expect(identity.pid).toBeGreaterThan(0);
+    expect(identity.created).toMatch(/^[1-9]\d*$/);
+    await expect(readFile(marker)).rejects.toHaveProperty("code", "ENOENT");
+  } finally {
+    release.resolve();
+    const child = await execution;
+    await expect(child.exited).resolves.toBe("empty");
+    try {
+      await expect(readFile(marker, "utf8")).resolves.toBe("ran");
+    } finally {
+      await rm(marker, { force: true });
+      await rmdir(dir);
+    }
+  }
+}, 12_000);
+
+it("proves the isolated process tree is empty without releasing a rejected start", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sm-reject-held-"));
+  const marker = join(dir, "started");
+  const rejected = new Error("EXECUTION_FACT_NOT_COMMITTED");
+  let pid: number | undefined;
+  try {
+    await expect(
+      startControlled(
+        process.execPath,
+        [
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], 'ran')",
+          marker,
+        ],
+        {
+          beforeRelease: async (identity) => {
+            pid = identity.pid;
+            throw rejected;
+          },
+        },
+      ),
+    ).rejects.toHaveProperty("cause", rejected);
+    expect(pid).toBeDefined();
+    expect(() => process.kill(pid!, 0)).toThrow(/ESRCH/);
+    await expect(readFile(marker)).rejects.toHaveProperty("code", "ENOENT");
+  } finally {
+    await rm(marker, { force: true });
+    await rmdir(dir);
+  }
+}, 12_000);
+
+it("cancels a held execution and releases its lease without executing the command", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sm-cancel-held-"));
+  const marker = join(dir, "started");
+  const resources = new ResourcePool();
+  const held = Promise.withResolvers<{
+    leaseId: string;
+    signal: AbortSignal;
+  }>();
+  const recorded = Promise.withResolvers<void>();
+  const cleanupFailures: string[] = [];
+  const executions = new Executions(
+    resources,
+    () => {},
+    (id) => {
+      cleanupFailures.push(id);
+    },
+  );
+  const started = executions.start(
+    "A",
+    "held",
+    ["shared"],
+    process.execPath,
+    ["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+    {
+      beforeRelease: async (_identity, leaseId, signal) => {
+        held.resolve({ leaseId, signal });
+        await recorded.promise;
+      },
+    },
+  );
+  const result = started.then(
+    () => "started",
+    (error: unknown) => error,
+  );
+  try {
+    const launch = await Promise.race([
+      held.promise,
+      delay(2500, undefined, { ref: false }).then(() => {
+        throw new Error("MONITOR_DID_NOT_HOLD");
+      }),
+    ]);
+    expect(launch.leaseId).toBeTruthy();
+    expect(resources.reserve("B", "other", ["shared"])).toBeUndefined();
+    await expect(executions.cancel("held")).resolves.toBeUndefined();
+    expect(launch.signal.aborted).toBe(true);
+    expect(await result).toHaveProperty("code", "UNAVAILABLE");
+    expect(resources.hasLease("A")).toBe(false);
+    expect(cleanupFailures).toEqual([]);
+    await expect(readFile(marker)).rejects.toHaveProperty("code", "ENOENT");
+  } finally {
+    recorded.resolve();
+    await result;
+    await executions.close();
+    await rm(marker, { force: true });
+    await rmdir(dir);
+  }
+}, 12_000);
+
+it.each([false, true])(
+  "writes native tree-empty evidence after the Daemon owner dies (released: %s)",
+  async (released) => {
+    const dir = await makeTestHome("sm-evidence-");
+    const id = randomUUID();
+    const evidence = { directory: dir, id };
+    const marker = join(dir, "descendant");
+    const record = join(dir, "identity.json");
+    const program = `
+      import { writeFileSync } from "node:fs";
+      import { startControlled } from "@silvermoon-ai/runtime-daemon";
+      const [command, marker, record, directory, id, released] = process.argv.slice(1);
+      setInterval(() => {}, 1000);
+      await startControlled(process.execPath, ["-e", command, marker], {
+        evidence: { directory, id },
+        async beforeRelease(identity) {
+          writeFileSync(record, JSON.stringify(identity));
+          if (released === "false") await new Promise(() => {});
+        },
+      });
+    `;
+    const owner = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        program,
+        command,
+        marker,
+        record,
+        dir,
+        id,
+        String(released),
+      ],
+      { stdio: "ignore", windowsHide: true },
+    );
+    const exited = once(owner, "exit");
+    try {
+      await expect
+        .poll(
+          async () => {
+            const bytes = await readFile(record, "utf8").catch(() => "");
+            return bytes.length;
+          },
+          { timeout: 5000 },
+        )
+        .toBeGreaterThan(0);
+      const identity: { pid: number; created: string } = JSON.parse(
+        await readFile(record, "utf8"),
+      );
+      const descendant = released ? await pidFrom(marker) : undefined;
+      await expect(readTreeEvidence(evidence, identity)).resolves.toBe(
+        "unknown",
+      );
+      owner.kill("SIGKILL");
+      await exited;
+      await expect
+        .poll(() => readTreeEvidence(evidence, identity), { timeout: 5000 })
+        .toBe("empty");
+      await expect(
+        readTreeEvidence(evidence, { ...identity, created: "1" }),
+      ).resolves.toBe("unknown");
+      expect(() => process.kill(identity.pid, 0)).toThrow(/ESRCH/);
+      if (descendant !== undefined)
+        expect(() => process.kill(descendant, 0)).toThrow(/ESRCH/);
+      else
+        await expect(readFile(marker)).rejects.toHaveProperty("code", "ENOENT");
+    } finally {
+      if (owner.exitCode === null && owner.signalCode === null)
+        owner.kill("SIGKILL");
+      await exited;
+      for (const file of [
+        record,
+        marker,
+        join(dir, `${id}.empty`),
+        join(dir, `${id}.pending`),
+      ])
+        await rm(file, { force: true });
+      if (process.platform === "win32") await rmdir(join(dir, "run"));
+      await rmdir(dir);
+    }
+  },
+  15_000,
+);
 
 it.each(["crash", "hang"])(
   "AC-9 isolation closes A streams and trees on %s while B and Home respond",
