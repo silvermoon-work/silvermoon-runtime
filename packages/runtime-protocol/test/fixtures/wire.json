@@ -1,0 +1,127 @@
+[
+  {
+    "caseId": "AC6-RPC-home",
+    "source": "P §2.2, §3.01",
+    "channel": "json",
+    "kind": "request",
+    "input": {
+      "jsonrpc": "2.0",
+      "id": "01952cb3-4272-7fc2-8daa-45c5db338942",
+      "method": "squad.list",
+      "params": { "page": { "limit": 1, "cursor": null } }
+    },
+    "expected": { "ok": true }
+  },
+  {
+    "caseId": "AC6-RPC-notification",
+    "source": "P §2.2, §3.01",
+    "channel": "json",
+    "kind": "request",
+    "input": {
+      "jsonrpc": "2.0",
+      "method": "squad.list",
+      "params": { "page": { "limit": 1, "cursor": null } }
+    },
+    "expected": {
+      "ok": false,
+      "issue": { "rule": "schema.required", "path": "/id" }
+    }
+  },
+  {
+    "caseId": "AC7-CORE-fixed",
+    "source": "P §4.09",
+    "channel": "json",
+    "kind": "request",
+    "input": {
+      "jsonrpc": "2.0",
+      "id": "01952cb3-4272-7fc2-8daa-45c5db338942",
+      "method": "batch",
+      "params": {
+        "squadId": "01952cb3-4270-7fc2-8daa-45c5db338940",
+        "mode": {
+          "kind": "read",
+          "snapshot": { "kind": "fixed", "bundleCid": "bafy-fixed" }
+        },
+        "operations": [{ "method": "squad.get", "params": {} }]
+      }
+    },
+    "expected": {
+      "ok": false,
+      "issue": { "rule": "batch.snapshot", "path": "/params/mode/snapshot" }
+    }
+  },
+  {
+    "caseId": "AC8-SSE-runtime",
+    "source": "P §11.72",
+    "channel": "sse",
+    "kind": "event",
+    "input": { "event": "runtime", "data": { "runtimeId": "r1", "rev": 0 } },
+    "expected": { "ok": true }
+  },
+  {
+    "caseId": "AC8-SSE-extra",
+    "source": "P §11.72",
+    "channel": "sse",
+    "kind": "event",
+    "input": {
+      "event": "bundle",
+      "data": {
+        "cid": "bafy-bundle",
+        "generation": "01952cb3-4271-7fc2-8daa-45c5db338941"
+      }
+    },
+    "expected": {
+      "ok": false,
+      "issue": { "rule": "schema.extra", "path": "/data/generation" }
+    }
+  },
+  {
+    "caseId": "AC8-file-all",
+    "source": "P §2.3, §4.23",
+    "channel": "file",
+    "kind": "file",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "01952cb3-4272-7fc2-8daa-45c5db338942",
+      "method": "wiki.get",
+      "params": {
+        "squadId": "01952cb3-4270-7fc2-8daa-45c5db338940",
+        "snapshot": { "kind": "latest" },
+        "path": "index.md",
+        "range": { "kind": "all" }
+      }
+    },
+    "input": {
+      "path": "index.md",
+      "size": 6,
+      "offset": 0,
+      "length": 6,
+      "ref": "wiki:r1"
+    },
+    "expected": { "ok": true }
+  },
+  {
+    "caseId": "AC8-file-path-mismatch",
+    "source": "P §2.3, §7.57",
+    "channel": "file",
+    "kind": "file",
+    "request": {
+      "jsonrpc": "2.0",
+      "id": "01952cb3-4272-7fc2-8daa-45c5db338942",
+      "method": "artifact.read",
+      "params": {
+        "squadId": "01952cb3-4270-7fc2-8daa-45c5db338940",
+        "taskId": "t1",
+        "stageId": "test",
+        "submissionId": 1,
+        "path": "index.md",
+        "range": { "kind": "bytes", "offset": 2, "length": 1 }
+      }
+    },
+    "input": { "path": "other.md", "size": 6, "offset": 2, "length": 1 },
+    "expected": {
+      "ok": false,
+      "issue": { "rule": "file.path", "path": "/path" }
+    }
+  }
+]
