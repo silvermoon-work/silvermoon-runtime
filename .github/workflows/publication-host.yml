@@ -8,9 +8,11 @@ on:
       - packages/runtime-daemon/**
       - packages/runtime-protocol/**
       - src/**
+      - test/agent.mjs
       - test/guarded-execution.mjs
       - test/publication-host.mjs
       - test/publication-crash.mjs
+      - test/runner-crash-child.mjs
 permissions:
   contents: read
 jobs:

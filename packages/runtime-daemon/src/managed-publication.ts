@@ -39,7 +39,7 @@ import { fileDigest, readCheckerInput } from "./checker-input.js";
 import type { BusinessSpec, Executions } from "./executions.js";
 import { abortable } from "./supervisor.js";
 import type { CheckResult } from "../../../dist/checker.js";
-import type { WorkerResult } from "../../../dist/worker.js";
+import type { History, WorkerResult } from "../../../dist/worker.js";
 import type { WorkerTools } from "./mcp.js";
 import {
   stagingTool,
@@ -61,6 +61,33 @@ const receiptKey = (
   dispatchId: string,
 ) => canonical(["terminal-receipt", generation, executionId, dispatchId]);
 const workerBasisKey = (id: string) => canonical(["worker-basis", id]);
+const checkerBasisKey = (id: string) => canonical(["checker-basis", id]);
+const workerHistoryKey = (target: WorkerTarget) =>
+  canonical([
+    "worker-history",
+    target.generation,
+    target.taskId,
+    target.stageId,
+    target.role,
+    target.assignment.kind,
+    checkerFingerprint(target.context.upstream),
+    ...(target.assignment.kind === "review"
+      ? [target.assignment.submissionId, target.assignment.gateId]
+      : []),
+  ]);
+function decodeWorkerHistory(value: unknown): History | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (
+    !record(value) ||
+    typeof value["compatibility"] !== "string" ||
+    typeof value["sessionId"] !== "string"
+  )
+    throw new BusinessError("UNAVAILABLE");
+  return {
+    compatibility: value["compatibility"],
+    sessionId: value["sessionId"],
+  };
+}
 
 const nativeId =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -614,7 +641,13 @@ export async function managedPublication(
             prior.generation !== generation ||
             prior.status === "finished" ||
             (!prior.launch &&
-              !journal.fact("sessions", scope, workerBasisKey(prior.id)))
+              !journal.fact(
+                "sessions",
+                scope,
+                prior.kind === "worker"
+                  ? workerBasisKey(prior.id)
+                  : checkerBasisKey(prior.id),
+              ))
           )
             continue;
           const launch = prior.launch;
@@ -818,6 +851,7 @@ export async function managedPublication(
       const { generation, taskId, stageId, role } = target;
       const timestamp = Date.now();
       const id = uuidV7(timestamp);
+      const historyKey = workerHistoryKey(target);
       const currentPolicy = policy(scope);
       const value: ExecutionFact = {
         id,
@@ -860,12 +894,30 @@ export async function managedPublication(
             !(await app.workerCurrent(host.reader(base.root), target))
           )
             return { candidate: base.root, generation, result: false };
+          const previous = journal.fact("sessions", scope, historyKey);
           return {
             candidate: base.root,
             generation,
-            result: true,
+            result: {
+              history:
+                target.assignment.kind === "proposal" &&
+                target.assignment.baseSubmissionId === null
+                  ? null
+                  : (previous?.value ?? null),
+            },
             facts: [
               writeExecution(scope, value),
+              ...(previous?.value
+                ? [
+                    {
+                      table: "sessions" as const,
+                      key: historyKey,
+                      version:
+                        journal.factVersion("sessions", scope, historyKey) + 1,
+                      value: null,
+                    },
+                  ]
+                : []),
               {
                 table: "sessions",
                 key: workerBasisKey(id),
@@ -879,7 +931,7 @@ export async function managedPublication(
           };
         },
       });
-      if (claimed !== true) return;
+      if (!record(claimed)) return;
       const run: NonNullable<ReturnType<typeof workers.get>> = {
         scope,
         target,
@@ -910,6 +962,7 @@ export async function managedPublication(
         let prompted = false;
         const stopDeadline = AbortSignal.timeout(45_000);
         try {
+          const history = decodeWorkerHistory(claimed["history"]);
           const binding = worker.resolveBinding(
             Object.hasOwn(currentPolicy.roleBindings, role)
               ? (currentPolicy.roleBindings[role] ?? null)
@@ -989,6 +1042,7 @@ export async function managedPublication(
               binding,
               cwd: target.cwd,
               scope: [terminal],
+              ...(history ? { history } : {}),
               rolePrompt: rolePrompt.join("\n\n"),
               prompt: JSON.stringify({
                 squadId: scope,
@@ -1118,7 +1172,7 @@ export async function managedPublication(
                   headers: [
                     { name: "Authorization", value: `Bearer ${token}` },
                   ],
-                  refreshed: false,
+                  refreshed: true,
                   confirm: async (abort) => {
                     const stopped = () => discovery.resolve(false);
                     abort.addEventListener("abort", stopped, { once: true });
@@ -1193,6 +1247,8 @@ export async function managedPublication(
             fault ?? result?.diagnostics[0] ?? "EXECUTION_RECEIPT_MISSING",
             busy,
             prompted,
+            false,
+            result?.receipt === "confirmed" ? result.history : null,
           );
         } finally {
           await run.draft?.release();
@@ -1209,6 +1265,7 @@ export async function managedPublication(
       busy: boolean,
       prompted: boolean,
       recovery = false,
+      history: History | null = null,
     ) {
       if (!app) throw new BusinessError("UNAVAILABLE");
       const { generation, taskId } = target;
@@ -1255,11 +1312,12 @@ export async function managedPublication(
                 report("DEPENDENCY_FAILURE");
                 return "unknown";
               })) === "empty");
-          const confirmed = !!journal.fact(
+          const receipt = journal.fact(
             "sessions",
             scope,
             receiptKey(generation, id, id),
-          );
+          )?.value;
+          const confirmed = !!receipt;
           const current =
             (!prior.revoked || recovery) &&
             (await app.workerCurrent(host.reader(base.root), target));
@@ -1300,7 +1358,28 @@ export async function managedPublication(
               candidate: base.root,
               generation,
               result: null,
-              facts: [writeExecution(scope, next)],
+              facts: [
+                writeExecution(scope, next),
+                ...(history &&
+                isolated &&
+                prior.andonRev === undefined &&
+                record(receipt) &&
+                receipt["method"] !== "task.raiseAndon"
+                  ? [
+                      {
+                        table: "sessions" as const,
+                        key: workerHistoryKey(target),
+                        value: history,
+                        version:
+                          journal.factVersion(
+                            "sessions",
+                            scope,
+                            workerHistoryKey(target),
+                          ) + 1,
+                      },
+                    ]
+                  : []),
+              ],
             };
           const draft = await host.draft(base.root);
           try {
@@ -1397,7 +1476,15 @@ export async function managedPublication(
             candidate: base.root,
             generation,
             result: true,
-            facts: [writeExecution(scope, value)],
+            facts: [
+              writeExecution(scope, value),
+              {
+                table: "sessions",
+                key: checkerBasisKey(id),
+                version: 1,
+                value: checkerFingerprint(target),
+              },
+            ],
           };
         },
       });
@@ -1489,11 +1576,16 @@ export async function managedPublication(
       target: CheckerTarget,
       result: CheckResult,
       resourceBusy: boolean,
+      recovery = false,
     ) {
       if (!app || !checker) throw new BusinessError("UNAVAILABLE");
       const { generation, taskId } = target;
       const timestamp = Date.now();
-      const key = canonical(["checker-terminal", id]);
+      const key = canonical(
+        recovery
+          ? ["checker-recovery-terminal", runtimeId, id]
+          : ["checker-terminal", id],
+      );
       await journal.execute({
         key,
         fingerprint: checkerFingerprint(result),
@@ -1526,7 +1618,7 @@ export async function managedPublication(
                 return "unknown";
               })) === "empty");
           const current =
-            !prior.revoked &&
+            (!prior.revoked || recovery) &&
             (await app.checkCurrent(host.reader(base.root), target));
           const outcome: CheckResult = !isolated
             ? { kind: "error", diagnostic: "PROCESS_CLEANUP_UNCONFIRMED" }
@@ -2060,29 +2152,50 @@ export async function managedPublication(
         bundleCid: root,
       };
     };
-    if (worker && app) {
+    if (app && (worker || checker)) {
       for (const scope of journal.scopes()) {
         if (journal.blocked(scope)) continue;
         const { root, generation } = journal.checkpoint(scope);
         if (!root || !generation) continue;
         const interrupted = activeExecutions(scope, generation).filter(
           (entry) =>
-            entry.kind === "worker" &&
             entry.isolated &&
             entry.andonRev === undefined &&
             entry.result.kind === "error" &&
             entry.result.code === "EXECUTION_RECEIPT_MISSING",
         );
         if (!interrupted.length) continue;
-        const targets = await app.workerTargets(host.reader(root));
+        const reader = host.reader(root);
+        const workerTargets = worker ? await app.workerTargets(reader) : [];
+        const checkerTargets = checker ? await app.checkerTargets(reader) : [];
         for (const entry of interrupted) {
+          if (entry.kind === "check") {
+            const basis = journal.fact(
+              "sessions",
+              scope,
+              checkerBasisKey(entry.id),
+            )?.value;
+            const target = checkerTargets.find(
+              (target) => checkerFingerprint(target) === basis,
+            );
+            if (target)
+              await settleCheck(
+                scope,
+                entry.id,
+                target,
+                { kind: "error", diagnostic: "EXECUTION_RECEIPT_MISSING" },
+                false,
+                true,
+              );
+            continue;
+          }
           const saved = journal.fact(
             "sessions",
             scope,
             workerBasisKey(entry.id),
           )?.value;
           if (!record(saved)) continue;
-          const target = targets.find(
+          const target = workerTargets.find(
             (target) =>
               target.taskId === entry.taskId &&
               target.stageId === entry.stageId &&

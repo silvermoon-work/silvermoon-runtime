@@ -6,7 +6,7 @@ import { request } from "node:http";
 import { text } from "node:stream/consumers";
 import { wire } from "./acp-schema.mjs";
 
-const [mode, stateFile, traceFile] = process.argv.slice(2);
+const [mode, stateFile, traceFile, reviewControl] = process.argv.slice(2);
 const trace = async (...fields) => {
   if (traceFile) await appendFile(traceFile, `${JSON.stringify(fields)}\n`);
 };
@@ -57,6 +57,7 @@ const options = [
 let sessionId;
 let mcp;
 let mcpSession;
+let runtimeSquad;
 let discoveredTools;
 let prompt;
 let initialized = false;
@@ -152,6 +153,11 @@ for await (const line of createInterface({
     wire("session/request_permission", result, true);
     settlements.set(id, (settlements.get(id) ?? 0) + 1);
     if (settlements.get(id) !== 1) process.exit(60);
+    if (mode === "runtime-parallel-andon" && id === 102) {
+      if (result.outcome.outcome !== "cancelled") process.exit(62);
+      respond(prompt, { stopReason: "cancelled" });
+      continue;
+    }
     if (id === 97) {
       if (result.outcome.outcome !== "cancelled") process.exit(62);
       continue;
@@ -217,7 +223,7 @@ for await (const line of createInterface({
           }
         : {}),
       agentCapabilities: {
-        loadSession: mode === "load" || missing,
+        loadSession: ["load", "runtime-rework"].includes(mode) || missing,
         mcpCapabilities: { http: mode !== "http" },
         ...(mode.startsWith("auth") ? { auth: { status: {} } } : {}),
         sessionCapabilities: {
@@ -281,7 +287,9 @@ for await (const line of createInterface({
     )
       process.exit(69);
     if (
-      (method === "session/load" && mode !== "load" && !missing) ||
+      (method === "session/load" &&
+        !["load", "runtime-rework"].includes(mode) &&
+        !missing) ||
       (method === "session/resume" && mode !== "resume")
     )
       process.exit(69);
@@ -326,7 +334,8 @@ for await (const line of createInterface({
       sessionId = await readFile(stateFile, "utf8");
       if (
         params.sessionId !== sessionId ||
-        params.systemPrompt.content[0].text !== "role-v2"
+        (!mode.startsWith("runtime-") &&
+          params.systemPrompt.content[0].text !== "role-v2")
       )
         process.exit(71);
       update({
@@ -351,7 +360,7 @@ for await (const line of createInterface({
       });
     respond(id, {
       ...(method === "session/new" ? { sessionId } : {}),
-      ...(mode === "fixed"
+      ...(["fixed", "runtime-fixed"].includes(mode)
         ? {}
         : {
             configOptions:
@@ -385,6 +394,7 @@ for await (const line of createInterface({
       const { squadId, assignment, basis, feedback } = JSON.parse(
         params.prompt[0].text,
       );
+      runtimeSquad = squadId;
       const runTool = async (name, args) => {
         const reply = await call("tools/call", { name, arguments: args });
         const response = await reply.json();
@@ -394,6 +404,12 @@ for await (const line of createInterface({
         }
         return response.result.structuredContent;
       };
+      if (mode === "runtime-note-only") {
+        await runTool("note.save", { squadId, text: "not a submission" });
+        await trace("note-saved");
+        respond(id, { stopReason: "end_turn" });
+        continue;
+      }
       if (
         discoveredTools.includes("task.resolveAndon") ||
         discoveredTools.includes("ipab.stage.put") !==
@@ -406,6 +422,15 @@ for await (const line of createInterface({
         taskId: assignment.taskId,
         stageId: assignment.stageId,
       };
+      if (mode === "runtime-raise") {
+        await runTool("task.raiseAndon", {
+          squadId,
+          generation: basis.generation,
+          expectedTaskRev: basis.taskRev,
+          reason: "crash while cancelling",
+        });
+        continue;
+      }
       if (assignment.kind === "proposal") {
         const revising = assignment.baseSubmissionId !== null;
         if (
@@ -422,12 +447,13 @@ for await (const line of createInterface({
             path: "preserved.md",
             base64: Buffer.from("keep across rework\n").toString("base64"),
           });
-        const bytes =
-          mode === "runtime-rework"
-            ? revising
-              ? "yes"
-              : "X"
-            : "controlled delivery\n";
+        const bytes = ["runtime-rework", "runtime-parallel-andon"].includes(
+          mode,
+        )
+          ? revising
+            ? "yes"
+            : "X"
+          : "controlled delivery\n";
         const source = await runTool("ipab.stage.put", {
           path: "result.md",
           base64: Buffer.from(bytes).toString("base64"),
@@ -448,6 +474,35 @@ for await (const line of createInterface({
         if (!outcome.error && !outcome.result?.isError) process.exit(80);
         await trace("duplicate-denied");
       } else {
+        if (mode === "runtime-parallel-andon") {
+          // Keep the ACP receive loop open while the test waits for both launches.
+          void fetch(reviewControl)
+            .then(async (reply) => {
+              if (!reply.ok) throw new Error("Review barrier failed");
+              if ((await reply.text()) === "andon") {
+                await runTool("task.raiseAndon", {
+                  squadId,
+                  generation: basis.generation,
+                  expectedTaskRev: basis.taskRev,
+                  reason: "parallel stop fixture",
+                });
+                return;
+              }
+              await runTool("task.stage.submission.review", {
+                ...common,
+                submissionId: assignment.submissionId,
+                gateId: assignment.gateId,
+                decision: { kind: "approve", comment: "controlled review" },
+                reviewAs: { kind: "worker" },
+              });
+              respond(id, { stopReason: "end_turn" });
+            })
+            .catch(async (error) => {
+              await trace("review-control-error", error.message);
+              process.exit(84);
+            });
+          continue;
+        }
         const attachment = await runTool("artifact.list", {
           squadId,
           taskId: assignment.taskId,
@@ -516,6 +571,14 @@ for await (const line of createInterface({
         method: "auth/status_update",
         params: { state: "unauthenticated" },
       });
+  } else if (method === "session/cancel" && mode === "runtime-parallel-andon") {
+    const reply = await call("tools/call", {
+      name: "note.save",
+      arguments: { squadId: runtimeSquad, text: "late write" },
+    });
+    if (reply.status !== 401) process.exit(85);
+    await trace("revoked-grant-denied");
+    requestPermission("allow_once", 102);
   } else if (
     method === "session/cancel" &&
     ["cancel", "drift", "auth-running"].includes(mode) &&
