@@ -782,6 +782,33 @@ it("keeps prepared sources inert and rejects a failed or oversized upload before
   expect(rpc).not.toHaveBeenCalled();
 });
 
+it("accounts for the adapter's CID bound before staging any source", async () => {
+  const rpc = vi.fn();
+  const prepare = vi.fn(prepareSource);
+  const client = createClient({ transport: transport({ rpc }) });
+  const options = {
+    target,
+    limits: { ...limits, maxRequestBytes: 600 },
+    prepareSource: prepare,
+    preset: pack(),
+  };
+  await expect(
+    client.importPreset({
+      ...options,
+      maxSourceCidLength: 128,
+    }),
+  ).rejects.toMatchObject({ kind: "limit" });
+  expect(prepare).not.toHaveBeenCalled();
+  await expect(
+    client.importPreset({
+      ...options,
+      maxSourceCidLength: 1,
+    }),
+  ).rejects.toMatchObject({ kind: "input" });
+  expect(prepare).toHaveBeenCalledTimes(1);
+  expect(rpc).not.toHaveBeenCalled();
+});
+
 it("rejects Wiki destinations that collide as a file and directory", async () => {
   const rpc = vi.fn();
   const prepare = vi.fn(prepareSource);

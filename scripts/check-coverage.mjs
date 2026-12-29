@@ -16,7 +16,12 @@ const measured = new Set(
     .filter((key) => key !== "total")
     .map((file) => relative(root, file)),
 );
-for (const name of ["runtime-protocol", "runtime-client", "runtime-daemon"]) {
+for (const name of [
+  "runtime-protocol",
+  "runtime-client",
+  "runtime-daemon",
+  "silvermoon-cli",
+]) {
   for (const file of readdirSync(join(root, name, "src"), {
     recursive: true,
     withFileTypes: true,

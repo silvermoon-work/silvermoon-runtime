@@ -1,0 +1,14 @@
+{
+  "name": "@silvermoon-ai/silvermoon-cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "silvermoon-cli": "./dist/bin.js"
+  },
+  "dependencies": {
+    "@silvermoon-ai/runtime-client": "0.0.0",
+    "@silvermoon-ai/runtime-protocol": "0.0.0",
+    "jsonc-parser": "3.3.1"
+  }
+}
