@@ -11,6 +11,7 @@ const ajv = new Ajv2020({ strict: false }).addSchema(schema, "acp-v1");
 const requests = new Map([
   ["initialize", ["InitializeRequest", "InitializeResponse"]],
   ["auth/status", ["AuthStatusRequest", "AuthStatusResponse"]],
+  ["auth/status_update", ["AuthStatusUpdateNotification"]],
   ["session/options", ["SessionOptionsRequest", "SessionOptionsResponse"]],
   ["session/new", ["NewSessionRequest", "NewSessionResponse"]],
   ["session/load", ["LoadSessionRequest", "LoadSessionResponse"]],

@@ -171,7 +171,7 @@ export class AdapterDirectory {
   async list(
     page: Params<"adapter.list">["page"],
   ): Promise<Result<"adapter.list">> {
-    if (!Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 100)
+    if (!Number.isSafeInteger(page.limit) || page.limit < 1)
       fail("PAGE_INVALID");
     const { rows, digest } = await this.#snapshot();
     let offset = 0;
@@ -182,8 +182,9 @@ export class AdapterDirectory {
       offset = Number(match[2]);
       if (offset >= rows.length) fail("PAGE_INVALID");
     }
+    const end = offset + Math.min(page.limit, 100);
     const items = await Promise.all(
-      rows.slice(offset, offset + page.limit).map(async (row) => {
+      rows.slice(offset, end).map(async (row) => {
         const previous = this.#probed.get(row.id);
         const program = previous
           ? await identity(row.command, false).catch(() => "missing")
@@ -280,12 +281,14 @@ export class AdapterDirectory {
       const caps = await initialize(conn, (value) => {
         result.capabilities = value;
       });
+      if (conn.fault) fail(conn.fault);
       result.status = "available";
       let configs: Config[] | null = null;
       if (caps.options) {
         const { value } = await conn.call("session/options", {
           cwd: row.startDir,
         });
+        if (conn.fault) fail(conn.fault);
         configs = configOptions(value.configOptions);
       }
       const selected = modelOption(configs);
@@ -317,6 +320,7 @@ export class AdapterDirectory {
       }
     } catch (error) {
       result.diagnostic = diagnostic(error, "PROBE_ERROR");
+      if (result.diagnostic === "AUTH_REQUIRED") result.status = "unavailable";
     } finally {
       clear();
       if (child && !(await child.stop())) {

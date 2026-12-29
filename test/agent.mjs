@@ -1,9 +1,12 @@
 import { createInterface } from "node:readline";
-import { readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { wire } from "./acp-schema.mjs";
 
-const [mode, stateFile] = process.argv.slice(2);
+const [mode, stateFile, traceFile] = process.argv.slice(2);
+const trace = async (...fields) => {
+  if (traceFile) await appendFile(traceFile, `${JSON.stringify(fields)}\n`);
+};
 const send = (value) => {
   if (value.method) wire(value.method, value.params);
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...value })}\n`);
@@ -41,6 +44,7 @@ let mcp;
 let prompt;
 let initialized = false;
 let permission = 0;
+const settlements = new Map();
 const missing = [
   "missing-history",
   "other-missing",
@@ -91,6 +95,19 @@ for await (const line of createInterface({
 })) {
   const { id, method, params, result, error } = JSON.parse(line);
   if (method) {
+    const observed =
+      method === "session/set_config_option"
+        ? [params.configId, params.value, params.type ?? null]
+        : method === "session/prompt"
+          ? [params.prompt[0]?.text]
+          : ["session/new", "session/load", "session/resume"].includes(method)
+            ? [params.sessionId ?? null, params.systemPrompt.content[0]?.text]
+            : [];
+    await trace(method, ...observed);
+  } else {
+    await trace("reverse/reply", id, result?.outcome ?? error?.code);
+  }
+  if (method) {
     wire(method, params);
     if (id !== undefined) incoming.set(id, method);
   }
@@ -100,14 +117,25 @@ for await (const line of createInterface({
       continue;
     }
     wire("session/request_permission", result, true);
+    settlements.set(id, (settlements.get(id) ?? 0) + 1);
+    if (settlements.get(id) !== 1) process.exit(60);
+    if (id === 97) {
+      if (result.outcome.outcome !== "cancelled") process.exit(62);
+      continue;
+    }
     if (mode === "routing" && id === 99) {
       if (result.outcome.outcome !== "cancelled") process.exit(77);
       requestPermission("allow_once", 100);
       continue;
     }
     if (id !== permission) process.exit(61);
-    if (mode === "cancel") {
+    if (mode === "cancel" || mode === "auth-running") {
       if (result.outcome.outcome !== "cancelled") process.exit(62);
+      continue;
+    }
+    if (mode === "policy-denied") {
+      if (result.outcome.optionId !== "deny") process.exit(64);
+      respond(prompt, { stopReason: "end_turn" });
       continue;
     }
     if (id === 100) {
@@ -138,21 +166,61 @@ for await (const line of createInterface({
     respond(id, {
       protocolVersion: mode === "version" ? 2 : 1,
       agentInfo: { name: "controlled", version: "1" },
+      ...(["auth-interactive", "auth-ready"].includes(mode)
+        ? {
+            authMethods: [
+              {
+                id: "sign-in",
+                name: "Sign in",
+                type: mode === "auth-interactive" ? "terminal" : "agent",
+              },
+            ],
+          }
+        : {}),
       agentCapabilities: {
         loadSession: mode === "load" || missing,
         mcpCapabilities: { http: mode !== "http" },
-        ...(mode === "auth" ? { auth: { status: {} } } : {}),
+        ...(mode.startsWith("auth") ? { auth: { status: {} } } : {}),
         sessionCapabilities: {
-          systemPrompt: mode === "append" ? null : {},
+          ...(mode === "append-absent"
+            ? {}
+            : { systemPrompt: mode === "append" ? null : {} }),
           ...(mode === "probe-no-options" ? {} : { options: {} }),
           ...(mode === "resume" || mode === "load" ? { resume: {} } : {}),
         },
       },
     });
   } else if (!initialized) process.exit(66);
-  else if (method === "auth/status" && mode === "auth")
-    respond(id, { state: "unauthenticated" });
-  else if (method === "session/options" && mode === "probe") {
+  else if (method === "auth/status" && mode.startsWith("auth")) {
+    // Keep paired frames in one write batch so response handling cannot hide wire order.
+    process.stdout.cork();
+    if (mode === "auth-newer-response")
+      send({
+        method: "auth/status_update",
+        params: { state: "unauthenticated" },
+      });
+    respond(id, {
+      state: ["auth", "auth-interactive"].includes(mode)
+        ? "unauthenticated"
+        : "authenticated",
+    });
+    if (mode === "auth-newer-update")
+      send({
+        method: "auth/status_update",
+        params: { state: "unauthenticated" },
+      });
+    process.stdout.uncork();
+  } else if (method === "session/options" && mode === "probe-auth")
+    send({ id, error: { code: -32000, message: "Authentication required" } });
+  else if (method === "session/options" && mode === "auth-probe-expired") {
+    process.stdout.cork();
+    respond(id, { configOptions: options });
+    send({
+      method: "auth/status_update",
+      params: { state: "unauthenticated" },
+    });
+    process.stdout.uncork();
+  } else if (method === "session/options" && mode === "probe") {
     if (Object.keys(params).join(",") !== "cwd") process.exit(67);
     respond(id, { configOptions: options });
   } else if (
@@ -162,7 +230,7 @@ for await (const line of createInterface({
   ) {
     if (
       mode.startsWith("probe") ||
-      ["append", "http", "version", "auth"].includes(mode)
+      ["append", "append-absent", "http", "version", "auth"].includes(mode)
     )
       process.exit(68);
     if (
@@ -171,6 +239,11 @@ for await (const line of createInterface({
       params.mcpServers.length !== 1 ||
       params.mcpServers[0].name !== "worker" ||
       params.cwd !== process.cwd()
+    )
+      process.exit(69);
+    if (
+      (method === "session/load" && mode !== "load" && !missing) ||
+      (method === "session/resume" && mode !== "resume")
     )
       process.exit(69);
     [mcp] = params.mcpServers;
@@ -213,7 +286,21 @@ for await (const line of createInterface({
         content: { type: "text", text: "historical text" },
       });
     }
+    if (mode === "load" || mode === "resume") {
+      const forbidden = await call("tools/call", {
+        name: "submit",
+        arguments: {},
+      });
+      await trace("mcp/prepared", forbidden.status);
+      if (forbidden.status !== 403) process.exit(70);
+      requestPermission("allow_once", 97);
+    }
     await writeFile(stateFile, sessionId);
+    if (mode === "auth-expired")
+      send({
+        method: "auth/status_update",
+        params: { state: "unauthenticated" },
+      });
     respond(id, {
       ...(method === "session/new" ? { sessionId } : {}),
       ...(mode === "fixed"
@@ -269,11 +356,17 @@ for await (const line of createInterface({
       continue;
     }
     requestPermission("allow_once", 100);
+    if (mode === "auth-running")
+      send({
+        method: "auth/status_update",
+        params: { state: "unauthenticated" },
+      });
   } else if (
     method === "session/cancel" &&
-    ["cancel", "drift"].includes(mode) &&
+    ["cancel", "drift", "auth-running"].includes(mode) &&
     id === undefined
   ) {
+    if (mode !== "drift" && settlements.get(100) !== 1) process.exit(62);
     respond(prompt, { stopReason: "cancelled" });
   } else process.exit(75);
 }

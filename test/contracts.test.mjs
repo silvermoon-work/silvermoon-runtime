@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
   mkdtemp,
+  open,
   readdir,
   readFile,
+  readlink,
   writeFile,
   rm,
   rename,
@@ -63,6 +65,7 @@ test("G8: local discovery results conform to upstream public Adapter schemas", a
     }),
   );
   const directory = new AdapterDirectory(home, linuxSupervisor);
+  const original = await readFile(join(home, "adapters.json"));
   const page = { limit: 1, cursor: null };
   const list = await directory.list(page);
   const homeCall = requestCheck("adapter.list", { page });
@@ -82,6 +85,38 @@ test("G8: local discovery results conform to upstream public Adapter schemas", a
   assert.equal(responseCheck("adapter.list", { page }, list), true);
   assert.equal(list.items[0].status, "unprobed");
   assert.equal(typeof list.next, "string");
+  await t.test("the public page limit is not capped at 100", async () => {
+    const params = { page: { limit: 101, cursor: null } };
+    assert.equal(requestCheck("adapter.list", params).ok, true);
+    const adapters = Array.from({ length: 102 }, (_, i) => ({
+      ...registration,
+      id: `agent-${String(i).padStart(3, "0")}`,
+    }));
+    await writeFile(
+      join(home, "adapters.json"),
+      JSON.stringify({ version: 1, adapters }),
+    );
+    try {
+      const first = await directory.list(params.page);
+      assert.equal(responseCheck("adapter.list", params, first), true);
+      assert.ok(
+        first.items.length > 0 && first.items.length <= params.page.limit,
+      );
+      const tail = {
+        page: { limit: Number.MAX_SAFE_INTEGER, cursor: first.next },
+      };
+      assert.equal(requestCheck("adapter.list", tail).ok, true);
+      const last = await directory.list(tail.page);
+      assert.equal(responseCheck("adapter.list", tail, last), true);
+      assert.deepEqual(
+        [...first.items, ...last.items].map(({ id }) => id),
+        adapters.map(({ id }) => id),
+      );
+      assert.equal(last.next, null);
+    } finally {
+      await writeFile(join(home, "adapters.json"), original);
+    }
+  });
   assert.equal(
     responseCheck("adapter.list", { page }, { ...list, next: 1 }),
     false,
@@ -189,7 +224,8 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   const { identity, linuxSupervisor } = await import("../dist/process.js");
   const home = await mkdtemp(join(tmpdir(), "sm-adapters-"));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const args = [fixture("./agent.mjs").pathname, "probe"];
+  const traceFile = join(home, "probe.trace");
+  const args = [fixture("./agent.mjs").pathname, "probe", "", traceFile];
   const launcher = join(home, "agent");
   const launch = async (label) => {
     const next = join(home, "agent-next");
@@ -293,7 +329,30 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
     "OPTIONS_UNVERIFIED",
   );
   assert.deepEqual(await readFile(configFile), original);
-  await config([{ ...adapter, name: "renamed" }]);
+  await config([adapter, { ...adapter, id: "beta" }]);
+  assert.deepEqual(
+    (await directory.list({ limit: 2, cursor: null })).items.map(
+      ({ id }) => id,
+    ),
+    ["alpha", "beta"],
+  );
+  const moved = join(home, "agent-moved");
+  await rename(launcher, moved);
+  await config([
+    { ...adapter, command: moved },
+    { ...adapter, id: "beta" },
+  ]);
+  assert.deepEqual(
+    (await directory.list({ limit: 2, cursor: null })).items.map(
+      ({ id, status }) => [id, status],
+    ),
+    [
+      ["alpha", "unprobed"],
+      ["beta", "unprobed"],
+    ],
+  );
+  assert.equal((await directory.probe("alpha", null)).status, "available");
+  await config([{ ...adapter, command: moved, name: "renamed" }]);
   assert.equal(
     (await trusted.probe("alpha", "model-b")).diagnostic,
     "OPTIONS_UNVERIFIED",
@@ -326,7 +385,26 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   await assert.rejects(directory.list({ limit: 1, cursor: null }), {
     code: "CONFIG_INVALID",
   });
-  await config([{ ...adapter, args: [args[0], "probe-no-options"] }]);
+  const trace = async () =>
+    (await readFile(traceFile, "utf8"))
+      .trimEnd()
+      .split("\n")
+      .map((line) => JSON.parse(line)[0]);
+  assert.ok((await trace()).length > 0);
+  assert.deepEqual(
+    (await trace()).filter(
+      (method, i) => method !== ["initialize", "session/options"][i % 2],
+    ),
+    [],
+  );
+  const before = (await trace()).length;
+  await config([
+    {
+      ...adapter,
+      command: moved,
+      args: [args[0], "probe-no-options", "", traceFile],
+    },
+  ]);
   const undiscoverable = await directory.probe("alpha", "model-a");
   assert.equal(undiscoverable.status, "available");
   assert.equal(undiscoverable.capabilities.options, false);
@@ -334,6 +412,24 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
     [undiscoverable.models, undiscoverable.options, undiscoverable.diagnostic],
     [null, null, "MODELS_UNVERIFIED"],
   );
+  assert.deepEqual((await trace()).slice(before), ["initialize"]);
+  for (const [mode, methods] of [
+    ["probe-auth", ["initialize", "session/options"]],
+    ["auth-probe-expired", ["initialize", "auth/status", "session/options"]],
+  ]) {
+    const offset = (await trace()).length;
+    await config([
+      { ...adapter, command: moved, args: [args[0], mode, "", traceFile] },
+    ]);
+    const unauthenticated = await directory.probe("alpha", null);
+    assert.equal(unauthenticated.diagnostic, "AUTH_REQUIRED");
+    assert.equal(unauthenticated.status, "unavailable");
+    assert.equal(
+      (await directory.list({ limit: 1, cursor: null })).items[0].status,
+      "unavailable",
+    );
+    assert.deepEqual((await trace()).slice(offset), methods);
+  }
 });
 
 test("G5/G6: isolated Checker returns decisions only for bound, valid output", async (t) => {
@@ -341,12 +437,53 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   const { linuxSupervisor } = await import("../dist/process.js");
   const home = await mkdtemp(join(tmpdir(), "sm-check-input-"));
   t.after(() => rm(home, { recursive: true, force: true }));
-  const bytes = Buffer.from("heading\n");
   const file = join(home, "index.md");
-  await writeFile(file, bytes);
+  await writeFile(file, "heading\n");
+  const bytes = await readFile(file);
+  const configPath = join(home, "runtime-config.json");
+  const sentinel = "SECRET_SENTINEL";
+  await writeFile(configPath, JSON.stringify({ token: sentinel }));
+  const hostConfig = await open(configPath);
+  t.after(() => hostConfig.close());
+  const originalHome = process.env.HOME;
+  const originalSentinel = process.env.SM_TEST_SENTINEL;
+  process.env.HOME = home;
+  process.env.SM_TEST_SENTINEL = sentinel;
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalSentinel === undefined) delete process.env.SM_TEST_SENTINEL;
+    else process.env.SM_TEST_SENTINEL = originalSentinel;
+  });
+  const submissionRoute = {
+    squadId: requestId,
+    taskId: "task",
+    stageId: "verify",
+    submissionId: 12,
+  };
+  const submission = {
+    submissionId: submissionRoute.submissionId,
+    previousSubmissionId: null,
+    summary: "original frozen submission",
+    status: "pending",
+    reviews: [],
+  };
+  const submissionView = () => ({
+    generation: requestId,
+    rev: 1 + submission.reviews.length,
+    value: submission,
+  });
+  assert.equal(
+    responseCheck(
+      "task.stage.submission.get",
+      submissionRoute,
+      submissionView(),
+    ),
+    true,
+  );
   const binding = {
     executionId: "e",
-    submissionId: "s",
+    submissionId: submissionView().value.submissionId,
     gateId: "g",
     artifactDigest: digest(bytes),
   };
@@ -357,14 +494,12 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     reason: "needs review",
     evidence: [{ path: "index.md", rule: "heading", line: 1 }],
   };
+  const encodeWat = (raw) =>
+    Array.from(raw, (b) => `\\${b.toString(16).padStart(2, "0")}`).join("");
   const code = (json, body = "", imports = "") => {
     const raw = Buffer.from(json);
-    const encoded = Array.from(
-      raw,
-      (b) => `\\${b.toString(16).padStart(2, "0")}`,
-    ).join("");
     return compile(`(module ${imports} (memory (export "memory") 1 2)
-      (data (i32.const 16) "${encoded}")
+      (data (i32.const 16) "${encodeWat(raw)}")
       (func (export "alloc") (param i32) (result i32) i32.const 4096)
       (func (export "check") (param i32 i32) (result i64)
         ${body} i64.const ${(16n << 32n) | BigInt(raw.length)}))`);
@@ -372,6 +507,76 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   const manifest = Buffer.from(
     '{"version":1,"entry":"check.wasm","parameters":{"strict":{"type":"boolean","required":true},"style":{"type":"string","required":true,"enum":["short","long"]}}}',
   );
+  const parameters = { strict: true, style: "short" };
+  const alternateParameters = { strict: false, style: "long" };
+  const alternateBytes = Buffer.from("approved heading\n");
+  const alternateBinding = {
+    ...binding,
+    artifactDigest: digest(alternateBytes),
+  };
+  const pass = { ...outcome, verdict: "pass", reason: null };
+  const vectors = [
+    { source: bytes, bindings: binding, params: parameters, output: outcome },
+    {
+      source: bytes,
+      bindings: binding,
+      params: alternateParameters,
+      output: pass,
+    },
+    {
+      source: alternateBytes,
+      bindings: alternateBinding,
+      params: parameters,
+      output: { ...pass, binding: alternateBinding },
+    },
+  ].map(({ source, bindings, params, output }) => ({
+    input: Buffer.from(
+      JSON.stringify({
+        version: 1,
+        binding: bindings,
+        parameters: params,
+        timeoutMs: 2000,
+        files: [{ path: "index.md", base64: source.toString("base64") }],
+      }),
+    ),
+    output: Buffer.from(JSON.stringify(output)),
+  }));
+  // Match every input byte in WASM before selecting a verdict; unrecognized input traps.
+  const checkingModule = compile(`(module
+    (memory (export "memory") 1 2)
+    ${vectors
+      .map(
+        ({ input, output }, n) => `
+      (data (i32.const ${8192 + n * 1024}) "${encodeWat(input)}")
+      (data (i32.const ${16 + n * 1024}) "${encodeWat(output)}")
+    `,
+      )
+      .join("")}
+    (func (export "alloc") (param i32) (result i32) i32.const 4096)
+    (func $matches (param $ptr i32) (param $len i32) (param $expected i32) (param $size i32) (result i32)
+      (local $i i32)
+      (if (i32.ne (local.get $len) (local.get $size)) (then (return (i32.const 0))))
+      (block $done (loop $next
+        (br_if $done (i32.eq (local.get $i) (local.get $len)))
+        (if (i32.ne
+          (i32.load8_u (i32.add (local.get $ptr) (local.get $i)))
+          (i32.load8_u (i32.add (local.get $expected) (local.get $i))))
+          (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $next)))
+      i32.const 1)
+    (func (export "check") (param i32 i32) (result i64)
+      ${vectors
+        .map(
+          ({ input, output }, n) => `
+        (if (call $matches (local.get 0) (local.get 1) (i32.const ${8192 + n * 1024}) (i32.const ${input.length}))
+          (then
+            (i32.store8 (local.get 0) (i32.const 0))
+            (return (i64.const ${(BigInt(16 + n * 1024) << 32n) | BigInt(output.length)}))))
+      `,
+        )
+        .join("")}
+      unreachable))`);
   const start = (module, changes = {}, supervisor) => {
     const checker = [
       {
@@ -406,7 +611,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
         timeoutMs: 2000,
         verifyArtifact: (files) =>
           digest(files[0].bytes) === binding.artifactDigest,
-        parameters: { strict: true, style: "short" },
+        parameters,
         isCurrent: () => true,
         ...changes,
       },
@@ -414,10 +619,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     );
   };
   const run = (...args) => start(...args).done;
-  const fail = code(
-    JSON.stringify(outcome),
-    "local.get 0 i32.const 0 i32.store8",
-  );
+  const fail = checkingModule;
   const executionParams = {
     squadId: requestId,
     executionId: binding.executionId,
@@ -457,13 +659,34 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     return execution.result;
   }
   let isolation;
+  const rawOutput = [];
   const inspectHost = {
     async start(spec) {
+      assert.deepEqual(spec.env, {});
+      assert.notEqual(spec.cwd, home);
       const managed = await linuxSupervisor.start(spec);
+      assert.equal(managed.child.channel, undefined);
+      assert.equal(managed.child.stdio.length, 3);
+      managed.child.stdout.on("data", (chunk) => rawOutput.push(chunk));
+      const descriptors = `/proc/${managed.child.pid}/fd`;
       isolation = Promise.all([
         readdir(spec.cwd),
         readFile(`/proc/${managed.child.pid}/environ`),
+        readlink(`/proc/${managed.child.pid}/cwd`),
+        readdir(descriptors).then(async (names) =>
+          Promise.all(
+            names.map(async (name) => {
+              try {
+                return [Number(name), await readlink(join(descriptors, name))];
+              } catch (error) {
+                if (error.code !== "ENOENT") throw error;
+                return [Number(name), null];
+              }
+            }),
+          ),
+        ),
       ]);
+      await isolation;
       return managed;
     },
   };
@@ -475,30 +698,78 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     evidence: outcome.evidence,
   });
   assert.deepEqual(executionResult(failed), { kind: "check", outcome: "fail" });
-  const accepted = [];
-  const sign = async (result, target = binding) => {
-    const candidate = await result;
+  const sign = (candidate, target = binding) => {
     if (
       candidate.kind === "decision" &&
-      target.submissionId === binding.submissionId &&
-      target.gateId === binding.gateId
-    )
-      accepted.push([target.submissionId, target.gateId, candidate.verdict]);
+      target.submissionId === submission.submissionId &&
+      target.gateId === binding.gateId &&
+      !submission.reviews.some(({ gateId }) => gateId === target.gateId)
+    ) {
+      submission.reviews.push({
+        gateId: target.gateId,
+        outcome: candidate.verdict,
+        summary: "fixture evidence reviewed",
+      });
+      return true;
+    }
+    return false;
   };
-  await sign(failed, { ...binding, gateId: "other" });
-  await sign(failed);
-  const [workdirFiles, hostEnvironment] = await isolation;
+  assert.equal(sign(failed, { ...binding, gateId: "other" }), false);
+  assert.equal(sign(failed, { ...binding, submissionId: 13 }), false);
+  assert.equal(sign(failed), true);
+  assert.equal(sign(failed), false);
+  const [workdirFiles, hostEnvironment, hostCwd, descriptors] = await isolation;
   assert.deepEqual(workdirFiles, []);
   assert.equal(hostEnvironment.length, 0);
+  assert.notEqual(hostCwd, home);
+  assert.deepEqual(
+    descriptors
+      .filter(([fd]) => fd <= 2)
+      .map(([fd]) => fd)
+      .sort(),
+    [0, 1, 2],
+  );
+  assert.equal(
+    descriptors.some(([, target]) => target === configPath),
+    false,
+  );
+  assert.equal(
+    descriptors.some(([fd, target]) => fd > 2 && target?.startsWith("socket:")),
+    false,
+  );
+  // The byte-for-byte match in WASM also rules out extra input fields or sentinels.
+  assert.equal(Buffer.concat(rawOutput).includes(sentinel), false);
+  assert.equal(
+    (await run(checkingModule, { parameters: alternateParameters })).verdict,
+    "pass",
+  );
   assert.equal(
     (
-      await run(
-        code(JSON.stringify({ ...outcome, verdict: "pass", reason: null })),
-      )
+      await run(checkingModule, {
+        binding: alternateBinding,
+        input: [
+          {
+            path: "index.md",
+            kind: "file",
+            bytes: alternateBytes,
+            digest: alternateBinding.artifactDigest,
+          },
+        ],
+        verifyArtifact: ([entry]) =>
+          digest(entry.bytes) === alternateBinding.artifactDigest,
+      })
     ).verdict,
     "pass",
   );
+  assert.deepEqual(
+    await run(checkingModule, {
+      parameters: { ...parameters, style: "long" },
+    }),
+    { kind: "error", diagnostic: "CHECK_TRAP" },
+  );
   assert.deepEqual(await readFile(file), bytes);
+  assert.equal(digest(await readFile(file)), binding.artifactDigest);
+  assert.equal(digest(bytes), binding.artifactDigest);
   const errors = [
     [fail, { authorized: () => false }, "CHECK_UNAUTHORIZED"],
     [fail, { parameters: {} }, "CHECK_PARAMETERS"],
@@ -537,6 +808,8 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     ],
     [fail, { verifyArtifact: () => false }, "DIGEST_MISMATCH"],
     [fail, { isCurrent: () => false }, "BINDING_MISMATCH"],
+    [fail, { binding: { ...binding, submissionId: "12" } }, "BINDING_MISMATCH"],
+    [fail, { binding: { ...binding, submissionId: 0 } }, "BINDING_MISMATCH"],
     [code(JSON.stringify(outcome), "unreachable"), {}, "CHECK_TRAP"],
     [
       code(JSON.stringify(outcome), "(loop $spin br $spin)"),
@@ -582,11 +855,21 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
       {},
       "BINDING_MISMATCH",
     ],
+    [
+      code(
+        JSON.stringify({
+          ...outcome,
+          binding: { ...binding, submissionId: 13 },
+        }),
+      ),
+      {},
+      "BINDING_MISMATCH",
+    ],
   ];
   for (const [module, changes, diagnostic] of errors) {
     const result = await run(module, changes);
     assert.deepEqual(result, { kind: "error", diagnostic });
-    await sign(result);
+    assert.equal(sign(result), false);
   }
   let current = true;
   const stale = await run(fail, {
@@ -596,7 +879,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     },
   });
   assert.deepEqual(stale, { kind: "error", diagnostic: "BINDING_MISMATCH" });
-  await sign(stale);
+  assert.equal(sign(stale), false);
   const nonzeroHost = {
     start: (spec) =>
       linuxSupervisor.start({
@@ -630,7 +913,21 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   stopped.cancel();
   const cancelled = await stopped.done;
   assert.deepEqual(executionResult(cancelled), { kind: "cancelled" });
-  await sign(cancelled);
-  assert.deepEqual(accepted, [[binding.submissionId, binding.gateId, "fail"]]);
+  assert.equal(sign(cancelled), false);
+  assert.equal(
+    responseCheck(
+      "task.stage.submission.get",
+      submissionRoute,
+      submissionView(),
+    ),
+    true,
+  );
+  assert.deepEqual(submission.reviews, [
+    {
+      gateId: binding.gateId,
+      outcome: "fail",
+      summary: "fixture evidence reviewed",
+    },
+  ]);
   assert.equal((await run(fail)).verdict, "fail");
 });

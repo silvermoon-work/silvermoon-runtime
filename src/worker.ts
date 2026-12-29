@@ -383,6 +383,7 @@ export function startWorker(
         conn,
         (capabilities) => emit({ phase, capabilities }),
         plan.authenticate?.methodId,
+        () => cancel("AUTH_REQUIRED"),
       );
       current();
       phase = "authority";
@@ -523,7 +524,10 @@ export function startWorker(
       grace?.();
       closeGate();
       prompting = false;
-      if (conn) delete conn.onFault;
+      if (conn) {
+        delete conn.onFault;
+        delete conn.onAuthLoss;
+      }
       for (const finish of pending.values()) finish();
     }
     phase = "cleanup";

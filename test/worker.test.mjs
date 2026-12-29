@@ -16,9 +16,10 @@ import { createHash } from "node:crypto";
 import wabtFactory from "wabt";
 
 test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async (t) => {
-  const { startWorker } = await import("../dist/worker.js");
+  const { resolveBinding, startWorker } = await import("../dist/worker.js");
   const { linuxSupervisor } = await import("../dist/process.js");
   const { startCheck } = await import("../dist/checker.js");
+  const { Fault } = await import("../dist/internal.js");
   const root = await mkdtemp(join(tmpdir(), "sm-worker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const key = {
@@ -89,6 +90,8 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     async prepare(id) {
       const previous = [...tokens.values()].filter((token) => token.id === id);
       assert.ok(previous.every((token) => token.state === "closed"));
+      if (denyReplacement.has(id) && previous.length)
+        throw new Fault("MCP_DENIED");
       const value = `Bearer SECRET_SENTINEL-${id}-${previous.length}`;
       const token = { id, attempt: previous.length, state: "prepared" };
       tokens.set(value, token);
@@ -109,6 +112,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         activate() {
           assert.equal(token.state, "prepared");
           token.state = "active";
+          token.activated = true;
         },
         close() {
           token.state = "closed";
@@ -144,12 +148,14 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   const failRevocation = new Set();
   const cannotRefresh = new Set();
   const denyConfirmation = new Set();
+  const denyReplacement = new Set();
   const unknownReceipts = new Set();
   const command = join(root, "agent-node");
   await symlink(process.execPath, command);
   function run(mode, history, changes = {}, supervisor = linuxSupervisor) {
     const executionId = `execution-${++serial}`;
     const events = [];
+    const traceFile = join(root, `${executionId}.trace`);
     const adapter = {
       id: "local",
       name: "Fixture",
@@ -174,7 +180,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         cwd: root,
         scope: ["submit", "other"],
         rolePrompt: history ? "role-v2" : "role-v1",
-        prompt: "directive",
+        prompt: history ? "directive-v2" : "directive-v1",
         history,
         isCurrent: () => true,
         timeoutMs: 1200,
@@ -182,11 +188,114 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         observe: (event) => events.push(event),
         ...changes,
       },
-      supervisor,
+      {
+        start: (spec) =>
+          supervisor.start({ ...spec, args: [...spec.args, traceFile] }),
+      },
       auth,
     );
-    return { executionId, handle, events, adapter };
+    return {
+      executionId,
+      handle,
+      events,
+      adapter,
+      trace: async () =>
+        (await readFile(traceFile, "utf8"))
+          .trimEnd()
+          .split("\n")
+          .map((line) => JSON.parse(line)),
+    };
   }
+  await t.test(
+    "auth loss during setup prevents activation and prompt",
+    async () => {
+      const round = run("auth-expired");
+      const result = await round.handle.done;
+      assert.ok(result.diagnostics.includes("AUTH_REQUIRED"));
+      assert.equal(result.stopReason, null);
+      assert.equal(result.receipt, "absent");
+      assert.equal(
+        round.events.some((event) => event.state === "running"),
+        false,
+      );
+      assert.deepEqual(
+        (await round.trace()).map(([method]) => method),
+        ["initialize", "auth/status", "session/new"],
+      );
+      assert.equal(
+        [...tokens.values()].find((token) => token.id === round.executionId)
+          .activated,
+        undefined,
+      );
+      await late(round.executionId);
+    },
+  );
+  for (const [mode, code] of [
+    ["auth-interactive", "INTERACTIVE"],
+    ["auth-newer-update", "AUTH_REQUIRED"],
+    ["append-absent", "APPEND_REQUIRED"],
+  ]) {
+    const round = run(mode, undefined, {
+      ...(mode === "auth-interactive"
+        ? { authenticate: { methodId: "sign-in" } }
+        : {}),
+    });
+    const result = await round.handle.done;
+    assert.ok(result.diagnostics.includes(code), mode);
+    assert.deepEqual(
+      (await round.trace()).map(([method]) => method),
+      mode === "append-absent" ? ["initialize"] : ["initialize", "auth/status"],
+    );
+    assert.equal(
+      [...tokens.values()].some((token) => token.id === round.executionId),
+      false,
+    );
+  }
+  for (const mode of ["auth-ready", "auth-newer-response"]) {
+    const round = run(mode);
+    assert.equal((await round.handle.done).stopReason, "end_turn");
+    assert.deepEqual(
+      (await round.trace()).slice(0, 3).map(([method]) => method),
+      ["initialize", "auth/status", "session/new"],
+    );
+  }
+  const expired = run("auth-running", undefined, {
+    authorizePermission: () => new Promise(() => {}),
+  });
+  const expiredResult = await expired.handle.done;
+  assert.ok(expiredResult.diagnostics.includes("AUTH_REQUIRED"));
+  assert.equal(expiredResult.stopReason, "cancelled");
+  assert.equal(expiredResult.receipt, "absent");
+  await late(expired.executionId);
+  const policyDenied = run("policy-denied", undefined, {
+    authorizePermission: async () => false,
+  });
+  assert.equal((await policyDenied.handle.done).receipt, "absent");
+  assert.deepEqual(
+    (await policyDenied.trace()).filter(
+      ([method]) => method === "reverse/reply",
+    ),
+    [["reverse/reply", 100, { outcome: "selected", optionId: "deny" }]],
+  );
+  const role = { adapter: "local", model: "model-b", options: {} };
+  const fallback = {
+    adapter: "default",
+    model: "model-a",
+    options: { reasoning: "low", strict: true },
+  };
+  assert.deepEqual(resolveBinding(role, fallback), role);
+  assert.deepEqual(resolveBinding(null, fallback), fallback);
+  assert.throws(() => resolveBinding(null, null), { code: "BINDING_MISSING" });
+  const roleRound = run("load", undefined, {
+    binding: resolveBinding(role, fallback),
+  });
+  assert.equal((await roleRound.handle.done).stopReason, "end_turn");
+  assert.deepEqual(
+    (await roleRound.trace()).filter(
+      ([method]) => method === "session/set_config_option",
+    ),
+    [["session/set_config_option", "vendor-model", "model-b", null]],
+  );
   for (const mode of ["load", "resume", "no-receipt"]) {
     const first = run(mode);
     const one = await first.handle.done;
@@ -194,6 +303,49 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     const two = await second.handle.done;
     assert.equal(one.stopReason, "end_turn");
     assert.equal(two.stopReason, "end_turn");
+    for (const [round, setup, roleText, directive, priorSession] of [
+      [first, "session/new", "role-v1", "directive-v1", null],
+      [
+        second,
+        mode === "no-receipt" ? "session/new" : `session/${mode}`,
+        "role-v2",
+        "directive-v2",
+        mode === "no-receipt" ? null : one.history.sessionId,
+      ],
+    ]) {
+      const observed = await round.trace();
+      assert.deepEqual(
+        observed.filter(
+          ([method]) =>
+            method === "initialize" || method.startsWith("session/"),
+        ),
+        [
+          ["initialize"],
+          [setup, priorSession, roleText],
+          ["session/set_config_option", "vendor-model", "model-b", null],
+          ["session/set_config_option", "reasoning", "high", null],
+          ["session/set_config_option", "strict", true, "boolean"],
+          ["session/prompt", directive],
+        ],
+      );
+      if (mode !== "no-receipt") {
+        assert.deepEqual(
+          observed.filter(
+            ([method, id]) =>
+              method === "mcp/prepared" ||
+              (method === "reverse/reply" && id === 97),
+          ),
+          [
+            ["mcp/prepared", 403],
+            ["reverse/reply", 97, { outcome: "cancelled" }],
+          ],
+        );
+      }
+      assert.equal(
+        round.events.filter((e) => e.termination === "exited").length,
+        1,
+      );
+    }
     assert.deepEqual(first.events.find((e) => e.capabilities).capabilities, {
       version: 1,
       append: true,
@@ -337,6 +489,18 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         ),
       );
       await late(next.executionId, 1);
+      const deniedFresh = run(mode, first.history);
+      denyReplacement.add(deniedFresh.executionId);
+      const deniedResult = await deniedFresh.handle.done;
+      assert.ok(deniedResult.diagnostics.includes("MCP_DENIED"));
+      assert.equal(deniedResult.receipt, "absent");
+      assert.deepEqual(
+        (await deniedFresh.trace()).filter(([method]) =>
+          method.startsWith("session/"),
+        ),
+        [["session/load", first.history.sessionId, "role-v2"]],
+      );
+      await late(deniedFresh.executionId);
     }
     const unknown = run("disconnect");
     unknownReceipts.add(unknown.executionId);
@@ -408,10 +572,11 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   const pending = new Promise((resolve) => {
     requested = resolve;
   });
+  const permissionPolicy = Promise.withResolvers();
   const cancel = run("cancel", undefined, {
     authorizePermission: () => {
       requested();
-      return new Promise(() => {});
+      return permissionPolicy.promise;
     },
   });
   await pending;
@@ -423,10 +588,21 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   await queued;
   cancel.handle.cancel();
   cancel.handle.cancel();
+  permissionPolicy.resolve(true);
   release();
   assert.equal((await inFlight).status, 403);
   const result = await cancel.handle.done;
   assert.equal(result.stopReason, "cancelled");
+  assert.deepEqual(
+    (await cancel.trace()).filter(([method]) =>
+      ["reverse/reply", "session/cancel"].includes(method),
+    ),
+    [["reverse/reply", 100, { outcome: "cancelled" }], ["session/cancel"]],
+  );
+  assert.equal(
+    cancel.events.filter((e) => e.phase === "prompt-terminal").length,
+    1,
+  );
   assert.deepEqual(cancel.events.map((e) => e.state).filter(Boolean), [
     "starting",
     "running",
@@ -480,7 +656,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   const check = startCheck({
     binding: {
       executionId: "check",
-      submissionId: "submission",
+      submissionId: 12,
       gateId: "gate",
       artifactDigest: "artifact",
     },

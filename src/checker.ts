@@ -2,7 +2,7 @@ import { mkdtemp, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { Result } from "@silvermoon-ai/runtime-protocol";
+import type { Params, Result } from "@silvermoon-ai/runtime-protocol";
 import {
   deadline,
   decode,
@@ -20,12 +20,13 @@ import type { Handle, Observation, State } from "./internal.ts";
 import { linuxSupervisor } from "./process.ts";
 import type { ManagedProcess, Supervisor } from "./process.ts";
 
-interface Binding {
+type Binding = Pick<
+  Params<"task.stage.submission.review">,
+  "submissionId" | "gateId"
+> & {
   executionId: string;
-  submissionId: string;
-  gateId: string;
   artifactDigest: string;
-}
+};
 type File = { path: string; kind: "file"; bytes: Uint8Array; digest: string };
 export interface CheckPlan {
   binding: Binding;
@@ -254,7 +255,11 @@ export function startCheck(
       const binding = { ...plan.binding };
       if (
         !exact(binding, bindingKeys) ||
-        !bindingKeys.every((key) => text(binding[key]))
+        !text(binding.executionId) ||
+        !text(binding.gateId) ||
+        !text(binding.artifactDigest) ||
+        !Number.isSafeInteger(binding.submissionId) ||
+        binding.submissionId < 1
       )
         fail("BINDING_MISMATCH");
       if (!authorized(checkerRef)) fail("CHECK_UNAUTHORIZED");

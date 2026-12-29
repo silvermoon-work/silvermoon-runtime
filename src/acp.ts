@@ -17,8 +17,10 @@ export class AcpConnection {
   rpcId = 0;
   seq = 0;
   fault: string | null = null;
+  #auth = { seq: 0, ready: false };
   receive?: (method: string, params: unknown, seq: number, id?: Id) => void;
   onFault?: (code: string) => void;
+  onAuthLoss?: () => void;
 
   constructor(readonly process: ManagedProcess) {
     let tail: Buffer<ArrayBufferLike> = Buffer.alloc(0);
@@ -70,6 +72,10 @@ export class AcpConnection {
         Object.hasOwn(frame, "error")
       )
         fail("PROTOCOL");
+      if (frame.method === "auth/status_update" && frame.id === undefined) {
+        this.#observeAuth(frame.params, seq);
+        return;
+      }
       if (this.receive) this.receive(frame.method, frame.params, seq, frame.id);
       else if (frame.id !== undefined) this.replyError(frame.id, -32601);
       return;
@@ -99,12 +105,34 @@ export class AcpConnection {
               : "ACP_ERROR",
         ),
       );
+      if (frame.error.code === -32000) this.#observeAuth(null, seq);
     } else {
       // Some methods have empty results; their callers validate method-specific requirements.
       if (frame.result !== null && !record(frame.result)) fail("PROTOCOL");
       this.pending.delete(frame.id);
       pending.resolve({ value: record(frame.result) ? frame.result : {}, seq });
     }
+  }
+
+  #observeAuth(value: unknown, seq: number) {
+    // A later notification can be read before the query's promise resumes.
+    if (seq < this.#auth.seq) return;
+    const ready =
+      record(value) &&
+      (value.state === "authenticated" || value.state === "not_required");
+    this.#auth = { seq, ready };
+    if (!ready) this.onAuthLoss?.();
+  }
+
+  async authReady() {
+    const { value, seq } = await this.call("auth/status", {});
+    this.#observeAuth(value, seq);
+    return this.#auth.ready;
+  }
+
+  monitorAuth(onLoss: () => void) {
+    if (!this.#auth.ready) fail("AUTH_REQUIRED");
+    this.onAuthLoss = onLoss;
   }
 
   #send(frame: object) {
@@ -161,6 +189,7 @@ export async function initialize(
   conn: AcpConnection,
   checked: (caps: Capabilities) => void,
   methodId?: string,
+  onAuthLoss = () => conn.break("AUTH_REQUIRED"),
 ) {
   const { value } = await conn.call("initialize", {
     protocolVersion: 1,
@@ -184,12 +213,7 @@ export async function initialize(
   if (!caps.append) fail("APPEND_REQUIRED");
   if (!caps.http) fail("HTTP_REQUIRED");
   if (record(agent.auth) && record(agent.auth.status)) {
-    const status = () => conn.call("auth/status", {});
-    const ready = (reply: Reply) =>
-      ["authenticated", "not_required"].some(
-        (state) => state === reply.value.state,
-      );
-    if (!ready(await status())) {
+    if (!(await conn.authReady())) {
       if (!methodId) fail("AUTH_REQUIRED");
       const methods = Array.isArray(value.authMethods) ? value.authMethods : [];
       const match = methods.find(
@@ -197,8 +221,9 @@ export async function initialize(
       );
       if (!match || match.type === "terminal") fail("INTERACTIVE");
       await conn.call("authenticate", { methodId });
-      if (!ready(await status())) fail("AUTH_REQUIRED");
+      await conn.authReady();
     }
+    conn.monitorAuth(onAuthLoss);
   }
   return caps;
 }
