@@ -9,7 +9,7 @@ import { BusinessError } from "./rpc.js";
 
 type Target = { path: string; root: string | null };
 type Condition = { kind: "any" | "absent" } | { kind: "equal"; cid: string };
-type Change = { path: string; expect: Condition } & (
+export type Change = { path: string; expect: Condition } & (
   { kind: "bind"; cid: string } | { kind: "remove" }
 );
 type NodeKind = "block" | "file" | "directory" | "bundle";
@@ -47,7 +47,11 @@ export type RootClient = {
   downloadCar(input: {
     target: Target;
   }): Promise<{ rootCid: string; nodeCid: string; stream: Readable }>;
-  downloadFile(input: { target: Target }): Promise<{
+  downloadFile(input: {
+    target: Target;
+    range?: { start: number; end: number };
+    signal?: AbortSignal;
+  }): Promise<{
     rootCid: string;
     nodeCid: string;
     stream: Readable;
@@ -317,6 +321,29 @@ export async function openPrivatePublisher(input: {
       resolve: at,
       readFile: (root: string, path: string) =>
         privateContent.downloadFile({ target: { root, path } }),
+      reader(root: string): RootClient {
+        const target = ({ path }: Target) => ({ root, path });
+        const deny = () => Promise.reject(new BusinessError("FORBIDDEN"));
+        return {
+          content: {
+            snapshot: async () => ({ headCid: root, cursor: root }),
+            inspect: ({ target: path }) =>
+              privateContent.content.inspect({ target: target(path) }),
+            list: (input) =>
+              privateContent.content.list({
+                ...input,
+                target: target(input.target),
+              }),
+            probe: deny,
+            commit: deny,
+          },
+          downloadFile: ({ target: path, ...options }) =>
+            privateContent.downloadFile({ ...options, target: target(path) }),
+          downloadCar: deny,
+          uploadFile: deny,
+          uploadCar: deny,
+        };
+      },
       async list(root: string) {
         const entries = [];
         let after: string | null = null;

@@ -62,6 +62,10 @@ export class SquadVersions implements VersionSource {
     this.#publish(this.#runtime());
   }
 
+  get revision() {
+    return this.#rev;
+  }
+
   #runtime(): Version {
     return {
       event: "runtime",

@@ -33,7 +33,7 @@ type Input = {
   retainUntil: number;
   generation?: string;
   authorize(): void;
-  afterCommit?(): void;
+  afterCommit?(plan: Plan): void;
   freeze?(): Promise<unknown>;
   authorizeInputs?(inputs: unknown): void;
   build(
@@ -219,7 +219,7 @@ export function openPublication(options: Options) {
         persist(() => store.finish(current, before, plan));
       }
       committed = true;
-      input.afterCommit?.();
+      input.afterCommit?.(plan);
       await cleanup(current);
       return plan.result;
     } catch (error) {
@@ -401,6 +401,7 @@ export function openPublication(options: Options) {
     blocked,
     factVersion: store.factVersion,
     fact: store.fact,
+    facts: store.facts,
     busy: (scope: string) => queues.has(scope),
     belongs: store.belongs,
     scopes: store.scopes,

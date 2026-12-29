@@ -2,7 +2,7 @@ import { closeSync, existsSync, lstatSync, openSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { businessCodes, type ErrorCode } from "@silvermoon-ai/runtime-protocol";
-import { BusinessError, record } from "./rpc.js";
+import { BusinessError, record, type StaleDetails } from "./rpc.js";
 
 export type Pair = { root: string | null; fence: string | null };
 export type Quarantine =
@@ -133,6 +133,24 @@ function decodePlan(value: unknown): Plan {
   };
 }
 
+function staleDetails(value: unknown): StaleDetails | undefined {
+  if (value === undefined) return undefined;
+  if (!record(value) || typeof value["reason"] !== "string" || !value["reason"])
+    throw new Error("INVALID_RECORDED_ERROR_DETAILS");
+  const { reason, generation, rev, bundleCid, version } = value;
+  if (
+    typeof generation === "string" &&
+    typeof rev === "number" &&
+    Number.isSafeInteger(rev)
+  )
+    return { reason, generation, rev };
+  if (typeof generation === "string" && typeof bundleCid === "string")
+    return { reason, generation, bundleCid };
+  if (typeof version === "number" && Number.isSafeInteger(version))
+    return { reason, version };
+  throw new Error("INVALID_RECORDED_ERROR_DETAILS");
+}
+
 function decodeEntry(row: Record<string, unknown>): Entry {
   const { state, cleanup } = row;
   if (
@@ -152,6 +170,12 @@ function decodeEntry(row: Record<string, unknown>): Entry {
   )
     throw new Error("INVALID_RECORDED_ERROR");
   if (cleanup !== 0 && cleanup !== 1) throw new Error("INVALID_CLEANUP_STATE");
+  const plan: unknown =
+    row["plan"] === null ? null : JSON.parse(text(row["plan"]));
+  const details =
+    state === "failed" && code === "STALE" && record(plan)
+      ? staleDetails(plan["staleDetails"])
+      : undefined;
   return {
     key: text(row["key"]),
     fingerprint: text(row["fingerprint"]),
@@ -166,13 +190,12 @@ function decodeEntry(row: Record<string, unknown>): Entry {
     fence: nullable(row["fence"]),
     cancel: nullable(row["cancel"]),
     cancelValue: nullable(row["cancel_value"]),
-    plan:
-      row["plan"] === null ? null : decodePlan(JSON.parse(text(row["plan"]))),
+    plan: plan === null ? null : decodePlan(plan),
     inputs: JSON.parse(text(row["inputs"])),
     failed:
       code === null
         ? null
-        : new BusinessError(code as ErrorCode, index ?? undefined),
+        : new BusinessError(code as ErrorCode, index ?? undefined, details),
     cleanup: cleanup === 1,
   };
 }
@@ -335,6 +358,25 @@ export function openFactStore(
         ? { value: JSON.parse(text(row["value"])) as unknown }
         : undefined;
     },
+    facts(
+      table: FactWrite["table"],
+      scope: string,
+    ): { key: string; value: unknown }[] {
+      if (!tables.includes(table)) throw new Error("INVALID_FACT_TABLE");
+      return db
+        .prepare(
+          `
+        SELECT key,value FROM ${table} AS current WHERE scope=?
+        AND version=(SELECT max(version) FROM ${table} WHERE scope=current.scope AND key=current.key)
+        ORDER BY key
+      `,
+        )
+        .all(scope)
+        .map((row) => ({
+          key: text(row["key"]),
+          value: JSON.parse(text(row["value"])) as unknown,
+        }));
+    },
     blocked(scope: string) {
       return !!db
         .prepare(
@@ -490,11 +532,21 @@ export function openFactStore(
           change(
             db
               .prepare(
-                "UPDATE requests SET state='failed',error_code=?,error_index=? WHERE key=? AND state=?",
+                "UPDATE requests SET state='failed',error_code=?,error_index=?,plan=coalesce(?,plan) WHERE key=? AND state=?",
               )
               .run(
                 outcome.code,
                 outcome.index ?? null,
+                outcome.stale
+                  ? json({
+                      ...(current.plan ?? {
+                        candidate: null,
+                        generation: null,
+                        result: null,
+                      }),
+                      staleDetails: outcome.stale,
+                    })
+                  : null,
                 current.key,
                 current.state,
               ),

@@ -1,9 +1,10 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
-import { uuidTime } from "@silvermoon-ai/runtime-protocol";
+import { actions, uuidTime } from "@silvermoon-ai/runtime-protocol";
 import {
   type Call,
+  type Grant,
   type PublicationDriver,
   canonical,
   uuidV7,
@@ -19,6 +20,10 @@ import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
 import { parseJson } from "./input.js";
 import { SquadVersions } from "./versions.js";
+import { createApplication, type ExecutionFact } from "./application.js";
+import type { CoreModule } from "./application-core.js";
+import { Content, safeId, safePath } from "./application-content.js";
+import { ref } from "./application-extension.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
@@ -27,6 +32,7 @@ export type PublicationConfig = {
   homeId: string;
   initialize?: boolean;
   host: HostFactories;
+  core?: CoreModule;
   ttlMs?: number;
   futureSkewMs?: number;
   authorizeSource?(
@@ -42,6 +48,7 @@ export type PublicationConfig = {
   }): Promise<{ result: unknown; facts?: readonly FactWrite[] }>;
   restore?(blocked: (scope: string) => boolean): Promise<void>;
   authorizeRollback?(input: Readonly<Rollback>): boolean;
+  validatePolicy?(policy: unknown): boolean;
 };
 
 export type Rollback = {
@@ -146,8 +153,17 @@ export async function managedPublication(
   report: (code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN") => void,
   verifyOwner: () => Promise<void>,
   runtimeId: string,
+  cancelExecution?: (id: string) => Promise<void>,
+  revokeExecution?: (id: string) => void,
 ) {
   await verifyOwner();
+  if (
+    config.core &&
+    (config.core.abiVersion !== "0.2.0" ||
+      typeof config.core.SilvermoonCore !== "function" ||
+      config.build)
+  )
+    throw new BusinessError("UNAVAILABLE");
   const ttlMs = config.ttlMs ?? 86_400_000;
   const futureSkewMs = config.futureSkewMs ?? 60_000;
   if (
@@ -212,12 +228,175 @@ export async function managedPublication(
       });
     });
     const versions = new Map<string, SquadVersions>();
+    const versionSource = (scope: string) => {
+      const prior = versions.get(scope);
+      if (prior) return prior;
+      const source = new SquadVersions(
+        runtimeId,
+        async () => {
+          const { root } = await host.pair(scope);
+          if (!root || journal.blocked(scope))
+            throw new BusinessError("UNAVAILABLE");
+          return root;
+        },
+        () => report("DEPENDENCY_FAILURE"),
+      );
+      versions.set(scope, source);
+      return source;
+    };
     const updateVersion = (scope: string, localChanged: boolean) => {
-      const source = versions.get(scope);
-      if (!source) return;
+      const source = versionSource(scope);
       if (localChanged) source.runtimeChanged();
       void source.checkRoot().catch(() => report("DEPENDENCY_FAILURE"));
     };
+    const defaultPolicy = {
+      version: 0,
+      concurrency: 1,
+      defaultBinding: null,
+      roleBindings: {},
+    };
+    const policy = (scope: string) => {
+      const checked = actions["policy.get"].success.safeParse(
+        journal.fact("policies", scope, "policy")?.value ?? defaultPolicy,
+      );
+      if (!checked.success) throw new BusinessError("UNAVAILABLE");
+      return checked.data;
+    };
+    const executionFacts = (scope: string): ExecutionFact[] =>
+      journal.facts("executions", scope).map(({ key, value }) => {
+        if (!record(value)) throw new BusinessError("UNAVAILABLE");
+        const {
+          generation,
+          dispatchId,
+          role,
+          andonRev,
+          revoked,
+          isolated,
+          reusable,
+          sideEffectsVerified,
+          ...view
+        } = value;
+        const parsed = actions["execution.get"].success.safeParse(view);
+        if (
+          !parsed.success ||
+          parsed.data.id !== key ||
+          typeof generation !== "string" ||
+          (dispatchId !== undefined && typeof dispatchId !== "string") ||
+          (role !== undefined && typeof role !== "string") ||
+          (andonRev !== undefined &&
+            (typeof andonRev !== "number" ||
+              !Number.isSafeInteger(andonRev))) ||
+          (revoked !== undefined && typeof revoked !== "boolean") ||
+          (isolated !== undefined && typeof isolated !== "boolean") ||
+          (reusable !== undefined && typeof reusable !== "boolean") ||
+          (sideEffectsVerified !== undefined &&
+            typeof sideEffectsVerified !== "boolean")
+        )
+          throw new BusinessError("UNAVAILABLE");
+        return {
+          ...parsed.data,
+          generation,
+          ...(dispatchId === undefined ? {} : { dispatchId }),
+          ...(role === undefined ? {} : { role }),
+          ...(andonRev === undefined ? {} : { andonRev }),
+          ...(revoked === undefined ? {} : { revoked }),
+          ...(isolated === undefined ? {} : { isolated }),
+          ...(reusable === undefined ? {} : { reusable }),
+          ...(sideEffectsVerified === undefined ? {} : { sideEffectsVerified }),
+        };
+      });
+    const readFacts = (scope: string, bundleCid: string) => ({
+      policy: policy(scope),
+      executions: executionFacts(scope),
+      version: {
+        bundleCid,
+        runtimeId,
+        executionRev: versionSource(scope).revision,
+      },
+    });
+    const created = (grant: Grant) => {
+      if (grant.actor !== "Worker") return new Set<string>();
+      return new Set(
+        journal
+          .facts("sessions", grant.dispatch.squadId)
+          .flatMap(({ key, value }) =>
+            typeof value === "string" &&
+            key ===
+              canonical(["createdBacklog", grant.dispatch.dispatchId, value])
+              ? [value]
+              : [],
+          ),
+      );
+    };
+    const app =
+      config.core &&
+      createApplication({
+        core: config.core,
+        scopes: journal.scopes,
+        created,
+        factVersion: (scope, table, key) =>
+          journal.factVersion(table, scope, key),
+        async open(call, scope, fixed) {
+          if (journal.blocked(scope)) throw new BusinessError("UNAVAILABLE");
+          await verifyOwner();
+          await host.verify();
+          const { root } = await host.pair(scope);
+          if (!root) throw new BusinessError("NOT_FOUND");
+          if (
+            fixed &&
+            fixed !== root &&
+            (!journal.belongs(scope, fixed) || !(await host.complete(fixed)))
+          )
+            throw new BusinessError(
+              ("page" in call.request.params &&
+                call.request.params.page.cursor !== null) ||
+                (call.request.method === "batch" &&
+                  call.request.params.operations.some(
+                    ({ params }) =>
+                      record(params) &&
+                      record(params["page"]) &&
+                      typeof params["page"]["cursor"] === "string",
+                  ))
+                ? "CURSOR_STALE"
+                : "STALE",
+            );
+          if (journal.blocked(scope)) throw new BusinessError("UNAVAILABLE");
+          const cid = fixed ?? root;
+          if (journal.busy(scope) && journal.checkpoint(scope).root !== root)
+            throw new BusinessError("UNAVAILABLE");
+          call.signal.throwIfAborted();
+          return { cid, root: host.reader(cid), facts: readFacts(scope, cid) };
+        },
+      });
+    const workerCurrent = (
+      dispatch: Extract<Grant, { actor: "Worker" }>["dispatch"],
+    ) => {
+      if (!app) return true;
+      const found = executionFacts(dispatch.squadId).find(
+        ({ id }) => id === dispatch.executionId,
+      );
+      return (
+        !!found &&
+        found.status === "running" &&
+        !found.revoked &&
+        found.generation === dispatch.generation &&
+        found.taskId === dispatch.taskId &&
+        found.stageId === dispatch.stageId &&
+        found.dispatchId === dispatch.dispatchId &&
+        found.role === dispatch.role
+      );
+    };
+    if (app) {
+      app.application.createdBacklogIds = created;
+      const authorize = app.application.authorize;
+      app.application.authorize = (grant, method, params) =>
+        (grant.actor !== "Worker" || workerCurrent(grant.dispatch)) &&
+        authorize(grant, method, params);
+      const discover = app.application.discover;
+      app.application.discover = (grant, method) =>
+        (grant.actor !== "Worker" || workerCurrent(grant.dispatch)) &&
+        discover?.(grant, method) === true;
+    }
     const driver: PublicationDriver = {
       execute: journal.execute,
       blocked: journal.blocked,
@@ -232,26 +411,24 @@ export async function managedPublication(
         if (journal.blocked(squadId)) throw new BusinessError("UNAVAILABLE");
         if (!journal.checkpoint(squadId).root)
           throw new BusinessError("NOT_FOUND");
-        const prior = versions.get(squadId);
-        if (prior) return prior;
-        const source = new SquadVersions(
-          runtimeId,
-          () => {
-            const { root } = journal.checkpoint(squadId);
-            if (!root || journal.blocked(squadId))
-              throw new BusinessError("UNAVAILABLE");
-            return root;
-          },
-          () => report("DEPENDENCY_FAILURE"),
-        );
-        versions.set(squadId, source);
-        return source;
+        return versionSource(squadId);
       },
-      committed({ request }, scope) {
+      committed(_call, scope, plan) {
         updateVersion(
           scope,
-          request.method === "policy.put" || request.method === "note.save",
+          plan.facts?.some(
+            ({ table }) => table === "policies" || table === "executions",
+          ) === true,
         );
+        for (const fact of plan.facts ?? [])
+          if (
+            fact.table === "executions" &&
+            record(fact.value) &&
+            fact.value["status"] === "cancelling"
+          )
+            void cancelExecution?.(fact.key).catch(() =>
+              report("DEPENDENCY_FAILURE"),
+            );
       },
       async read({ request }) {
         if (request.method !== "squad.get" && request.method !== "policy.get")
@@ -266,14 +443,13 @@ export async function managedPublication(
         if (!root) throw new BusinessError("NOT_FOUND");
         if (request.method === "policy.get") {
           if (journal.busy(squadId)) throw new BusinessError("UNAVAILABLE");
-          return (
-            journal.fact("policies", squadId, "policy")?.value ?? {
-              version: 0,
-              concurrency: 1,
-              defaultBinding: null,
-              roleBindings: {},
-            }
+          return policy(squadId);
+        }
+        if (app) {
+          const { name, description, generation, rev } = await app.verifySquad(
+            host.reader(root),
           );
+          return { id: squadId, name, description, generation, rev };
         }
         const data = await manifest(
           await host.readFile(root, "/squad.json"),
@@ -289,11 +465,12 @@ export async function managedPublication(
       },
       async freeze(call) {
         const all = sources(call);
-        if (!all.length) return [];
-        await host.verify();
-        const snapshot = await host.snapshot();
-        return Promise.all(
+        if (all.length) await host.verify();
+        const snapshot = all.length ? await host.snapshot() : "";
+        const found = await Promise.all(
           all.map(async (source): Promise<Frozen> => {
+            if (source.kind === "ipab" && source.path !== "/")
+              safePath(source.path.slice(1));
             if (!config.authorizeSource?.(call, source))
               throw new BusinessError("FORBIDDEN");
             const cid =
@@ -307,9 +484,15 @@ export async function managedPublication(
             return fixed;
           }),
         );
+        return app
+          ? {
+              sources: found,
+              taskId: call.request.method === "task.create" ? uuidV7() : "",
+            }
+          : found;
       },
       authorizeInputs(call, inputs) {
-        for (const fixed of frozen(inputs))
+        for (const fixed of frozen(record(inputs) ? inputs["sources"] : inputs))
           if (!config.authorizeSource?.(call, fixed.source, fixed))
             throw new BusinessError("FORBIDDEN");
       },
@@ -322,10 +505,32 @@ export async function managedPublication(
           const {
             expectedVersion,
             squadId: _scope,
-            ...policy
+            ...replacement
           } = request.params;
-          if (version !== expectedVersion) throw new BusinessError("STALE");
-          const result = { ...policy, version: version + 1 };
+          if (version !== expectedVersion)
+            throw new BusinessError("STALE", undefined, {
+              version,
+              reason: "policy-version",
+            });
+          if (
+            config.validatePolicy
+              ? !config.validatePolicy(replacement)
+              : app &&
+                (replacement.defaultBinding !== null ||
+                  Object.keys(replacement.roleBindings).length !== 0)
+          )
+            throw new BusinessError("INVALID_ARGUMENT");
+          const current = policy(scope);
+          if (
+            app &&
+            canonical({ ...replacement, version }) === canonical(current)
+          )
+            return {
+              candidate: base.root,
+              generation: base.generation,
+              result: current,
+            };
+          const result = { ...replacement, version: version + 1 };
           return {
             candidate: base.root,
             generation: base.generation,
@@ -342,6 +547,8 @@ export async function managedPublication(
         }
         if (request.method === "note.save") {
           if (grant.actor !== "Worker") throw new BusinessError("FORBIDDEN");
+          if (!workerCurrent(grant.dispatch))
+            throw new BusinessError("FORBIDDEN");
           const { taskId, role, generation } = grant.dispatch;
           if (base.generation !== generation) throw new BusinessError("STALE");
           const key = canonical([generation, taskId, role]);
@@ -355,11 +562,31 @@ export async function managedPublication(
             ],
           };
         }
-        if (request.method !== "squad.create" && (!base.root || !config.build))
+        if (
+          request.method !== "squad.create" &&
+          (!base.root || (!config.build && !app))
+        )
           throw new BusinessError(base.root ? "UNAVAILABLE" : "NOT_FOUND");
+        if (
+          app &&
+          request.method === "task.resolveAndon" &&
+          executionFacts(scope).some(
+            (entry) =>
+              entry.generation === base.generation &&
+              entry.taskId === request.params.taskId &&
+              (entry.status !== "finished" ||
+                (entry.andonRev !== undefined &&
+                  (!entry.isolated ||
+                    !entry.reusable ||
+                    !entry.sideEffectsVerified))),
+          )
+        )
+          throw new BusinessError("BUSY");
         const draft = await host.draft(base.root);
         try {
-          const inputsByPosition = frozen(inputs);
+          const inputsByPosition = frozen(
+            record(inputs) ? inputs["sources"] : inputs,
+          );
           for (const cid of new Set(inputsByPosition.map((item) => item.cid)))
             await host.importSource(cid, draft.client);
           if (request.method === "squad.create") {
@@ -388,6 +615,14 @@ export async function managedPublication(
                 },
               ],
             });
+            if (app) {
+              const verified = await app.verifySquad(draft.client);
+              if (
+                verified["generation"] !== generation ||
+                verified["rev"] !== 0
+              )
+                throw new BusinessError("UNAVAILABLE");
+            }
             return {
               candidate: await draft.candidate(),
               generation,
@@ -395,13 +630,26 @@ export async function managedPublication(
               release: draft.release,
             };
           }
-          if (!config.build) throw new BusinessError("UNAVAILABLE");
-          const plan = await config.build({
-            call,
-            scope,
-            root: draft.client,
-            frozen: inputsByPosition,
-          });
+          const plan =
+            app && base.root
+              ? await app.build({
+                  call,
+                  root: draft.client,
+                  draftCid: await draft.candidate(),
+                  frozen: inputsByPosition,
+                  facts: readFacts(scope, base.root),
+                  taskId:
+                    record(inputs) && typeof inputs["taskId"] === "string"
+                      ? inputs["taskId"]
+                      : "",
+                })
+              : await config.build?.({
+                  call,
+                  scope,
+                  root: draft.client,
+                  frozen: inputsByPosition,
+                });
+          if (!plan) throw new BusinessError("UNAVAILABLE");
           const candidate = await draft.candidate();
           if (
             (
@@ -440,6 +688,141 @@ export async function managedPublication(
     }, 60_000).unref();
     return {
       driver,
+      application: app?.application,
+      workerCurrent,
+      async resolveRole(scope: string, roleId: string, signal: AbortSignal) {
+        if (!app || journal.blocked(scope))
+          throw new BusinessError("UNAVAILABLE");
+        await verifyOwner();
+        await host.verify();
+        const { root } = await host.pair(scope);
+        if (!root) throw new BusinessError("NOT_FOUND");
+        const entry = await new Content(host.reader(root), root, signal).stat(
+          `/roles/${safeId(roleId)}`,
+        );
+        if (!entry) throw new BusinessError("NOT_FOUND");
+        if (entry.kind !== "directory" && entry.kind !== "bundle")
+          throw new BusinessError("UNAVAILABLE");
+        return {
+          ref: ref("role", scope, roleId, entry.cid),
+          cid: entry.cid,
+          bundleCid: root,
+        };
+      },
+      async recordExecution(scope: string, input: ExecutionFact) {
+        if (!app) throw new BusinessError("UNAVAILABLE");
+        const timestamp = Date.now();
+        const value = structuredClone(input);
+        const {
+          generation,
+          dispatchId,
+          role,
+          andonRev,
+          revoked,
+          isolated,
+          reusable,
+          sideEffectsVerified,
+          ...visible
+        } = value;
+        const { id } = visible;
+        if (!actions["execution.get"].success.safeParse(visible).success)
+          throw new BusinessError("INVALID_ARGUMENT");
+        if (
+          uuidTime(generation) === null ||
+          (value.kind === "worker" && (!dispatchId || !role)) ||
+          (andonRev !== undefined && !Number.isSafeInteger(andonRev)) ||
+          [revoked, isolated, reusable, sideEffectsVerified].some(
+            (item) => item !== undefined && typeof item !== "boolean",
+          )
+        )
+          throw new BusinessError("INVALID_ARGUMENT");
+        return journal.execute({
+          key: canonical(["execution", uuidV7(timestamp)]),
+          fingerprint: canonical(value),
+          scope,
+          generation,
+          timestamp,
+          retainUntil: timestamp + ttlMs,
+          authorize() {},
+          afterCommit: (plan) => {
+            if (
+              plan.facts?.length &&
+              (value.revoked ||
+                value.status === "cancelling" ||
+                value.status === "finished")
+            )
+              revokeExecution?.(id);
+            updateVersion(scope, !!plan.facts?.length);
+          },
+          async build(base) {
+            if (!base.root) throw new BusinessError("NOT_FOUND");
+            const prior = executionFacts(scope).find(
+              (entry) => entry.id === id,
+            );
+            if (
+              prior &&
+              (prior.generation !== generation ||
+                prior.taskId !== value.taskId ||
+                prior.stageId !== value.stageId ||
+                prior.dispatchId !== value.dispatchId ||
+                prior.role !== value.role)
+            )
+              throw new BusinessError("INVALID_ARGUMENT");
+            if (
+              prior &&
+              ((prior.status === "finished" && value.status !== "finished") ||
+                (prior.status === "cancelling" &&
+                  value.status !== "cancelling" &&
+                  value.status !== "finished") ||
+                (prior.status === "running" && value.status === "starting"))
+            )
+              throw new BusinessError("INVALID_ARGUMENT");
+            if (
+              (!prior || prior.status === "starting") &&
+              (value.status === "starting" || value.status === "running")
+            ) {
+              await app.verifyDispatch(host.reader(base.root), value);
+              if (
+                value.kind === "worker" &&
+                executionFacts(scope).some(
+                  (entry) =>
+                    entry.id !== id &&
+                    entry.generation === generation &&
+                    entry.taskId === value.taskId &&
+                    entry.role === role &&
+                    entry.status !== "finished" &&
+                    !entry.revoked,
+                )
+              )
+                throw new BusinessError("BUSY");
+            }
+            if (prior && canonical(prior) === canonical(value))
+              return { candidate: base.root, generation, result: null };
+            const next = prior?.revoked
+              ? {
+                  ...value,
+                  revoked: true,
+                  ...(prior.andonRev === undefined
+                    ? {}
+                    : { andonRev: prior.andonRev }),
+                }
+              : value;
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+              facts: [
+                {
+                  table: "executions",
+                  key: id,
+                  value: next,
+                  version: journal.factVersion("executions", scope, id) + 1,
+                },
+              ],
+            };
+          },
+        });
+      },
       generation: (scope: string) => journal.checkpoint(scope).generation,
       async rollback(
         input: Rollback,

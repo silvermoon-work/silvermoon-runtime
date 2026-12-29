@@ -8,7 +8,6 @@ import {
   uuidTime,
 } from "@silvermoon-ai/runtime-protocol";
 import type {
-  Actor,
   CallerContext,
   Method,
   Request,
@@ -31,6 +30,11 @@ type Dispatch = NonNullable<CallerContext["dispatch"]> & {
   runtimeId: string;
   taskId: string;
   stageId: string;
+  upstream?: readonly {
+    taskId: string;
+    stageId: string;
+    submissionId: number;
+  }[];
 };
 
 export type GrantSpec = {
@@ -39,7 +43,9 @@ export type GrantSpec = {
   squadIds: readonly string[];
   expiresAt: number;
 } & (
-  { actor: "Worker"; dispatch: Dispatch } | { actor: Exclude<Actor, "Worker"> }
+  | { actor: "Worker"; dispatch: Dispatch }
+  | { actor: "Assistant" }
+  | { actor: "Observer"; taskIds?: Readonly<Record<string, readonly string[]>> }
 );
 
 export type Grant = Readonly<GrantSpec & { id: string; signal: AbortSignal }>;
@@ -96,10 +102,30 @@ export class Grants {
             dispatch: Object.freeze({
               ...spec.dispatch,
               assignment: Object.freeze({ ...spec.dispatch.assignment }),
+              ...(spec.dispatch.upstream
+                ? {
+                    upstream: Object.freeze(
+                      spec.dispatch.upstream.map((item) =>
+                        Object.freeze({ ...item }),
+                      ),
+                    ),
+                  }
+                : {}),
               createdBacklogIds: new Set(spec.dispatch.createdBacklogIds),
             }),
           }
-        : {}),
+        : spec.actor === "Observer" && spec.taskIds
+          ? {
+              taskIds: Object.freeze(
+                Object.fromEntries(
+                  Object.entries(spec.taskIds).map(([scope, ids]) => [
+                    scope,
+                    Object.freeze([...ids]),
+                  ]),
+                ),
+              ),
+            }
+          : {}),
       id: randomUUID(),
       signal: controller.signal,
     });
@@ -189,7 +215,7 @@ export type PublicationDriver = Pick<
   futureSkewMs: number;
   read?(call: Call): Promise<unknown>;
   watch?(call: Call): VersionSource | Promise<VersionSource>;
-  committed?(call: Call, scope: string): void;
+  committed?(call: Call, scope: string, plan: Plan): void;
   freeze?(call: Call): Promise<unknown>;
   authorizeInputs?(call: Call, inputs: unknown): void;
   build(
@@ -207,6 +233,7 @@ export interface Application {
     params: Readonly<Record<string, unknown>>,
   ): boolean;
   reviewGate?(call: Call): CallerContext["reviewGate"];
+  createdBacklogIds?(grant: Grant): ReadonlySet<string>;
   discover?(grant: Grant, method: Method): boolean;
   read?(call: Call): unknown | Promise<unknown>;
   readObserver?(call: Call): unknown | Promise<unknown>;
@@ -323,7 +350,16 @@ export class Gateway {
         : undefined;
     const outcome = checkCaller(request, {
       actor: grant.actor,
-      ...(grant.actor === "Worker" ? { dispatch: grant.dispatch } : {}),
+      ...(grant.actor === "Worker"
+        ? {
+            dispatch: {
+              ...grant.dispatch,
+              createdBacklogIds:
+                application.createdBacklogIds?.(grant) ??
+                grant.dispatch.createdBacklogIds,
+            },
+          }
+        : {}),
       ...(gate ? { reviewGate: gate } : {}),
       authorize: (method, params) => {
         if (!this.allows(grant, method)) return false;
@@ -336,7 +372,16 @@ export class Gateway {
         if (
           grant.actor === "Worker" &&
           (("stageId" in params &&
-            params["stageId"] !== grant.dispatch.stageId) ||
+            params["stageId"] !== grant.dispatch.stageId &&
+            !(
+              actions[method].access === "read" &&
+              grant.dispatch.upstream?.some(
+                (item) =>
+                  item.taskId === params["taskId"] &&
+                  item.stageId === params["stageId"] &&
+                  item.submissionId === params["submissionId"],
+              )
+            )) ||
             ("role" in params && params["role"] !== grant.dispatch.role) ||
             ("executionId" in params &&
               params["executionId"] !== grant.dispatch.executionId) ||
@@ -345,7 +390,10 @@ export class Gateway {
             (actions[method].access === "write" &&
               "taskId" in params &&
               params["taskId"] !== grant.dispatch.taskId &&
-              !grant.dispatch.createdBacklogIds.has(String(params["taskId"]))))
+              !(
+                application.createdBacklogIds?.(grant) ??
+                grant.dispatch.createdBacklogIds
+              ).has(String(params["taskId"]))))
         )
           return false;
         return application.authorize(grant, method, params);
@@ -569,12 +617,15 @@ export class Gateway {
       retainUntil: timestamp + publication.ttlMs,
       ...(generation === undefined ? {} : { generation }),
       authorize,
-      afterCommit: () => {
-        publication.committed?.(call, scope);
+      afterCommit: (plan) => {
+        publication.committed?.(call, scope, plan);
         if (request.method === "task.raiseAndon" && grant.actor === "Worker") {
           const { squadId, generation, taskId } = grant.dispatch;
           this.options.grants.revokeTask(squadId, generation, taskId);
-        } else if (request.method === "task.deactivate") {
+        } else if (
+          request.method === "task.deactivate" ||
+          request.method === "task.close"
+        ) {
           const { squadId, generation, taskId } = request.params;
           this.options.grants.revokeTask(squadId, generation, taskId);
         }
