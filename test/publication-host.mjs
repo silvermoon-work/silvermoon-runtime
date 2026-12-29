@@ -2144,7 +2144,12 @@ test(
             actor: "Assistant",
             principalId: "guarded-launch-fixture",
             squadIds,
-            methods: ["squad.create", "task.create", "execution.get"],
+            methods: [
+              "squad.create",
+              "task.create",
+              "task.setTitle",
+              "execution.get",
+            ],
             expiresAt: Date.now() + 60_000,
           }).token;
         const created = await rpc(
@@ -2237,8 +2242,53 @@ test(
         child.child.stdin.end();
         assert.deepEqual(await child.exit, { code: 0, signal: null });
         await daemon.stop();
+        const evidencePath = join(
+          home,
+          "run",
+          "launches",
+          `${child.instance}.empty`,
+        );
+        const proof = await readFile(evidencePath);
+        await writeFile(evidencePath, `v1 ${child.instance} 1 1\n`);
         daemon = await start(false);
         token = issue([squadId]);
+        const held = await rpc(daemon.addresses.ipc, token, "execution.get", {
+          squadId,
+          executionId: id,
+        });
+        assert.ok(held.result, JSON.stringify(held));
+        assert.equal(held.result.status, "cancelling");
+        assert.deepEqual(held.result.result, {
+          kind: "error",
+          code: "PROCESS_CLEANUP_UNCONFIRMED",
+        });
+        const blockedWrite = await rpc(
+          daemon.addresses.ipc,
+          token,
+          "task.setTitle",
+          { squadId, generation, taskId, title: "Not now" },
+        );
+        assert.equal(blockedWrite.error?.data?.code, "BUSY");
+        await assert.rejects(daemon.recordExecution(squadId, terminal), {
+          code: "BUSY",
+        });
+        await daemon.stop();
+        await writeFile(evidencePath, proof);
+        daemon = await start(false);
+        token = issue([squadId]);
+        const recovered = await rpc(
+          daemon.addresses.ipc,
+          token,
+          "execution.get",
+          { squadId, executionId: id },
+        );
+        assert.ok(recovered.result, JSON.stringify(recovered));
+        assert.equal(recovered.result.status, "cancelling");
+        assert.deepEqual(recovered.result.result, {
+          kind: "error",
+          code: "EXECUTION_RECEIPT_MISSING",
+        });
+        assert.equal(Object.hasOwn(recovered.result, "launch"), false);
         await daemon.recordExecution(squadId, terminal);
         await assert.rejects(
           daemon.startBusinessExecution(squadId, generation, id, [], {
@@ -2276,42 +2326,44 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         return super.batch(input);
       }
     }
-    const daemon = await startDaemon({
-      home,
-      publication: {
-        homeId,
-        initialize: true,
-        host: {
-          ...factories,
-          createClient(dir) {
-            const ipc = factories.createClient(dir);
-            const route = ipc.localContent.private;
-            const commit = route.content.commit;
-            route.content.commit = async (input) => {
-              const barrier = publicationBarrier;
-              if (
-                barrier &&
-                input.changes.some(({ path }) => path === officialPath)
-              ) {
-                publicationBarrier = undefined;
-                barrier.entered.resolve(true);
-                await barrier.release.promise;
-              }
-              return commit(input);
-            };
-            return ipc;
+    const start = (initialize) =>
+      startDaemon({
+        home,
+        publication: {
+          homeId,
+          initialize,
+          host: {
+            ...factories,
+            createClient(dir) {
+              const ipc = factories.createClient(dir);
+              const route = ipc.localContent.private;
+              const commit = route.content.commit;
+              route.content.commit = async (input) => {
+                const barrier = publicationBarrier;
+                if (
+                  barrier &&
+                  input.changes.some(({ path }) => path === officialPath)
+                ) {
+                  publicationBarrier = undefined;
+                  barrier.entered.resolve(true);
+                  await barrier.release.promise;
+                }
+                return commit(input);
+              };
+              return ipc;
+            },
           },
+          core: { abiVersion, SilvermoonCore: ObservedCore },
+          authorizeSource: (_call, source) =>
+            source.kind === "cid" &&
+            (source.cid === deliveryCid || roleCids.has(source.cid)),
         },
-        core: { abiVersion, SilvermoonCore: ObservedCore },
-        authorizeSource: (_call, source) =>
-          source.kind === "cid" &&
-          (source.cid === deliveryCid || roleCids.has(source.cid)),
-      },
-      admitWorker: () => true,
-      recover: async () => {},
-      stopExecutions: async () => {},
-      report,
-    });
+        admitWorker: () => true,
+        recover: async () => {},
+        stopExecutions: async () => {},
+        report,
+      });
+    let daemon = await start(true);
     try {
       const issue = (squadIds) =>
         daemon.grants.issue({
@@ -2331,6 +2383,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "task.resolveAndon",
             "runtime.attention",
             "runtime.status",
+            "execution.get",
             "task.stage.submission.review",
             "task.stage.submission.get",
             "artifact.read",
@@ -3189,6 +3242,22 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         id: uuidV7(),
         dispatchId: uuidV7(),
       };
+      await daemon.recordExecution(squadId, {
+        ...reviewExecution,
+        status: "starting",
+        startedAt: null,
+      });
+      const reviewer = await daemon.startBusinessExecution(
+        squadId,
+        generation,
+        reviewExecution.id,
+        [],
+        {
+          command: process.execPath,
+          args: ["--eval", "process.stdin.resume()"],
+          cwd: home,
+        },
+      );
       await daemon.recordExecution(squadId, reviewExecution);
       const { gateId } = workerGate;
       const roleReviewer = issueWorker(
@@ -3232,6 +3301,29 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       );
       assert.equal((await note(worker, uuidV7())).httpStatus, 401);
       assert.equal((await note(nextWorker, uuidV7())).httpStatus, 401);
+      reviewer.child.stdin.end();
+      assert.deepEqual(await reviewer.exit, { code: 0, signal: null });
+      await daemon.stop();
+      daemon = await start(false);
+      const recoveredToken = issue([squadId]);
+      const recovered = await invoke(recoveredToken, "execution.get", {
+        executionId: reviewExecution.id,
+      });
+      assert.ok(recovered.result, JSON.stringify(recovered));
+      assert.equal(recovered.result.status, "finished");
+      assert.deepEqual(recovered.result.result, { kind: "completed" });
+      const retained = await invoke(
+        recoveredToken,
+        "task.stage.submission.get",
+        { taskId, stageId, submissionId: secondSubmission },
+      );
+      assert.ok(retained.result, JSON.stringify(retained));
+      assert.deepEqual(
+        retained.result.value.reviews.filter(
+          (review) => review.gateId === gateId,
+        ),
+        [{ gateId, outcome: "approved", summary: "role review" }],
+      );
     } finally {
       await daemon.stop();
     }

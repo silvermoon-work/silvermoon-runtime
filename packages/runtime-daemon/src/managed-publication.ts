@@ -38,8 +38,11 @@ type Frozen = { source: Source; snapshot: string; cid: string };
 type SourcePosition = { source: Source; index?: number };
 type WorkerDispatch = Extract<Grant, { actor: "Worker" }>["dispatch"];
 
-const receiptKey = ({ generation, executionId, dispatchId }: WorkerDispatch) =>
-  canonical(["terminal-receipt", generation, executionId, dispatchId]);
+const receiptKey = (
+  generation: string,
+  executionId: string,
+  dispatchId: string,
+) => canonical(["terminal-receipt", generation, executionId, dispatchId]);
 
 const nativeId =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -427,9 +430,20 @@ export async function managedPublication(
           return { cid, root: host.reader(cid), facts: readFacts(scope, cid) };
         },
       });
+    const recoveryHeld = (scope: string) => {
+      const { generation } = journal.checkpoint(scope);
+      return executionFacts(scope).some(
+        (entry) =>
+          entry.generation === generation &&
+          entry.launch !== undefined &&
+          entry.status === "cancelling" &&
+          entry.isolated === false,
+      );
+    };
     const workerCurrent = (dispatch: WorkerDispatch) => {
       if (dispatch.runtimeId !== runtimeId) return false;
       if (!app) return true;
+      if (recoveryHeld(dispatch.squadId)) return false;
       const found = executionFacts(dispatch.squadId).find(
         ({ id }) => id === dispatch.executionId,
       );
@@ -455,11 +469,108 @@ export async function managedPublication(
         (grant.actor !== "Worker" || workerCurrent(grant.dispatch)) &&
         discover?.(grant, method) === true;
     }
+    const launchDirectory = join(home, "run", "launches");
+    // Publication recovery has already resolved prepared writes; no grant or
+    // process from this boot has started yet.
+    if (app) {
+      for (const scope of journal.scopes()) {
+        if (journal.blocked(scope)) continue;
+        const { generation, root } = journal.checkpoint(scope);
+        if (!generation || !root) continue;
+        const timestamp = Date.now();
+        const facts: FactWrite[] = [];
+        for (const prior of executionFacts(scope)) {
+          if (
+            prior.generation !== generation ||
+            prior.status === "finished" ||
+            !prior.launch
+          )
+            continue;
+          const { identity, monitorId } = prior.launch;
+          const empty =
+            identity !== undefined &&
+            (await readTreeEvidence(
+              { directory: launchDirectory, id: monitorId },
+              identity,
+            ).catch(() => {
+              report("DEPENDENCY_FAILURE");
+              return "unknown";
+            })) === "empty";
+          const receipt =
+            prior.kind === "worker" && prior.dispatchId
+              ? journal.fact(
+                  "sessions",
+                  scope,
+                  receiptKey(generation, prior.id, prior.dispatchId),
+                )?.value
+              : undefined;
+          const confirmed =
+            record(receipt) &&
+            typeof receipt["requestId"] === "string" &&
+            uuidTime(receipt["requestId"]) !== null &&
+            (receipt["method"] === "task.stage.submission.propose" ||
+              receipt["method"] === "task.stage.submission.review" ||
+              receipt["method"] === "task.raiseAndon");
+          const finished = empty && confirmed;
+          const failure = !empty
+            ? {
+                code: "PROCESS_CLEANUP_UNCONFIRMED",
+                message:
+                  "Recovery could not confirm the original process tree is empty",
+              }
+            : !confirmed
+              ? {
+                  code: "EXECUTION_RECEIPT_MISSING",
+                  message:
+                    "Recovery found no committed terminal execution receipt",
+                }
+              : null;
+          const diagnostics = prior.diagnostics.filter(
+            ({ code }) =>
+              code !== "PROCESS_CLEANUP_UNCONFIRMED" &&
+              code !== "EXECUTION_RECEIPT_MISSING",
+          );
+          const next: StoredExecution = {
+            ...prior,
+            revoked: true,
+            isolated: empty,
+            ...(empty ? {} : { reusable: false }),
+            status: finished ? "finished" : "cancelling",
+            finishedAt: finished ? timestamp : null,
+            result: failure
+              ? { kind: "error", code: failure.code }
+              : { kind: "completed" },
+            diagnostics: failure ? [...diagnostics, failure] : diagnostics,
+          };
+          if (canonical(next) !== canonical(prior))
+            facts.push({
+              table: "executions",
+              key: prior.id,
+              value: next,
+              version: journal.factVersion("executions", scope, prior.id) + 1,
+            });
+        }
+        if (!facts.length) continue;
+        await journal.execute({
+          key: canonical(["execution-recovery", runtimeId, scope]),
+          fingerprint: canonical(facts),
+          scope,
+          generation,
+          timestamp,
+          retainUntil: timestamp + ttlMs,
+          authorize() {},
+          async build(base) {
+            if (base.root !== root) throw new BusinessError("STALE");
+            return { candidate: root, generation, result: null, facts };
+          },
+        });
+      }
+    }
     const runner =
       app && config.runner
         ? new RunnerWakeup(
             async (scope) => {
-              if (journal.blocked(scope)) return;
+              if (journal.blocked(scope) || recoveryHeld(scope)) return;
               await verifyOwner();
               await host.verify();
               const { root } = await host.pair(scope);
@@ -504,6 +615,7 @@ export async function managedPublication(
             );
             if (
               !base.root ||
+              recoveryHeld(scope) ||
               active.length >= policy(scope).concurrency ||
               active.some((entry) => entry.taskId === taskId) ||
               !bindingMissing(scope, target) ||
@@ -630,6 +742,12 @@ export async function managedPublication(
         };
       },
       async freeze(call) {
+        if (
+          app &&
+          "squadId" in call.request.params &&
+          recoveryHeld(call.request.params.squadId)
+        )
+          throw new BusinessError("BUSY");
         const all = sources(call);
         if (all.length) await host.verify();
         const snapshot = all.length ? await host.snapshot() : "";
@@ -679,7 +797,11 @@ export async function managedPublication(
           throw new BusinessError("NOT_FOUND");
         const receipt =
           app && grant.actor === "Worker" && terminatesDispatch(request.method)
-            ? receiptKey(grant.dispatch)
+            ? receiptKey(
+                grant.dispatch.generation,
+                grant.dispatch.executionId,
+                grant.dispatch.dispatchId,
+              )
             : undefined;
         // The journal returns a committed same-key replay before this point.
         if (receipt && journal.fact("sessions", scope, receipt))
@@ -901,7 +1023,6 @@ export async function managedPublication(
         bundleCid: root,
       };
     };
-    const launchDirectory = join(home, "run", "launches");
     return {
       driver,
       application: app?.application,
@@ -928,6 +1049,7 @@ export async function managedPublication(
           retainUntil: timestamp + ttlMs,
           authorize: () => signal.throwIfAborted(),
           async build(base) {
+            if (recoveryHeld(scope)) throw new BusinessError("BUSY");
             const prior = executionFacts(scope).find(
               (entry) => entry.id === id,
             );
@@ -1059,6 +1181,7 @@ export async function managedPublication(
               (!prior || prior.status === "starting") &&
               (value.status === "starting" || value.status === "running")
             ) {
+              if (recoveryHeld(scope)) throw new BusinessError("BUSY");
               await app.verifyDispatch(host.reader(base.root), value);
               if (!prior && value.kind === "worker" && role)
                 binding = await resolveRoleAt(
@@ -1075,8 +1198,7 @@ export async function managedPublication(
                     entry.generation === generation &&
                     entry.taskId === value.taskId &&
                     entry.role === role &&
-                    entry.status !== "finished" &&
-                    !entry.revoked,
+                    entry.status !== "finished",
                 )
               )
                 throw new BusinessError("BUSY");
@@ -1122,6 +1244,8 @@ export async function managedPublication(
         const authorize = () => {
           if (!config.authorizeRollback?.(intent))
             throw new BusinessError("FORBIDDEN");
+          if (app && recoveryHeld(intent.scope))
+            throw new BusinessError("BUSY");
           if (timestamp === null || timestamp > Date.now() + futureSkewMs)
             throw new BusinessError("INVALID_ARGUMENT");
           if (timestamp <= Date.now() - ttlMs)
