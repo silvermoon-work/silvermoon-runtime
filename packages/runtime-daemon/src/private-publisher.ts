@@ -240,7 +240,7 @@ export async function openPrivatePublisher(input: {
         throw error;
       }
     };
-    async function verify() {
+    async function verify(probe?: "temporary-root") {
       checkBinding();
       await checkDirectory(stateDir);
       const current = await lstat(stateDir);
@@ -251,7 +251,7 @@ export async function openPrivatePublisher(input: {
       )
         throw new BusinessError("UNAVAILABLE");
       await snapshot();
-      await checkRoute();
+      if (probe === "temporary-root") await checkRoute();
     }
     const publisher = {
       identity,

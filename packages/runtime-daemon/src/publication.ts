@@ -9,7 +9,7 @@ import {
 import { BusinessError } from "./rpc.js";
 
 export type PrivatePublicationHost = {
-  verify(): Promise<void>;
+  verify(probe?: "temporary-root"): Promise<void>;
   pair(scope: string): Promise<Pair>;
   protect(scope: string, attempt: string, candidate: string): Promise<void>;
   protected(
@@ -79,9 +79,9 @@ export function openPublication(options: Options) {
     }
   }
 
-  async function verify() {
+  async function verify(probe?: "temporary-root") {
     try {
-      await host.verify();
+      await host.verify(probe);
     } catch {
       report?.("DEPENDENCY_FAILURE");
       throw new BusinessError("UNAVAILABLE");
@@ -178,7 +178,7 @@ export function openPublication(options: Options) {
         persist(() => store.prepare(current.key, fence, plan));
         current = get(current.key);
         try {
-          await verify();
+          await verify("temporary-root");
         } catch (error) {
           quarantine(scope, "continuity-unverified");
           throw error;
@@ -366,7 +366,7 @@ export function openPublication(options: Options) {
         const token = cancel;
         persist(() => store.cancel(key, token, value));
       }
-      await verify();
+      await verify("temporary-root");
       let canceledAt: boolean | Pair;
       try {
         canceledAt = await host.cancel(scope, base, cancel);
@@ -420,7 +420,7 @@ export function openPublication(options: Options) {
       recovering = true;
       ready = false;
       try {
-        await verify();
+        await verify("temporary-root");
         for (const entry of store.pending()) {
           try {
             await reconcile(entry);

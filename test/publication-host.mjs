@@ -229,9 +229,9 @@ async function crashingWriter(home, endpoint) {
     report,
     host: {
       ...publisher,
-      async verify() {
+      async verify(probe) {
         await owner.verify();
-        await publisher.verify();
+        await publisher.verify(probe);
       },
       async publish(...args) {
         assert.equal(await publisher.publish(...args), true);
@@ -308,6 +308,9 @@ if (process.argv[2] === "--crash-writer") {
                 const route = ipc.localContent.private;
                 const create = route.createTemporaryRoot;
                 route.createTemporaryRoot = async (input) => {
+                  temporaryRoots++;
+                  if (temporaryRootsUnavailable)
+                    throw new Error("synthetic temporary root quota exhausted");
                   if (rollbackBarrier?.cid === input.cid) {
                     rollbackBarrier.entered.resolve();
                     await rollbackBarrier.resume.promise;
@@ -383,6 +386,8 @@ if (process.argv[2] === "--crash-writer") {
         let fixtureCid;
         let rollbackBarrier;
         let attachmentBuilds = 0;
+        let temporaryRoots = 0;
+        let temporaryRootsUnavailable = false;
         const daemon = await startDaemon(config);
         try {
           await assert.rejects(startDaemon(config), /HOME_IN_USE/);
@@ -526,6 +531,16 @@ if (process.argv[2] === "--crash-writer") {
               defaultBinding: null,
               roleBindings: {},
             };
+            const rootsBeforeLocalCalls = temporaryRoots;
+            temporaryRootsUnavailable = true;
+            assert.equal(
+              (
+                await rpc(daemon.addresses.ipc, second.token, "squad.get", {
+                  squadId,
+                })
+              ).result?.name,
+              "after",
+            );
             const policyResult = await rpc(
               daemon.addresses.ipc,
               second.token,
@@ -558,6 +573,8 @@ if (process.argv[2] === "--crash-writer") {
               await privateClient.content.snapshot(),
               renamedRoot,
             );
+            assert.equal(temporaryRoots - rootsBeforeLocalCalls, 0);
+            temporaryRootsUnavailable = false;
             fixtureCid = (
               await privateClient.uploadFile(Buffer.from("fixture input"))
             ).cid;

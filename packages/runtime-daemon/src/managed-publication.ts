@@ -192,9 +192,9 @@ export async function managedPublication(
       homeId: canonical([config.homeId, host.identity]),
       host: {
         ...host,
-        async verify() {
+        async verify(probe) {
           await verifyOwner();
-          await host.verify();
+          await host.verify(probe);
         },
       },
       initialize: config.initialize === true,
