@@ -24,7 +24,7 @@ export function errorCode(error: unknown) {
   return error instanceof Error && "code" in error ? error.code : undefined;
 }
 
-async function checkDirectory(path: string) {
+export async function checkDirectory(path: string) {
   const stat = await lstat(path);
   if (!stat.isDirectory() || stat.isSymbolicLink())
     throw new Error("HOME_DIRECTORY_UNTRUSTED");
@@ -88,6 +88,8 @@ async function staleSocket(path: string) {
 export async function acquireHome(home: string) {
   if (!isWindows && process.platform !== "linux")
     throw new Error("HOME_PLATFORM_UNAVAILABLE");
+  if ((await lstat(home)).isSymbolicLink())
+    throw new Error("HOME_DIRECTORY_UNTRUSTED");
   const physical = await realpath(home);
   await checkDirectory(physical);
   const run = join(physical, "run");
@@ -106,6 +108,7 @@ export async function acquireHome(home: string) {
     }
     await checkFile(path, "file");
   }
+  const identity = await lstat(path, { bigint: true });
   const db = new DatabaseSync(path, { timeout: 0 });
   try {
     db.exec("BEGIN EXCLUSIVE");
@@ -138,6 +141,15 @@ export async function acquireHome(home: string) {
       bootId,
       home: physical,
       discovery,
+      async verify() {
+        await checkDirectory(physical);
+        await checkDirectory(run);
+        if (released || !db.isTransaction || !(await checkFile(path, "file")))
+          throw new Error("HOME_LOCK_UNAVAILABLE");
+        const current = await lstat(path, { bigint: true });
+        if (current.ino !== identity.ino || current.dev !== identity.dev)
+          throw new Error("HOME_LOCK_REPLACED");
+      },
       async publish(port: number) {
         if (!isWindows) await chmod(ipc, 0o600);
         const draft = join(run, `endpoint-${bootId}.tmp`);

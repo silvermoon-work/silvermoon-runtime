@@ -5,6 +5,7 @@ import {
   checkResponse,
   checkTime,
   responseChannel,
+  uuidTime,
 } from "@silvermoon-ai/runtime-protocol";
 import type {
   Actor,
@@ -21,6 +22,8 @@ import {
   record,
   withinLimits,
 } from "./rpc.js";
+import type { openPublication } from "./publication.js";
+import type { Pair, Plan } from "./publication-store.js";
 
 type Dispatch = NonNullable<CallerContext["dispatch"]> & {
   dispatchId: string;
@@ -170,13 +173,32 @@ export type VersionSource = {
   current(): readonly unknown[] | Promise<readonly unknown[]>;
 };
 
-type Call = {
+export type Call = {
   request: Request;
   grant: Grant;
   signal: AbortSignal;
   retryNotDelivered?: boolean;
 };
 type Prepared = { commit(): unknown | Promise<unknown>; discard?(): void };
+
+export type PublicationDriver = Pick<
+  ReturnType<typeof openPublication>,
+  "execute" | "blocked" | "scope" | "drain"
+> & {
+  ttlMs: number;
+  futureSkewMs: number;
+  read?(call: Call): Promise<unknown>;
+  watch?(call: Call): VersionSource | Promise<VersionSource>;
+  committed?(call: Call, scope: string): void;
+  freeze?(call: Call): Promise<unknown>;
+  authorizeInputs?(call: Call, inputs: unknown): void;
+  build(
+    call: Call,
+    scope: string,
+    base: Readonly<Pair & { generation: string | null }>,
+    inputs: unknown,
+  ): Promise<Plan & { release?(): Promise<void> }>;
+};
 
 export interface Application {
   authorize(
@@ -250,13 +272,15 @@ export const isWrite = (request: Request) =>
 type GatewayOptions = {
   grants: Grants;
   application: Application;
-  receipts: Receipts;
   squadAvailable?: (squadId: string) => boolean;
   now?: () => number;
   report?: (
     code: "CONTRACT_FAILURE" | "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN",
   ) => void;
-};
+} & (
+  | { publication: PublicationDriver; receipts?: never }
+  | { publication?: never; receipts: Receipts }
+);
 
 export class Gateway {
   readonly #unrecorded = new Map<string, Map<string, string>>();
@@ -394,9 +418,12 @@ export class Gateway {
         return protocolError(-32602, request.id);
       if (isWrite(request)) return await this.#write(call);
       const read =
-        grant.actor === "Observer"
-          ? this.options.application.readObserver
-          : this.options.application.read;
+        this.options.publication?.read &&
+        (request.method === "squad.get" || request.method === "policy.get")
+          ? this.options.publication.read
+          : grant.actor === "Observer"
+            ? this.options.application.readObserver
+            : this.options.application.read;
       if (!read) throw new BusinessError("UNAVAILABLE");
       const result = await this.#deliver(call, () =>
         read.call(this.options.application, call),
@@ -455,13 +482,15 @@ export class Gateway {
     };
     this.#authorize(call);
     const app = this.options.application;
-    if (!app.watch) throw new BusinessError("UNAVAILABLE");
-    const source = await app.watch(call);
+    const watch = this.options.publication?.watch ?? app.watch?.bind(app);
+    if (!watch) throw new BusinessError("UNAVAILABLE");
+    const source = await watch(call);
     this.#authorize(call);
     return source;
   }
 
   async drain() {
+    if (this.options.publication) return this.options.publication.drain();
     await Promise.all([...this.#writes.values()].map(({ tail }) => tail));
     for (const scope of this.#unrecorded.keys())
       if (this.#unrecordedIn(scope))
@@ -469,10 +498,12 @@ export class Gateway {
   }
 
   #unrecordedIn(scope: string) {
+    const receipts = this.options.receipts;
+    if (!receipts) return false;
     const keys = this.#unrecorded.get(scope);
     if (!keys) return false;
     for (const [key, fingerprint] of keys) {
-      const receipt = this.options.receipts.get(key);
+      const receipt = receipts.get(key);
       if (
         receipt?.scope === scope &&
         receipt.fingerprint === fingerprint &&
@@ -485,12 +516,107 @@ export class Gateway {
   }
 
   blocked(scope: string) {
+    if (this.options.publication)
+      return this.options.publication.blocked(scope);
     return this.#unrecordedIn(scope) || this.options.receipts.blocked(scope);
+  }
+
+  async #publish(
+    call: Call,
+    publication: PublicationDriver,
+  ): Promise<Response> {
+    const { request, grant } = call;
+    const authorize = () => {
+      this.#authorize(call);
+      const time = checkTime(request, {
+        nowMs: this.#now(),
+        ttlMs: publication.ttlMs,
+        futureSkewMs: publication.futureSkewMs,
+      });
+      if (!time.ok)
+        throw new BusinessError(
+          time.issue.rule === "REQUEST_EXPIRED"
+            ? "REQUEST_EXPIRED"
+            : "INVALID_ARGUMENT",
+        );
+    };
+    authorize();
+    const timestamp = uuidTime(request.id);
+    if (timestamp === null) throw new BusinessError("INVALID_ARGUMENT");
+    const key = canonical([
+      grant.actor,
+      grant.principalId,
+      grant.actor === "Worker" ? grant.dispatch.dispatchId : "",
+      request.id.toLowerCase(),
+    ]);
+    const scope =
+      "squadId" in request.params
+        ? request.params.squadId
+        : (publication.scope(key) ?? uuidV7(this.#now()));
+    const generation =
+      "generation" in request.params
+        ? request.params.generation
+        : request.method === "batch" && request.params.mode.kind === "write"
+          ? request.params.mode.generation
+          : grant.actor === "Worker"
+            ? grant.dispatch.generation
+            : undefined;
+    const result = await publication.execute({
+      key,
+      fingerprint: digest(canonical([request.method, request.params])),
+      scope,
+      timestamp,
+      retainUntil: timestamp + publication.ttlMs,
+      ...(generation === undefined ? {} : { generation }),
+      authorize,
+      afterCommit: () => {
+        publication.committed?.(call, scope);
+        if (request.method === "task.raiseAndon" && grant.actor === "Worker") {
+          const { squadId, generation, taskId } = grant.dispatch;
+          this.options.grants.revokeTask(squadId, generation, taskId);
+        } else if (request.method === "task.deactivate") {
+          const { squadId, generation, taskId } = request.params;
+          this.options.grants.revokeTask(squadId, generation, taskId);
+        }
+      },
+      freeze: async () => {
+        if (
+          "squadId" in request.params &&
+          this.options.squadAvailable?.(scope) === false
+        )
+          throw new BusinessError("UNAVAILABLE");
+        return publication.freeze ? publication.freeze(call) : null;
+      },
+      authorizeInputs: (inputs) => publication.authorizeInputs?.(call, inputs),
+      build: async (base, inputs) => {
+        const plan = await publication.build(
+          { ...call, signal: grant.signal },
+          scope,
+          base,
+          inputs,
+        );
+        try {
+          this.#validated(request, {
+            jsonrpc: "2.0",
+            id: request.id,
+            result: plan.result,
+          });
+          return plan;
+        } catch (error) {
+          await plan.release?.();
+          throw error;
+        }
+      },
+    });
+    if (request.method !== "task.raiseAndon" || grant.actor !== "Worker")
+      this.#authorize(call);
+    return this.#validated(request, { jsonrpc: "2.0", id: request.id, result });
   }
 
   async #write(call: Call): Promise<Response> {
     const { request, grant } = call;
     const { receipts, application } = this.options;
+    if (!receipts) return this.#publish(call, this.options.publication);
     const time = checkTime(request, {
       nowMs: this.#now(),
       ttlMs: 86_400_000,

@@ -293,6 +293,7 @@ export const ordinary = {
     "write",
     obj({ name: nonempty, description: text }),
     core(obj({ id: p.uuid, name: nonempty })),
+    { errors: ["STALE"] },
   ),
   "squad.get": make("squad.get", 3, AWO, "read", obj(route), v.squadView, {
     batch: coreBatch,

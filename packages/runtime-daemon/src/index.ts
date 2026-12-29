@@ -6,6 +6,12 @@ import { startTransport } from "./transport.js";
 import { bindWindowsPipe } from "./windows-pipe.js";
 import { Executions } from "./executions.js";
 import { spawnSquad } from "./squad-process.js";
+import {
+  managedPublication,
+  type PublicationConfig,
+  type Rollback,
+} from "./managed-publication.js";
+import { BusinessError } from "./rpc.js";
 
 export { Grants } from "./gateway.js";
 export type {
@@ -24,6 +30,7 @@ export { Executions } from "./executions.js";
 export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
 export { routeServices } from "./services.js";
+export type { PublicationConfig, Rollback } from "./managed-publication.js";
 
 type Options = {
   home: string;
@@ -34,20 +41,32 @@ type Options = {
         executions: Executions;
       }) => Application);
   squadModule?: string;
-  receipts: Receipts;
   recover: (home: string, bootId: string) => Promise<void>;
   admitWorker?: ConstructorParameters<typeof Grants>[1];
   stopExecutions: () => Promise<void>;
   report: NonNullable<ConstructorParameters<typeof Gateway>[0]["report"]>;
-};
+} & (
+  | { publication: PublicationConfig; receipts?: never }
+  | { publication?: never; receipts: Receipts }
+);
 
 export async function startDaemon(options: Options) {
   const owner = await acquireHome(options.home);
-  const grants = new Grants(Date.now, options.admitWorker);
   const resources = new ResourcePool();
   let gateway: Gateway | undefined;
+  let publication: Awaited<ReturnType<typeof managedPublication>> | undefined;
+  const rollingBack = new Set<string>();
   const blocked = (scope: string) =>
-    gateway?.blocked(scope) ?? options.receipts.blocked(scope);
+    rollingBack.has(scope) ||
+    (gateway?.blocked(scope) ?? options.receipts?.blocked(scope) ?? true);
+  const grants = new Grants(
+    Date.now,
+    (dispatch) =>
+      (!publication ||
+        (!blocked(dispatch.squadId) &&
+          publication.generation(dispatch.squadId) === dispatch.generation)) &&
+      (options.admitWorker?.(dispatch) ?? false),
+  );
   const executions = new Executions(
     resources,
     (executionId) =>
@@ -90,7 +109,22 @@ export async function startDaemon(options: Options) {
     ]);
   };
   try {
-    await options.recover(owner.home, owner.bootId);
+    if (options.publication) {
+      const { restore } = options.publication;
+      publication = await managedPublication(
+        owner.home,
+        {
+          ...options.publication,
+          restore: async (blocked) => {
+            await options.recover(owner.home, owner.bootId);
+            await restore?.(blocked);
+          },
+        },
+        options.report,
+        owner.verify,
+        owner.bootId,
+      );
+    } else await options.recover(owner.home, owner.bootId);
     const application =
       typeof options.application === "function"
         ? options.application({ squads, executions })
@@ -98,7 +132,9 @@ export async function startDaemon(options: Options) {
     const activeGateway = new Gateway({
       grants,
       application,
-      receipts: options.receipts,
+      ...(publication
+        ? { publication: publication.driver }
+        : { receipts: options.receipts! }),
       squadAvailable: (squadId) => squads.available(squadId),
       report: options.report,
     });
@@ -124,6 +160,25 @@ export async function startDaemon(options: Options) {
       resources,
       executions,
       addresses,
+      rollback: async (intent: Rollback) => {
+        if (!publication || stopped || stopping)
+          throw new BusinessError("UNAVAILABLE");
+        const scope = intent.scope;
+        if (rollingBack.has(scope)) throw new BusinessError("BUSY");
+        rollingBack.add(scope);
+        try {
+          return await publication.rollback(intent, async () => {
+            grants.revokeWhere(
+              (grant) =>
+                grant.actor === "Worker" && grant.dispatch.squadId === scope,
+            );
+            await executions.cancelSquad(scope);
+            if (resources.hasLease(scope)) throw new BusinessError("BUSY");
+          });
+        } finally {
+          rollingBack.delete(scope);
+        }
+      },
       stop: () =>
         stopped
           ? Promise.resolve()
@@ -134,6 +189,7 @@ export async function startDaemon(options: Options) {
                   abortable(activeGateway.drain(), AbortSignal.timeout(8000)),
                 cleanProcesses,
               ]);
+              await publication?.close();
               await owner.release();
               stopped = true;
             })().finally(() => {
@@ -159,6 +215,7 @@ export async function startDaemon(options: Options) {
             throw error;
         },
       ]);
+      await publication?.close();
       await owner.release();
     } catch (rollback) {
       throw new AggregateError(
