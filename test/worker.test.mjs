@@ -7,17 +7,23 @@ import {
   readFile,
   rename,
   symlink,
-  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
 import wabtFactory from "wabt";
+import {
+  agentPath,
+  fixtureProcessLive,
+  getFixtureSupervisor,
+  windows,
+  writeLauncher,
+} from "./execution-fixtures.mjs";
 
 test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async (t) => {
   const { resolveBinding, startWorker } = await import("../dist/worker.js");
-  const { linuxSupervisor } = await import("../dist/process.js");
+  const fixtureSupervisor = await getFixtureSupervisor();
   const { startCheck } = await import("../dist/checker.js");
   const { Fault } = await import("../dist/internal.js");
   const root = await mkdtemp(join(tmpdir(), "sm-worker-"));
@@ -150,9 +156,10 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   const denyConfirmation = new Set();
   const denyReplacement = new Set();
   const unknownReceipts = new Set();
-  const command = join(root, "agent-node");
-  await symlink(process.execPath, command);
-  function run(mode, history, changes = {}, supervisor = linuxSupervisor) {
+  const command = join(root, windows ? "agent node.exe" : "agent-node");
+  if (windows) await writeLauncher(command, "original");
+  else await symlink(process.execPath, command);
+  function run(mode, history, changes = {}, supervisor = fixtureSupervisor) {
     const executionId = `execution-${++serial}`;
     const events = [];
     const traceFile = join(root, `${executionId}.trace`);
@@ -160,11 +167,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
       id: "local",
       name: "Fixture",
       command,
-      args: [
-        new URL("./agent.mjs", import.meta.url).pathname,
-        mode,
-        join(root, `${mode}.state`),
-      ],
+      args: [agentPath, mode, join(root, `${mode}.state`)],
       startDir: root,
     };
     const handle = startWorker(
@@ -220,7 +223,10 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     async () => {
       const round = run("auth-expired");
       const result = await round.handle.done;
-      assert.ok(result.diagnostics.includes("AUTH_REQUIRED"));
+      assert.ok(
+        result.diagnostics.includes("AUTH_REQUIRED"),
+        result.diagnostics.join(","),
+      );
       assert.equal(result.stopReason, null);
       assert.equal(result.receipt, "absent");
       assert.equal(
@@ -250,7 +256,10 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
         : {}),
     });
     const result = await round.handle.done;
-    assert.ok(result.diagnostics.includes(code), mode);
+    assert.ok(
+      result.diagnostics.includes(code),
+      `${mode}: ${result.diagnostics.join(",")}`,
+    );
     assert.deepEqual(
       (await round.trace()).map(([method]) => method),
       mode === "append-absent" ? ["initialize"] : ["initialize", "auth/status"],
@@ -477,10 +486,8 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
   assert.notEqual(initialDir.history.sessionId, replacedDir.history.sessionId);
   const executableHistory = (await run("load").handle.done).history;
   assert.ok(executableHistory);
-  const replacement = join(root, "replacement");
-  await writeFile(replacement, `#!/bin/sh\nexec "${process.execPath}" "$@"\n`, {
-    mode: 0o700,
-  });
+  const replacement = join(root, windows ? "replacement.exe" : "replacement");
+  await writeLauncher(replacement, "replacement");
   await rename(replacement, command);
   const replacedProgram = await run("load", executableHistory).handle.done;
   assert.notEqual(
@@ -515,7 +522,10 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
       const deniedFresh = run(mode, first.history);
       denyReplacement.add(deniedFresh.executionId);
       const deniedResult = await deniedFresh.handle.done;
-      assert.ok(deniedResult.diagnostics.includes("MCP_DENIED"));
+      assert.ok(
+        deniedResult.diagnostics.includes("MCP_DENIED"),
+        deniedResult.diagnostics.join(","),
+      );
       assert.equal(deniedResult.receipt, "absent");
       assert.deepEqual(
         (await deniedFresh.trace()).filter(([method]) =>
@@ -581,14 +591,8 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
       const child = Number(
         await readFile(join(root, "disconnect.state.child"), "utf8"),
       );
-      const live = await readFile(`/proc/${child}/stat`, "utf8").then(
-        (stat) => !/^\S+ \(.*\) [ZX] /.test(stat),
-        (error) => {
-          if (error.code === "ENOENT") return false;
-          throw error;
-        },
-      );
-      assert.equal(live, false);
+      assert.ok(Number.isSafeInteger(child) && child > 0);
+      assert.equal(await fixtureProcessLive(child), false);
     }
   }
   let requested;
@@ -676,26 +680,29 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     },
   });
   let stopped = false;
-  const check = startCheck({
-    binding: {
-      executionId: "check",
-      submissionId: 12,
-      gateId: "gate",
-      artifactDigest: "artifact",
+  const check = startCheck(
+    {
+      binding: {
+        executionId: "check",
+        submissionId: 12,
+        gateId: "gate",
+        artifactDigest: "artifact",
+      },
+      checkerRef,
+      checker,
+      input: [],
+      parameters: {},
+      timeoutMs: 5000,
+      authorized: (ref) => ref === checkerRef,
+      verifyArtifact: () => true,
+      isCurrent: () => !stopped,
+      observe(event) {
+        if (event.state === "running") checkRunning.resolve();
+        if (event.diagnostic) checkRunning.reject(new Error(event.diagnostic));
+      },
     },
-    checkerRef,
-    checker,
-    input: [],
-    parameters: {},
-    timeoutMs: 5000,
-    authorized: (ref) => ref === checkerRef,
-    verifyArtifact: () => true,
-    isCurrent: () => !stopped,
-    observe(event) {
-      if (event.state === "running") checkRunning.resolve();
-      if (event.diagnostic) checkRunning.reject(new Error(event.diagnostic));
-    },
-  });
+    windows ? fixtureSupervisor : undefined,
+  );
   const other = run("load", undefined, {
     key: { ...key, taskId: "unrelated" },
     authorizePermission() {
@@ -742,7 +749,7 @@ test("G2–G4: real ACP processes, loopback MCP and revocable dispatches", async
     },
     {
       async start(spec) {
-        const managed = await linuxSupervisor.start(spec);
+        const managed = await fixtureSupervisor.start(spec);
         return {
           ...managed,
           async stop() {

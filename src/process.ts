@@ -1,7 +1,14 @@
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { access, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  access,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  stat,
+} from "node:fs/promises";
 import { constants } from "node:fs";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -33,6 +40,36 @@ export async function identity(path: string, directory: boolean) {
     if (directory ? !info.isDirectory() : !info.isFile())
       fail(directory ? "CWD" : "SPAWN");
     await access(path, constants.X_OK);
+    if (!directory && process.platform === "win32") {
+      // Executing an unchanged image can update its NTFS change time.
+      const file = await open(resolved, "r");
+      try {
+        const hash = createHash("sha256");
+        for await (const chunk of file.createReadStream({
+          autoClose: false,
+          highWaterMark: 1024 * 1024,
+        }))
+          hash.update(chunk);
+        const same = (current: typeof info) =>
+          current.dev === info.dev &&
+          current.ino === info.ino &&
+          current.ctimeNs === info.ctimeNs &&
+          current.size === info.size;
+        if (
+          !same(await file.stat({ bigint: true })) ||
+          !same(await stat(resolved, { bigint: true }))
+        )
+          fail("SPAWN");
+        return JSON.stringify([
+          resolved,
+          String(info.dev),
+          String(info.ino),
+          hash.digest("hex"),
+        ]);
+      } finally {
+        await file.close();
+      }
+    }
     return JSON.stringify([
       resolved,
       String(info.dev),

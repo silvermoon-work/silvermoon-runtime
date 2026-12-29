@@ -23,7 +23,14 @@ try {
         "test/worker.test.mjs",
       ],
       {
-        env: { HOME: root, TMPDIR: root, SM_TEST_SENTINEL: "SECRET_SENTINEL" },
+        env: {
+          HOME: root,
+          TMPDIR: root,
+          SM_TEST_SENTINEL: "SECRET_SENTINEL",
+          ...(process.platform === "win32"
+            ? { SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root }
+            : {}),
+        },
         encoding: "utf8",
       },
     );

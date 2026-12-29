@@ -9,11 +9,18 @@ import {
   writeFile,
   rm,
   rename,
+  utimes,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import wabtFactory from "wabt";
+import {
+  agentPath,
+  getFixtureSupervisor,
+  windows,
+  writeLauncher,
+} from "./execution-fixtures.mjs";
 import {
   checkRequest,
   checkResponse,
@@ -40,14 +47,14 @@ function responseCheck(method, params, result) {
 
 test("G8: local discovery results conform to upstream public Adapter schemas", async (t) => {
   const { AdapterDirectory } = await import("../dist/adapters.js");
-  const { linuxSupervisor } = await import("../dist/process.js");
+  const supervisor = await getFixtureSupervisor();
   const home = await mkdtemp(join(tmpdir(), "sm-public-adapters-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const registration = {
     id: "public",
     name: "Local Agent",
     command: process.execPath,
-    args: [fixture("./agent.mjs").pathname, "probe"],
+    args: [agentPath, "probe"],
     startDir: home,
   };
   await writeFile(
@@ -64,7 +71,7 @@ test("G8: local discovery results conform to upstream public Adapter schemas", a
       ],
     }),
   );
-  const directory = new AdapterDirectory(home, linuxSupervisor);
+  const directory = new AdapterDirectory(home, supervisor);
   const original = await readFile(join(home, "adapters.json"));
   const page = { limit: 1, cursor: null };
   const list = await directory.list(page);
@@ -215,25 +222,30 @@ const compile = (source) => {
     module.destroy();
   }
 };
-function fixture(file) {
-  return new URL(file, import.meta.url);
-}
-
 test("G1: discovery is stable and probing never creates a session", async (t) => {
   const { AdapterDirectory } = await import("../dist/adapters.js");
-  const { identity, linuxSupervisor } = await import("../dist/process.js");
+  const { identity } = await import("../dist/process.js");
+  const supervisor = await getFixtureSupervisor();
   const home = await mkdtemp(join(tmpdir(), "sm-adapters-"));
   t.after(() => rm(home, { recursive: true, force: true }));
+  if (windows) {
+    const image = join(home, "identity.exe");
+    const timestamp = new Date("2025-01-01T00:00:00Z");
+    await writeFile(image, "image A");
+    const original = await identity(image, false);
+    await utimes(image, timestamp, timestamp);
+    assert.equal(await identity(image, false), original);
+    await writeFile(image, "image B");
+    await utimes(image, timestamp, timestamp);
+    assert.notEqual(await identity(image, false), original);
+  }
   const traceFile = join(home, "probe.trace");
-  const args = [fixture("./agent.mjs").pathname, "probe", "", traceFile];
-  const launcher = join(home, "agent");
+  const args = [agentPath, "probe", "", traceFile];
+  const suffix = windows ? ".exe" : "";
+  const launcher = join(home, `agent${suffix}`);
   const launch = async (label) => {
-    const next = join(home, "agent-next");
-    await writeFile(
-      next,
-      `#!/bin/sh\n# ${label}\nexec "${process.execPath}" "$@"\n`,
-      { mode: 0o700 },
-    );
+    const next = join(home, `agent-next${suffix}`);
+    await writeLauncher(next, label);
     await rename(next, launcher);
   };
   await launch("original");
@@ -253,7 +265,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   const directory = new AdapterDirectory(home, {
     async start(spec) {
       spawned++;
-      return linuxSupervisor.start(spec);
+      return supervisor.start(spec);
     },
   });
   assert.deepEqual(await directory.list({ limit: 1, cursor: null }), {
@@ -274,7 +286,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   });
   assert.equal((await directory.probe("alpha", null)).options, null);
   const result = await directory.probe("alpha", "model-a");
-  assert.equal(result.status, "available");
+  assert.equal(result.status, "available", result.diagnostic);
   assert.deepEqual(result.models, [
     { id: "model-a", name: "Model A" },
     { id: "model-b", name: "Model B" },
@@ -302,19 +314,19 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
     model: "model-b",
     options: [{ id: "strict", type: "boolean", values: [false, true] }],
   };
-  const trusted = new AdapterDirectory(home, linuxSupervisor, [proof]);
+  const trusted = new AdapterDirectory(home, supervisor, [proof]);
   assert.deepEqual(
     (await trusted.probe("alpha", "model-b")).options,
     proof.options,
   );
-  const contradicting = new AdapterDirectory(home, linuxSupervisor, [
+  const contradicting = new AdapterDirectory(home, supervisor, [
     { ...proof, options: [...proof.options, ...proof.options] },
   ]);
   assert.equal(
     (await contradicting.probe("alpha", "model-b")).diagnostic,
     "OPTION_MISMATCH",
   );
-  const duplicate = new AdapterDirectory(home, linuxSupervisor, [proof, proof]);
+  const duplicate = new AdapterDirectory(home, supervisor, [proof, proof]);
   assert.equal(
     (await duplicate.probe("alpha", "model-b")).diagnostic,
     "OPTIONS_UNVERIFIED",
@@ -336,7 +348,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
     ),
     ["alpha", "beta"],
   );
-  const moved = join(home, "agent-moved");
+  const moved = join(home, `agent-moved${suffix}`);
   await rename(launcher, moved);
   await config([
     { ...adapter, command: moved },
@@ -372,7 +384,7 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
   );
   await assert.rejects(directory.probe("beta", null), { code: "NOT_FOUND" });
   await assert.rejects(
-    new AdapterDirectory(configFile, linuxSupervisor).list({
+    new AdapterDirectory(configFile, supervisor).list({
       limit: 1,
       cursor: null,
     }),
@@ -434,9 +446,8 @@ test("G1: discovery is stable and probing never creates a session", async (t) =>
 
 test("G5/G6: isolated Checker returns decisions only for bound, valid output", async (t) => {
   const { startCheck, projectCheckResult } = await import("../dist/checker.js");
-  const { linuxSupervisor } = await import("../dist/process.js");
+  const fixtureSupervisor = windows ? await getFixtureSupervisor() : undefined;
   const home = await mkdtemp(join(tmpdir(), "sm-check-input-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
   const file = join(home, "index.md");
   await writeFile(file, "heading\n");
   const bytes = await readFile(file);
@@ -444,7 +455,10 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   const sentinel = "SECRET_SENTINEL";
   await writeFile(configPath, JSON.stringify({ token: sentinel }));
   const hostConfig = await open(configPath);
-  t.after(() => hostConfig.close());
+  t.after(async () => {
+    await hostConfig.close();
+    await rm(home, { recursive: true, force: true });
+  });
   const originalHome = process.env.HOME;
   const originalSentinel = process.env.SM_TEST_SENTINEL;
   process.env.HOME = home;
@@ -577,7 +591,7 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
         )
         .join("")}
       unreachable))`);
-  const start = (module, changes = {}, supervisor) => {
+  const start = (module, changes = {}, supervisor = fixtureSupervisor) => {
     const checker = [
       {
         path: "checker.json",
@@ -659,38 +673,87 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
     return execution.result;
   }
   let isolation;
+  let inspectionError;
   const rawOutput = [];
   const inspectHost = {
     async start(spec) {
       assert.deepEqual(spec.env, {});
       assert.notEqual(spec.cwd, home);
-      const managed = await linuxSupervisor.start(spec);
+      const supervisor = await getFixtureSupervisor();
+      const proofFile = join(home, "checker-isolation.json");
+      const windowsInspection = `
+        import { fstatSync, writeFileSync } from "node:fs";
+        const stats = (fd) => {
+          try { return fstatSync(fd); }
+          catch (error) { if (error.code !== "EBADF") throw error; }
+        };
+        writeFileSync(${JSON.stringify(proofFile)}, JSON.stringify({
+          env: Object.fromEntries(Object.entries(process.env)
+            .map(([key, value]) => [key.toUpperCase(), value])),
+          cwd: process.cwd(),
+          stdio: [0, 1, 2].filter((fd) => stats(fd)),
+          config: stats(${hostConfig.fd})?.isFile() ?? false,
+          sockets: process.report.getReport().libuv.filter(({type}) =>
+            ["tcp", "udp"].includes(type)).length,
+        }));
+      `;
+      const managed = await supervisor.start(
+        windows
+          ? {
+              ...spec,
+              args: [
+                "--import",
+                `data:text/javascript,${encodeURIComponent(windowsInspection)}`,
+                ...spec.args,
+              ],
+            }
+          : spec,
+      );
       assert.equal(managed.child.channel, undefined);
       assert.equal(managed.child.stdio.length, 3);
       managed.child.stdout.on("data", (chunk) => rawOutput.push(chunk));
       const descriptors = `/proc/${managed.child.pid}/fd`;
-      isolation = Promise.all([
-        readdir(spec.cwd),
-        readFile(`/proc/${managed.child.pid}/environ`),
-        readlink(`/proc/${managed.child.pid}/cwd`),
-        readdir(descriptors).then(async (names) =>
-          Promise.all(
-            names.map(async (name) => {
-              try {
-                return [Number(name), await readlink(join(descriptors, name))];
-              } catch (error) {
-                if (error.code !== "ENOENT") throw error;
-                return [Number(name), null];
-              }
-            }),
-          ),
-        ),
-      ]);
+      isolation = windows
+        ? readdir(spec.cwd)
+        : Promise.all([
+            readdir(spec.cwd),
+            readFile(`/proc/${managed.child.pid}/environ`),
+            readlink(`/proc/${managed.child.pid}/cwd`),
+            readdir(descriptors).then(async (names) =>
+              Promise.all(
+                names.map(async (name) => {
+                  try {
+                    return [
+                      Number(name),
+                      await readlink(join(descriptors, name)),
+                    ];
+                  } catch (error) {
+                    if (error.code !== "ENOENT") throw error;
+                    return [Number(name), null];
+                  }
+                }),
+              ),
+            ),
+          ]);
       await isolation;
       return managed;
     },
   };
-  const failed = await run(fail, {}, inspectHost);
+  const failed = await run(
+    fail,
+    {},
+    {
+      async start(spec) {
+        try {
+          return await inspectHost.start(spec);
+        } catch (error) {
+          inspectionError = error;
+          throw error;
+        }
+      },
+    },
+  );
+  assert.ifError(inspectionError);
   assert.deepEqual(failed, {
     kind: "decision",
     verdict: "fail",
@@ -718,25 +781,40 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   assert.equal(sign(failed, { ...binding, submissionId: 13 }), false);
   assert.equal(sign(failed), true);
   assert.equal(sign(failed), false);
-  const [workdirFiles, hostEnvironment, hostCwd, descriptors] = await isolation;
-  assert.deepEqual(workdirFiles, []);
-  assert.equal(hostEnvironment.length, 0);
-  assert.notEqual(hostCwd, home);
-  assert.deepEqual(
-    descriptors
-      .filter(([fd]) => fd <= 2)
-      .map(([fd]) => fd)
-      .sort(),
-    [0, 1, 2],
-  );
-  assert.equal(
-    descriptors.some(([, target]) => target === configPath),
-    false,
-  );
-  assert.equal(
-    descriptors.some(([fd, target]) => fd > 2 && target?.startsWith("socket:")),
-    false,
-  );
+  if (windows) {
+    const proof = JSON.parse(
+      await readFile(join(home, "checker-isolation.json"), "utf8"),
+    );
+    assert.deepEqual(await isolation, []);
+    assert.deepEqual(proof.env, { SYSTEMROOT: process.env.SystemRoot });
+    assert.notEqual(proof.cwd, home);
+    assert.deepEqual(proof.stdio, [0, 1, 2]);
+    assert.equal(proof.config, false);
+    assert.equal(proof.sockets, 0);
+  } else {
+    const [workdirFiles, hostEnvironment, hostCwd, descriptors] =
+      await isolation;
+    assert.deepEqual(workdirFiles, []);
+    assert.equal(hostEnvironment.length, 0);
+    assert.notEqual(hostCwd, home);
+    assert.deepEqual(
+      descriptors
+        .filter(([fd]) => fd <= 2)
+        .map(([fd]) => fd)
+        .sort(),
+      [0, 1, 2],
+    );
+    assert.equal(
+      descriptors.some(([, target]) => target === configPath),
+      false,
+    );
+    assert.equal(
+      descriptors.some(
+        ([fd, target]) => fd > 2 && target?.startsWith("socket:"),
+      ),
+      false,
+    );
+  }
   // The byte-for-byte match in WASM also rules out extra input fields or sentinels.
   assert.equal(Buffer.concat(rawOutput).includes(sentinel), false);
   assert.equal(
@@ -881,8 +959,8 @@ test("G5/G6: isolated Checker returns decisions only for bound, valid output", a
   assert.deepEqual(stale, { kind: "error", diagnostic: "BINDING_MISMATCH" });
   assert.equal(sign(stale), false);
   const nonzeroHost = {
-    start: (spec) =>
-      linuxSupervisor.start({
+    start: async (spec) =>
+      (await getFixtureSupervisor()).start({
         ...spec,
         args: [
           "-e",
