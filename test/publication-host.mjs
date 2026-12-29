@@ -2740,8 +2740,9 @@ for (const boundary of [
             daemon = await start(false, true);
             token = issue([squadId], methods);
             const attention = async () =>
-              (await invoke("runtime.attention", { scope: [], page: all }))
-                .items;
+              (
+                await invoke("runtime.attention", { scope: [], page: all })
+              ).items.filter(({ kind }) => kind === "andon");
             const list = async () =>
               (
                 await invoke("execution.list", {
@@ -2793,6 +2794,31 @@ for (const boundary of [
               "cancelling",
             );
             restoreEvidenceRead();
+            const db = new DatabaseSync(join(home, "runtime.sqlite"), {
+              readOnly: true,
+            });
+            try {
+              const { launch } = JSON.parse(
+                db
+                  .prepare(
+                    "SELECT value FROM executions WHERE key=? ORDER BY version DESC LIMIT 1",
+                  )
+                  .get(executionId).value,
+              );
+              assert.equal(
+                await readTreeEvidence(
+                  {
+                    directory: join(home, "run", "launches"),
+                    id: launch.monitorId,
+                  },
+                  launch.identity,
+                ),
+                "empty",
+                "fixture only withholds genuine native evidence",
+              );
+            } finally {
+              db.close();
+            }
             const prior = await until(
               "running execution's late proof",
               () => invoke("execution.get", { executionId }),
@@ -2985,8 +3011,9 @@ for (const boundary of [
             const readExecution = () =>
               invoke("execution.get", { executionId: prior.id });
             const attention = async () =>
-              (await invoke("runtime.attention", { scope: [], page: all }))
-                .items;
+              (
+                await invoke("runtime.attention", { scope: [], page: all })
+              ).items.filter(({ kind }) => kind === "andon");
             const activate = {
               generation,
               taskId: "independent",
