@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { checkRequest } from "@silvermoon-ai/runtime-protocol";
+import { createClient } from "@silvermoon-ai/runtime-client";
 
 const request = {
   jsonrpc: "2.0",
@@ -9,3 +10,22 @@ const request = {
 };
 assert.deepEqual(checkRequest(request), { ok: true, value: request });
 assert.equal(checkRequest({ ...request, id: null }).ok, false);
+const unexpected = () => {
+  throw new Error("unexpected channel");
+};
+const client = createClient({
+  transport: {
+    binding: { home: "fixture", principal: "assistant", dispatch: null },
+    rpc: ({ id }) => ({
+      jsonrpc: "2.0",
+      id,
+      result: { items: [], next: null },
+    }),
+    file: unexpected,
+    subscribe: unexpected,
+  },
+});
+assert.deepEqual(await client.call("squad.list", request.params), {
+  items: [],
+  next: null,
+});
