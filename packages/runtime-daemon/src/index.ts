@@ -113,6 +113,38 @@ export async function startDaemon(options: Options) {
       },
     ]);
   };
+  const startBusinessExecution = async (
+    squadId: string,
+    generation: string,
+    executionId: string,
+    keys: readonly string[],
+    spec: BusinessSpec,
+  ) => {
+    const managed = publication;
+    if (!managed) throw new BusinessError("UNAVAILABLE");
+    const directory = managed.launchDirectory;
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const monitorId = randomUUID();
+    return executions.startBusiness(squadId, executionId, keys, spec, {
+      evidence: { directory, id: monitorId },
+      beforeStart: (leaseId, signal) =>
+        managed.recordLaunch(
+          squadId,
+          generation,
+          executionId,
+          { monitorId, leaseId },
+          signal,
+        ),
+      beforeRelease: (identity, leaseId, signal) =>
+        managed.recordLaunch(
+          squadId,
+          generation,
+          executionId,
+          { monitorId, leaseId, identity },
+          signal,
+        ),
+    });
+  };
   try {
     if (options.publication) {
       const { restore } = options.publication;
@@ -131,6 +163,7 @@ export async function startDaemon(options: Options) {
         (id) => executions.cancel(id),
         revokeExecution,
         (id) => squads.loaded(id),
+        startBusinessExecution,
       );
     } else await options.recover(owner.home, owner.bootId);
     const application =
@@ -190,31 +223,14 @@ export async function startDaemon(options: Options) {
         keys: readonly string[],
         spec: BusinessSpec,
       ) {
-        const managed = publication;
-        if (!managed || stopped || stopping)
-          throw new BusinessError("UNAVAILABLE");
-        const directory = managed.launchDirectory;
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        const monitorId = randomUUID();
-        return executions.startBusiness(squadId, executionId, keys, spec, {
-          evidence: { directory, id: monitorId },
-          beforeStart: (leaseId, signal) =>
-            managed.recordLaunch(
-              squadId,
-              generation,
-              executionId,
-              { monitorId, leaseId },
-              signal,
-            ),
-          beforeRelease: (identity, leaseId, signal) =>
-            managed.recordLaunch(
-              squadId,
-              generation,
-              executionId,
-              { monitorId, leaseId, identity },
-              signal,
-            ),
-        });
+        if (stopped || stopping) throw new BusinessError("UNAVAILABLE");
+        return startBusinessExecution(
+          squadId,
+          generation,
+          executionId,
+          keys,
+          spec,
+        );
       },
       rollback: async (intent: Rollback) => {
         if (!publication || stopped || stopping)

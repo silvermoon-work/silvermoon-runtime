@@ -2120,6 +2120,350 @@ test("Runner records and stops an activated task with no binding", async () => {
 });
 
 test(
+  "Runner signs frozen Checker decisions once but stops on a WASM trap",
+  { timeout: 90_000 },
+  async () => {
+    await fixture(async (home, stateDir) => {
+      const sources = new Set();
+      const start = (initialize) =>
+        startDaemon({
+          home,
+          publication: {
+            homeId,
+            initialize,
+            host: factories,
+            core: { abiVersion, SilvermoonCore },
+            runner: !initialize,
+            validatePolicy: () => true,
+            authorizeSource: (_call, source) =>
+              source.kind === "cid" && sources.has(source.cid),
+          },
+          admitWorker: () => true,
+          recover: async () => {},
+          stopExecutions: async () => {},
+          report,
+        });
+      let daemon = await start(true);
+      try {
+        const {
+          value: { id: squadId },
+          generation,
+        } = (
+          await rpc(
+            daemon.addresses.ipc,
+            daemon.grants.issue({
+              actor: "Assistant",
+              principalId: "checker-fixture",
+              squadIds: [],
+              methods: ["squad.create"],
+              expiresAt: Date.now() + 60_000,
+            }).token,
+            "squad.create",
+            { name: "Checks", description: "" },
+          )
+        ).result;
+        const issue = () =>
+          daemon.grants.issue({
+            actor: "Assistant",
+            principalId: "checker-fixture",
+            squadIds: [squadId],
+            methods: [
+              "role.put",
+              "checker.put",
+              "policy.put",
+              "task.create",
+              "task.stage.list",
+              "task.stage.submission.get",
+              "runtime.attention",
+              "runtime.subscribe",
+              "execution.get",
+            ],
+            expiresAt: Date.now() + 60_000,
+          }).token;
+        let token = issue();
+        const invoke = async (method, params) => {
+          const reply = await rpc(daemon.addresses.ipc, token, method, {
+            squadId,
+            ...params,
+          });
+          assert.ok(reply.result, JSON.stringify(reply));
+          return reply.result;
+        };
+        const host = factories.createClient(stateDir).localContent.private;
+        const source = async (path, files) => {
+          const changes = [];
+          for (const [name, bytes] of files) {
+            const { cid } = await host.uploadFile(Buffer.from(bytes));
+            changes.push({
+              path: `${path}/${name}`,
+              kind: "bind",
+              expect: { kind: "absent" },
+              cid,
+            });
+          }
+          await host.content.commit({ expectedHead: null, changes });
+          const { cid } = await host.content.inspect({
+            target: { root: null, path },
+          });
+          sources.add(cid);
+          return { kind: "cid", cid };
+        };
+        const role = await roleSource(host, "dev");
+        sources.add(role.cid);
+        await invoke("role.put", {
+          generation,
+          id: "dev",
+          source: role,
+          expectedRef: null,
+        });
+        const artifact = await source("/checker-delivery", [
+          ["result.md", "delivery\n"],
+        ]);
+        await invoke("policy.put", {
+          expectedVersion: 0,
+          concurrency: 2,
+          defaultBinding: { adapter: "fixture", model: "fixture", options: {} },
+          roleBindings: {},
+        });
+        const wabt = await wabtFactory();
+        const submissionIds = new Map();
+        for (const taskId of ["pass", "fail", "trap"]) {
+          const suffix =
+            `,"verdict":"${taskId === "trap" ? "pass" : taskId}","reason":${taskId === "fail" ? '"revise delivery"' : "null"},` +
+            '"evidence":[{"path":"result.md","rule":"fixture","line":1}]}';
+          const wat = wabt.parseWat(
+            `${taskId}.wat`,
+            `(module
+          (memory (export "memory") 1 1)
+          (data (i32.const 16) "${suffix.replaceAll('"', '\\"')}")
+          (func (export "alloc") (param i32) (result i32) i32.const 512)
+          (func (export "check") (param $ptr i32) (param $len i32) (result i64)
+            (local $i i32)
+            ${
+              taskId === "trap"
+                ? "unreachable"
+                : `
+              (loop $binding
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $binding (i32.ne
+                  (i32.load8_u (i32.add (local.get $ptr) (i32.sub (local.get $i) (i32.const 1))))
+                  (i32.const 125))))
+              (memory.copy (i32.add (local.get $ptr) (local.get $i)) (i32.const 16) (i32.const ${suffix.length}))
+              (i64.or (i64.const ${512n << 32n}) (i64.extend_i32_u (i32.add (local.get $i) (i32.const ${suffix.length}))))`
+            }))`,
+          );
+          const bytes = Buffer.from(wat.toBinary({}).buffer);
+          wat.destroy();
+          const checker = await source(`/checker-fixtures/${taskId}`, [
+            ["check.wasm", bytes],
+            [
+              "asset.json",
+              JSON.stringify({
+                key: `checker:${taskId}`,
+                id: taskId,
+                title: taskId,
+                kind: "checker",
+                entry: "check.wasm",
+                parameters: [],
+                files: [{ path: "check.wasm", size: bytes.length }],
+              }),
+            ],
+          ]);
+          const { value: checkerRef } = await invoke("checker.put", {
+            generation,
+            id: taskId,
+            source: checker,
+            expectedRef: null,
+          });
+          const stageId = "work";
+          await invoke("task.create", {
+            generation,
+            identity: { kind: "specified", taskId },
+            title: taskId,
+            description: "",
+            priority: "normal",
+            workspace: "",
+            activate: true,
+            plan: {
+              kind: "inline",
+              stages: [
+                {
+                  stageId,
+                  proposer: "dev",
+                  contract: { text: "Check frozen delivery", attachments: [] },
+                  gates: [{ kind: "check", checkerRef, params: {} }],
+                },
+              ],
+            },
+          });
+          const { core } = await fixedCore(host, squadId);
+          const { rev: expectedTaskRev } = await core.query({
+            type: "task.get",
+            taskId,
+          });
+          const id = uuidV7();
+          const dispatchId = uuidV7();
+          const execution = {
+            id,
+            dispatchId,
+            generation,
+            taskId,
+            stageId,
+            role: "dev",
+            kind: "worker",
+            status: "running",
+            startedAt: Date.now(),
+            finishedAt: null,
+            result: { kind: "pending" },
+            diagnostics: [],
+          };
+          await daemon.recordExecution(squadId, execution);
+          const worker = daemon.grants.issue({
+            actor: "Worker",
+            principalId: "checker-fixture-dev",
+            squadIds: [squadId],
+            methods: ["task.stage.submission.propose"],
+            expiresAt: Date.now() + 60_000,
+            dispatch: {
+              squadId,
+              generation,
+              taskId,
+              stageId,
+              role: "dev",
+              executionId: id,
+              dispatchId,
+              runtimeId: daemon.addresses.bootId,
+              expectedTaskRev,
+              active: true,
+              assignment: { kind: "proposal" },
+              createdBacklogIds: new Set(),
+            },
+          }).token;
+          const proposed = await rpc(
+            daemon.addresses.ipc,
+            worker,
+            "task.stage.submission.propose",
+            {
+              squadId,
+              generation,
+              expectedTaskRev,
+              source: artifact,
+              summary: taskId,
+            },
+          );
+          assert.ok(proposed.result, JSON.stringify(proposed));
+          submissionIds.set(taskId, proposed.result.value.submissionId);
+          await daemon.recordExecution(squadId, {
+            ...execution,
+            status: "finished",
+            finishedAt: Date.now(),
+            result: { kind: "completed" },
+          });
+        }
+        await daemon.stop();
+        daemon = await start(false);
+        token = issue();
+        const stream = await channel(
+          daemon.addresses.ipc,
+          token,
+          "/events",
+          "text/event-stream",
+          "runtime.subscribe",
+          { squadId },
+        );
+        const submission = async (taskId) =>
+          (
+            await invoke("task.stage.submission.get", {
+              taskId,
+              stageId: "work",
+              submissionId: submissionIds.get(taskId),
+            })
+          ).value;
+        const events = versionEvents(stream);
+        let last = {};
+        const deadline = AbortSignal.timeout(20_000);
+        const expired = () =>
+          stream.destroy(
+            new Error(`Checker Runner timed out: ${JSON.stringify(last)}`),
+          );
+        deadline.addEventListener("abort", expired, { once: true });
+        let outcomes;
+        try {
+          for await (const event of events) {
+            if (event.event !== "runtime" && event.event !== "bundle") continue;
+            const { items } = await invoke("runtime.attention", {
+              scope: [],
+              page: all,
+            });
+            const light = items.find(
+              ({ kind, taskId }) => kind === "andon" && taskId === "trap",
+            );
+            const {
+              value: [passed],
+            } = await invoke("task.stage.list", { taskId: "pass" });
+            const rejected = await submission("fail");
+            last = { items, passed, rejected };
+            if (
+              !light ||
+              passed.consensusRev === null ||
+              rejected.status !== "rejected"
+            )
+              continue;
+            assert.equal(passed.gates[0].status, "satisfied");
+            assert.deepEqual(
+              rejected.reviews.map(({ outcome }) => outcome),
+              ["fail"],
+            );
+            assert.ok(
+              !items.some(
+                ({ kind, taskId }) => kind === "andon" && taskId === "fail",
+              ),
+            );
+            const {
+              value: [trapped],
+            } = await invoke("task.stage.list", { taskId: "trap" });
+            assert.equal(trapped.gates[0].status, "ready");
+            assert.equal(light.executionIds.length, 1);
+            const failed = await invoke("execution.get", {
+              executionId: light.executionIds[0],
+            });
+            assert.deepEqual(failed.result, {
+              kind: "error",
+              code: "CHECK_TRAP",
+            });
+            outcomes = { passed: await submission("pass"), rejected, light };
+            break;
+          }
+          assert.ok(
+            outcomes,
+            "Checker Runner event stream ended before all outcomes",
+          );
+        } finally {
+          deadline.removeEventListener("abort", expired);
+          stream.destroy();
+          await events.return();
+        }
+        await daemon.stop();
+        daemon = await start(false);
+        token = issue();
+        assert.deepEqual(await submission("pass"), outcomes.passed);
+        assert.deepEqual(await submission("fail"), outcomes.rejected);
+        const { items } = await invoke("runtime.attention", {
+          scope: [],
+          page: all,
+        });
+        assert.deepEqual(
+          items.find(({ taskId }) => taskId === "trap"),
+          outcomes.light,
+        );
+      } finally {
+        await daemon.stop();
+      }
+    });
+  },
+);
+
+test(
   "guarded execution persists its native identity before releasing business code",
   { timeout: 60_000 },
   async () => {

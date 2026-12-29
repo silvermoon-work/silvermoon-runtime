@@ -28,6 +28,7 @@ import type { RootClient } from "./private-publisher.js";
 import type { FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
 import type { IsolationIdentity } from "./process-host.js";
+import type { CheckerTrees } from "./checker-input.js";
 
 type Facts = {
   policy: Result<"policy.get">;
@@ -67,6 +68,13 @@ export type ProposalTarget = {
   taskRev: number;
   role: string;
 };
+export type CheckerTarget = Omit<ProposalTarget, "role"> &
+  CheckerTrees & {
+    gateId: string;
+    submissionId: number;
+    basis: string;
+    parameters: Record<string, string | boolean | number>;
+  };
 type Target = Params<"tag.set">["target"];
 const row = (value: unknown): Entry => {
   if (!record(value)) throw new BusinessError("UNAVAILABLE");
@@ -186,6 +194,84 @@ const workerResources = (method: string) =>
 export function createApplication(setup: Setup) {
   const cursors = new Pagination();
   const tagCache: TagCache = new Map();
+  const readyTasks = async (core: ReturnType<typeof openCore>) => {
+    const tasks = rows(await core.query("task.list"));
+    const byId = new Map(tasks.map((task) => [string(task["id"]), task]));
+    return tasks
+      .sort(
+        (a, b) =>
+          priority.indexOf(string(a["priority"])) -
+            priority.indexOf(string(b["priority"])) ||
+          compare(string(a["id"]), string(b["id"])),
+      )
+      .flatMap((task) => {
+        const stage = current(task);
+        if (
+          !stage ||
+          task["andon"] ||
+          rows(stage["gates"]).some(
+            (gate) =>
+              gate["kind"] === "ledger" &&
+              gateStatus(gate, stage, byId) !== "satisfied",
+          )
+        )
+          return [];
+        return [{ task, stage }];
+      });
+  };
+  const checkerTargets = async (root: RootClient): Promise<CheckerTarget[]> => {
+    const core = openCore(setup.core, root);
+    const generation = string(row(await core.query("squad.get"))["generation"]);
+    return (await readyTasks(core)).flatMap(({ task, stage }) => {
+      if (stage["activeSubmissionId"] === null) return [];
+      const submissionId = number(stage["activeSubmissionId"]);
+      const active = row(
+        rows(stage["submissions"]).find(({ id }) => id === submissionId),
+      );
+      const attestations = row(active["attestations"]);
+      return rows(stage["gates"]).flatMap((gate) => {
+        if (gate["kind"] !== "check") return [];
+        const gateId = string(gate["id"]);
+        if (Object.hasOwn(attestations, gateId)) return [];
+        const parameters = Object.fromEntries(
+          Object.entries(row(gate["params"])).map(([key, value]) => {
+            if (
+              typeof value !== "string" &&
+              typeof value !== "boolean" &&
+              (typeof value !== "number" || !Number.isFinite(value))
+            )
+              throw new BusinessError("UNAVAILABLE");
+            return [key, value];
+          }),
+        );
+        return [
+          {
+            generation,
+            taskId: string(task["id"]),
+            taskRev: number(task["rev"]),
+            stageId: string(stage["id"]),
+            submissionId,
+            gateId,
+            basis: canonical([
+              stage["contractDigest"],
+              task["description"],
+              task["workspace"],
+              task["directives"],
+            ]),
+            checker: {
+              path: string(gate["bundlePath"]),
+              cid: string(gate["bundleDigest"]),
+            },
+            artifact: {
+              path: string(active["artifactPath"]),
+              cid: string(active["artifactDigest"]),
+            },
+            parameters,
+          },
+        ];
+      });
+    });
+  };
   const inspect = async (
     call: Call,
     view: View,
@@ -878,28 +964,9 @@ export function createApplication(setup: Setup) {
       const generation = string(
         row(await core.query("squad.get"))["generation"],
       );
-      const tasks = rows(await core.query("task.list"));
-      const byId = new Map(tasks.map((task) => [string(task["id"]), task]));
-      return tasks
-        .sort(
-          (a, b) =>
-            priority.indexOf(string(a["priority"])) -
-              priority.indexOf(string(b["priority"])) ||
-            compare(string(a["id"]), string(b["id"])),
-        )
-        .flatMap((task): ProposalTarget[] => {
-          const stage = current(task);
-          if (
-            !stage ||
-            task["andon"] ||
-            stage["activeSubmissionId"] !== null ||
-            rows(stage["gates"]).some(
-              (gate) =>
-                gate["kind"] === "ledger" &&
-                gateStatus(gate, stage, byId) !== "satisfied",
-            )
-          )
-            return [];
+      return (await readyTasks(core)).flatMap(
+        ({ task, stage }): ProposalTarget[] => {
+          if (stage["activeSubmissionId"] !== null) return [];
           return [
             {
               generation,
@@ -909,11 +976,48 @@ export function createApplication(setup: Setup) {
               role: string(stage["proposer"]),
             },
           ];
-        });
+        },
+      );
+    },
+    checkerTargets,
+    async checkCurrent(root: RootClient, target: CheckerTarget) {
+      const signature = ({ taskRev: _taskRev, ...basis }: CheckerTarget) =>
+        canonical(basis);
+      return (await checkerTargets(root)).some(
+        (candidate) => signature(candidate) === signature(target),
+      );
+    },
+    async signCheck(
+      root: RootClient,
+      target: CheckerTarget,
+      decision: "pass" | "fail",
+      reason: string | null,
+    ) {
+      const { generation, taskId, stageId, submissionId, gateId } = target;
+      await openCore(setup.core, root).batch(
+        [
+          {
+            kind: "apply",
+            action: {
+              type: "task.stage.submission.check",
+              taskId,
+              stageId,
+              submissionId,
+              gateId,
+              decision,
+              ...(decision === "fail" ? { reason } : {}),
+            },
+          },
+        ],
+        { actor: { kind: "check" }, expectedGeneration: generation },
+      );
     },
     async raiseRunnerAndon(
       root: RootClient,
-      target: ProposalTarget,
+      target: Pick<
+        ProposalTarget,
+        "generation" | "taskId" | "stageId" | "taskRev"
+      >,
       reason: string,
     ) {
       const { generation, taskId, stageId, taskRev } = target;

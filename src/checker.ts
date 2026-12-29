@@ -36,7 +36,7 @@ export interface CheckPlan {
   checker: readonly File[];
   input: readonly File[];
   timeoutMs: number;
-  parameters: Readonly<Record<string, string | boolean>>;
+  parameters: Readonly<Record<string, string | boolean | number>>;
   authorized(ref: string): boolean;
   verifyArtifact(files: readonly File[]): boolean;
   isCurrent(): boolean;
@@ -120,7 +120,7 @@ function entry(
     if (!text(id) || !record(spec) || typeof spec.required !== "boolean")
       fail("CHECK_MANIFEST");
     if (
-      spec.type === "boolean"
+      spec.type === "boolean" || spec.type === "number"
         ? !exact(spec, ["type", "required"])
         : spec.type !== "string" ||
           (!exact(spec, ["type", "required"]) &&
@@ -142,6 +142,7 @@ function entry(
       const value = parameters[id];
       if (
         typeof value !== spec.type ||
+        (typeof value === "number" && !Number.isFinite(value)) ||
         (Array.isArray(values) &&
           (typeof value !== "string" || !values.includes(value)))
       ) {

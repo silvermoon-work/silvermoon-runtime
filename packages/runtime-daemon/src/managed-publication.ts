@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
@@ -25,6 +26,7 @@ import {
   type ExecutionFact,
   type ExecutionLaunch,
   type ProposalTarget,
+  type CheckerTarget,
   type StoredExecution,
 } from "./application.js";
 import type { CoreModule } from "./application-core.js";
@@ -32,11 +34,17 @@ import { Content, safeId, safePath } from "./application-content.js";
 import { ref } from "./application-extension.js";
 import { readTreeEvidence } from "./process-host.js";
 import { RunnerWakeup } from "./runner.js";
+import { fileDigest, readCheckerInput } from "./checker-input.js";
+import type { BusinessSpec, Executions } from "./executions.js";
+import type { CheckResult } from "../../../dist/checker.js";
 
 type Source = { kind: "cid"; cid: string } | { kind: "ipab"; path: string };
 type Frozen = { source: Source; snapshot: string; cid: string };
 type SourcePosition = { source: Source; index?: number };
 type WorkerDispatch = Extract<Grant, { actor: "Worker" }>["dispatch"];
+
+const checkerFingerprint = (value: unknown) =>
+  createHash("sha256").update(canonical(value)).digest("hex");
 
 const receiptKey = (
   generation: string,
@@ -213,6 +221,13 @@ export async function managedPublication(
   cancelExecution?: (id: string) => Promise<void>,
   revokeExecution?: (id: string) => void,
   isLoaded: (id: string) => boolean = () => false,
+  startBusiness?: (
+    scope: string,
+    generation: string,
+    id: string,
+    keys: readonly string[],
+    spec: BusinessSpec,
+  ) => ReturnType<Executions["startBusiness"]>,
 ) {
   await verifyOwner();
   if (config.runner && !config.core) throw new BusinessError("UNAVAILABLE");
@@ -566,22 +581,372 @@ export async function managedPublication(
         });
       }
     }
+    const checker =
+      config.runner && startBusiness
+        ? await import("../../../dist/checker.js")
+        : undefined;
+    const checks = new Map<
+      string,
+      {
+        scope: string;
+        target: CheckerTarget;
+        cancel: AbortController;
+        done: Promise<void>;
+      }
+    >();
+    let stoppingRunner = false;
+    function publishExecutionChanges(
+      scope: string,
+      facts: readonly FactWrite[],
+    ) {
+      if (!facts.length) return;
+      updateVersion(scope, true);
+      runner?.wake(scope);
+      for (const { key, table, value } of facts) {
+        if (
+          table !== "executions" ||
+          !record(value) ||
+          value.status !== "cancelling"
+        )
+          continue;
+        revokeExecution?.(key);
+        const check = checks.get(key);
+        if (check) check.cancel.abort();
+        else
+          void cancelExecution?.(key).catch(() => report("DEPENDENCY_FAILURE"));
+      }
+    }
     const runner =
       app && config.runner
         ? new RunnerWakeup(
             async (scope) => {
-              if (journal.blocked(scope) || recoveryHeld(scope)) return;
+              if (
+                stoppingRunner ||
+                journal.blocked(scope) ||
+                recoveryHeld(scope)
+              )
+                return;
               await verifyOwner();
               await host.verify();
               const { root } = await host.pair(scope);
               if (!root) return;
+              if (checker) {
+                for (const check of checks.values())
+                  if (
+                    check.scope === scope &&
+                    !(await app.checkCurrent(host.reader(root), check.target))
+                  )
+                    check.cancel.abort();
+                for (const target of await app.checkerTargets(
+                  host.reader(root),
+                )) {
+                  if (stoppingRunner) return;
+                  await scheduleCheck(scope, root, target);
+                }
+              }
               for (const target of await app.proposalTargets(host.reader(root)))
-                if (bindingMissing(scope, target))
+                if (!stoppingRunner && bindingMissing(scope, target))
                   await stopUnbound(scope, target);
             },
             () => report("DEPENDENCY_FAILURE"),
           )
         : undefined;
+    const writeExecution = (
+      scope: string,
+      value: StoredExecution,
+    ): FactWrite => ({
+      table: "executions",
+      key: value.id,
+      value,
+      version: journal.factVersion("executions", scope, value.id) + 1,
+    });
+    const activeExecutions = (scope: string, generation: string) =>
+      executionFacts(scope).filter(
+        (execution) =>
+          execution.generation === generation &&
+          execution.status !== "finished",
+      );
+    async function scheduleCheck(
+      scope: string,
+      root: string,
+      target: CheckerTarget,
+    ) {
+      if (!app || !checker || !startBusiness) return;
+      const { generation, taskId, stageId } = target;
+      const timestamp = Date.now();
+      const id = uuidV7(timestamp);
+      const value: ExecutionFact = {
+        id,
+        generation,
+        taskId,
+        stageId,
+        kind: "check",
+        status: "starting",
+        startedAt: timestamp,
+        finishedAt: null,
+        result: { kind: "pending" },
+        diagnostics: [],
+      };
+      const claimed = await journal.execute({
+        key: canonical(["checker-start", id]),
+        fingerprint: checkerFingerprint(target),
+        scope,
+        generation,
+        timestamp,
+        retainUntil: timestamp + ttlMs,
+        authorize() {},
+        afterCommit: (plan) => publishExecutionChanges(scope, plan.facts ?? []),
+        async build(base) {
+          const active = activeExecutions(scope, generation);
+          if (
+            !base.root ||
+            stoppingRunner ||
+            recoveryHeld(scope) ||
+            active.length >= policy(scope).concurrency ||
+            active.some(
+              (execution) =>
+                execution.taskId === taskId && execution.kind === "check",
+            ) ||
+            !(await app.checkCurrent(host.reader(base.root), target))
+          )
+            return { candidate: base.root, generation, result: false };
+          return {
+            candidate: base.root,
+            generation,
+            result: true,
+            facts: [writeExecution(scope, value)],
+          };
+        },
+      });
+      if (claimed !== true) return;
+      const cancel = new AbortController();
+      if (stoppingRunner) cancel.abort();
+      let resourceBusy = false;
+      const done = Promise.resolve()
+        .then(async () => {
+          let result: CheckResult;
+          const watchdog = new AbortController();
+          const timeout = setTimeout(() => watchdog.abort(), 20_000);
+          try {
+            const watcher = AbortSignal.any([cancel.signal, watchdog.signal]);
+            const input = await readCheckerInput(
+              host.reader(root),
+              root,
+              target,
+              watcher,
+            );
+            watcher.throwIfAborted();
+            const handle = checker.startCheck(
+              {
+                ...input,
+                binding: {
+                  executionId: id,
+                  gateId: target.gateId,
+                  submissionId: target.submissionId,
+                  artifactDigest: input.artifactDigest,
+                },
+                parameters: target.parameters,
+                timeoutMs: 10_000,
+                authorized: (ref) => ref === input.checkerRef,
+                verifyArtifact: (files) =>
+                  fileDigest(files) === input.artifactDigest,
+                isCurrent: () =>
+                  !watcher.aborted &&
+                  activeExecutions(scope, generation).some(
+                    (item) => item.id === id && !item.revoked,
+                  ),
+              },
+              {
+                start: async (spec) => {
+                  watcher.throwIfAborted();
+                  try {
+                    return await startBusiness(scope, generation, id, [], spec);
+                  } catch (error) {
+                    resourceBusy =
+                      error instanceof BusinessError && error.code === "BUSY";
+                    throw error;
+                  }
+                },
+              },
+            );
+            const cancelCheck = () => handle.cancel();
+            watcher.addEventListener("abort", cancelCheck, { once: true });
+            try {
+              const unknown = new Promise<CheckResult>((resolve) => {
+                watchdog.signal.addEventListener(
+                  "abort",
+                  () =>
+                    resolve({
+                      kind: "error",
+                      diagnostic: "PROCESS_CLEANUP_UNCONFIRMED",
+                    }),
+                  { once: true },
+                );
+              });
+              result = await Promise.race([handle.done, unknown]);
+            } finally {
+              watcher.removeEventListener("abort", cancelCheck);
+            }
+          } catch {
+            result = cancel.signal.aborted
+              ? { kind: "cancelled" }
+              : { kind: "error", diagnostic: "CHECK_INPUT_UNAVAILABLE" };
+          } finally {
+            clearTimeout(timeout);
+          }
+          await settleCheck(scope, id, target, result, resourceBusy);
+        })
+        .catch(() => report("DEPENDENCY_FAILURE"))
+        .finally(() => checks.delete(id));
+      checks.set(id, { scope, target, cancel, done });
+    }
+    async function settleCheck(
+      scope: string,
+      id: string,
+      target: CheckerTarget,
+      result: CheckResult,
+      resourceBusy: boolean,
+    ) {
+      if (!app || !checker) throw new BusinessError("UNAVAILABLE");
+      const { generation, taskId } = target;
+      const timestamp = Date.now();
+      const key = canonical(["checker-terminal", id]);
+      await journal.execute({
+        key,
+        fingerprint: checkerFingerprint(result),
+        scope,
+        generation,
+        timestamp,
+        retainUntil: timestamp + ttlMs,
+        authorize() {},
+        afterCommit: (plan) => {
+          if (resourceBusy) {
+            updateVersion(scope, !!plan.facts?.length);
+            setTimeout(() => runner?.wake(scope), 1000).unref();
+          } else publishExecutionChanges(scope, plan.facts ?? []);
+        },
+        async build(base) {
+          const prior = activeExecutions(scope, generation).find(
+            (item) => item.id === id,
+          );
+          if (!base.root || !prior)
+            return { candidate: base.root, generation, result: null };
+          const launch = prior.launch;
+          const isolated =
+            !launch ||
+            (launch.identity !== undefined &&
+              (await readTreeEvidence(
+                { directory: launchDirectory, id: launch.monitorId },
+                launch.identity,
+              ).catch(() => {
+                report("DEPENDENCY_FAILURE");
+                return "unknown";
+              })) === "empty");
+          const current =
+            !prior.revoked &&
+            (await app.checkCurrent(host.reader(base.root), target));
+          const outcome: CheckResult = !isolated
+            ? { kind: "error", diagnostic: "PROCESS_CLEANUP_UNCONFIRMED" }
+            : !current || resourceBusy || stoppingRunner
+              ? { kind: "cancelled" }
+              : result;
+          const diagnostic =
+            outcome.kind === "error" ? outcome.diagnostic : undefined;
+          const next: StoredExecution = {
+            ...prior,
+            isolated,
+            revoked: true,
+            reusable: isolated,
+            sideEffectsVerified: isolated,
+            status: isolated ? "finished" : "cancelling",
+            finishedAt: isolated ? timestamp : null,
+            result: checker.projectCheckResult(outcome),
+            diagnostics: diagnostic
+              ? [
+                  {
+                    code: diagnostic,
+                    message:
+                      "Checker execution did not produce an authorized verdict",
+                  },
+                ]
+              : [],
+          };
+          if (!current || outcome.kind === "cancelled")
+            return {
+              candidate: base.root,
+              generation,
+              result: null,
+              facts: [writeExecution(scope, next)],
+            };
+          const draft = await host.draft(base.root);
+          try {
+            if (outcome.kind === "decision")
+              await app.signCheck(
+                draft.client,
+                target,
+                outcome.verdict,
+                outcome.reason,
+              );
+            else {
+              try {
+                next.andonRev = await app.raiseRunnerAndon(
+                  draft.client,
+                  target,
+                  outcome.diagnostic,
+                );
+              } catch (error) {
+                if (!(error instanceof BusinessError) || error.code !== "STALE")
+                  throw error;
+                await draft.release();
+                return {
+                  candidate: base.root,
+                  generation,
+                  result: null,
+                  facts: [
+                    writeExecution(scope, {
+                      ...next,
+                      status: "cancelling",
+                      finishedAt: null,
+                    }),
+                  ],
+                };
+              }
+            }
+            const siblings = activeExecutions(scope, generation)
+              .filter((entry) => entry.id !== id && entry.taskId === taskId)
+              .filter(
+                (entry) =>
+                  next.andonRev !== undefined ||
+                  (outcome.kind === "decision" &&
+                    outcome.verdict === "fail" &&
+                    entry.stageId === target.stageId),
+              );
+            return {
+              candidate: await draft.candidate(),
+              generation,
+              result: null,
+              release: draft.release,
+              facts: [
+                writeExecution(scope, next),
+                ...siblings.map((entry) =>
+                  writeExecution(scope, {
+                    ...entry,
+                    status: "cancelling",
+                    revoked: true,
+                    ...(next.andonRev === undefined
+                      ? {}
+                      : { andonRev: next.andonRev }),
+                  }),
+                ),
+              ],
+            };
+          } catch (error) {
+            await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
+            throw error;
+          }
+        },
+      });
+    }
     function bindingMissing(scope: string, target: ProposalTarget) {
       const currentPolicy = policy(scope);
       return (
@@ -692,21 +1057,11 @@ export async function managedPublication(
       },
       committed(_call, scope, plan) {
         runner?.wake(scope);
-        updateVersion(
-          scope,
-          plan.facts?.some(
-            ({ table }) => table === "policies" || table === "executions",
-          ) === true,
+        const changes = plan.facts?.filter(
+          ({ table }) => table === "policies" || table === "executions",
         );
-        for (const fact of plan.facts ?? [])
-          if (
-            fact.table === "executions" &&
-            record(fact.value) &&
-            fact.value["status"] === "cancelling"
-          )
-            void cancelExecution?.(fact.key).catch(() =>
-              report("DEPENDENCY_FAILURE"),
-            );
+        if (changes?.length) publishExecutionChanges(scope, changes);
+        else updateVersion(scope, false);
       },
       async read({ request }) {
         if (request.method !== "squad.get" && request.method !== "policy.get")
@@ -1023,12 +1378,18 @@ export async function managedPublication(
         bundleCid: root,
       };
     };
+    const stopRunner = async () => {
+      stoppingRunner = true;
+      for (const check of checks.values()) check.cancel.abort();
+      await runner?.stop();
+      await Promise.all([...checks.values()].map(({ done }) => done));
+    };
     return {
       driver,
       application: app?.application,
       launchDirectory,
       startRunner: () => runner?.start(journal.scopes()),
-      stopRunner: async () => runner?.stop(),
+      stopRunner,
       workerCurrent,
       async recordLaunch(
         scope: string,
@@ -1067,7 +1428,14 @@ export async function managedPublication(
                 : prior.launch !== undefined)
             )
               throw new BusinessError("STALE");
-            await app.verifyDispatch(host.reader(base.root), prior);
+            const check = checks.get(id);
+            if (check) {
+              check.cancel.signal.throwIfAborted();
+              if (
+                !(await app.checkCurrent(host.reader(base.root), check.target))
+              )
+                throw new BusinessError("STALE");
+            } else await app.verifyDispatch(host.reader(base.root), prior);
             return {
               candidate: base.root,
               generation,
@@ -1318,7 +1686,7 @@ export async function managedPublication(
         });
       },
       async close() {
-        await runner?.stop();
+        await stopRunner();
         clearInterval(timer);
         await maintenance;
         await journal.close();
