@@ -2,10 +2,19 @@ import assert from "node:assert/strict";
 import { fork } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import fs from "node:fs";
+import {
+  access,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -179,6 +188,51 @@ async function fixture(fn) {
     await fn(physical, join(physical, "publication-host"));
   } finally {
     await rm(root, { force: true, recursive: true });
+  }
+}
+
+async function observeCallerFiles(mock, caller, run) {
+  const calls = [];
+  const restore = [];
+  const methods = [
+    "access",
+    "exists",
+    "lstat",
+    "mkdir",
+    "open",
+    "opendir",
+    "readFile",
+    "readdir",
+    "readlink",
+    "realpath",
+    "stat",
+    "statfs",
+    "writeFile",
+    "createReadStream",
+    "createWriteStream",
+  ];
+  try {
+    for (const [api, names] of [
+      [fs, methods.flatMap((name) => [name, `${name}Sync`])],
+      [fs.promises, methods],
+    ]) {
+      for (const name of names) {
+        const original = api[name];
+        if (typeof original !== "function") continue;
+        const spy = mock.method(api, name, function (path, ...args) {
+          const value = path instanceof URL ? fileURLToPath(path) : path;
+          if (String(value).includes(caller)) calls.push(name);
+          return original.call(this, path, ...args);
+        });
+        Object.assign(spy, original);
+        restore.push(() => spy.mock.restore());
+      }
+    }
+    syncBuiltinESMExports();
+    return await run(calls);
+  } finally {
+    for (const undo of restore.reverse()) undo();
+    syncBuiltinESMExports();
   }
 }
 
@@ -874,7 +928,9 @@ test("application scopes diagnostics and lists loaded squads without loading oth
   });
 });
 
-test("application moves Wiki subtrees and typed tags in one published root", async () => {
+test("application moves Wiki subtrees and typed tags in one published root", async ({
+  mock,
+}) => {
   await fixture(async (home, stateDir) => {
     let allowedCid;
     let authorizations = 0;
@@ -999,6 +1055,8 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
             "tag.unset",
             "tag.get",
             "tag.update",
+            "task.create",
+            "task.setWorkspace",
           ],
           expiresAt: Date.now() + 60_000,
         }).token;
@@ -1290,6 +1348,70 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         source: { kind: "ipab", path: "/fixture/C:/caller/private.txt" },
       });
       assert.equal(unauthorized.error.data.code, "INVALID_ARGUMENT");
+      const caller = `caller-${randomUUID()}`;
+      const callerDir = join(home, caller);
+      await fs.promises.mkdir(callerDir);
+      const sentinel = join(callerDir, "sentinel.txt");
+      const payload = randomUUID();
+      await writeFile(sentinel, payload);
+      const workspace = [callerDir, "missing", "..", "new-workspace"].join(sep);
+      const outside = join(callerDir, "new-workspace");
+      assert.equal((await request("squad.get", {})).rev, created.result.rev);
+      const beforeLocal = { authorizations, drafts };
+      await observeCallerFiles(mock, caller, async (calls) => {
+        assert.equal(await readFile(sentinel, "utf8"), payload);
+        assert.equal(fs.statSync(sentinel).isFile(), true);
+        assert.deepEqual(calls.splice(0), ["readFile", "statSync"]);
+        for (const [path, code] of [
+          [sentinel, sep === "\\" ? -32602 : "FORBIDDEN"],
+          [
+            `${callerDir.replaceAll("\\", "/")}/../${caller}/sentinel.txt`,
+            -32602,
+          ],
+        ]) {
+          const reply = await rpc(daemon.addresses.ipc, token, "wiki.put", {
+            squadId,
+            generation,
+            path: "outside",
+            expectedRef: null,
+            source: { kind: "ipab", path },
+          });
+          assert.equal(reply.error?.data?.code ?? reply.error?.code, code);
+          assert.ok(!JSON.stringify(reply).includes(payload));
+        }
+        assert.deepEqual(
+          { authorizations, drafts },
+          {
+            ...beforeLocal,
+            authorizations: beforeLocal.authorizations + (sep === "\\" ? 0 : 1),
+          },
+        );
+        const taskId = "workspace-fixture";
+        await request("task.create", {
+          generation,
+          identity: { kind: "specified", taskId },
+          title: "Caller workspace",
+          description: "",
+          priority: "normal",
+          workspace,
+          plan: { kind: "none" },
+          activate: false,
+        });
+        const readWorkspace = async () => {
+          const { core } = await fixedCore(host, squadId);
+          return (await core.query({ type: "task.get", taskId })).workspace;
+        };
+        assert.equal(await readWorkspace(), workspace);
+        await request("task.setWorkspace", {
+          generation,
+          taskId,
+          workspace: outside,
+        });
+        assert.equal(await readWorkspace(), outside);
+        assert.deepEqual(calls, []);
+      });
+      await assert.rejects(access(outside), { code: "ENOENT" });
+      const beforeMixedRev = (await request("squad.get", {})).rev;
       const beforeMixed = { authorizations, drafts };
       const mixed = await rpc(daemon.addresses.ipc, token, "batch", {
         squadId,
@@ -1320,7 +1442,7 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         ).value.items.some(({ path }) => path === "outside"),
         false,
       );
-      assert.equal((await request("squad.get", {})).rev, created.result.rev);
+      assert.equal((await request("squad.get", {})).rev, beforeMixedRev);
       const tagged = { kind: "wiki", path: "a/bc/doc" };
       const roundTrip = await request("batch", {
         mode: { kind: "write", generation },
@@ -1858,6 +1980,15 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
     const roleCids = new Set();
     let officialPath;
     let publicationBarrier;
+    let coreResolutions = 0;
+    class ObservedCore extends SilvermoonCore {
+      batch(input) {
+        coreResolutions += input.operations.filter(
+          (op) => op.kind === "apply" && op.action.type === "task.resolveAndon",
+        ).length;
+        return super.batch(input);
+      }
+    }
     const daemon = await startDaemon({
       home,
       publication: {
@@ -1884,7 +2015,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             return ipc;
           },
         },
-        core: { abiVersion, SilvermoonCore },
+        core: { abiVersion, SilvermoonCore: ObservedCore },
         authorizeSource: (_call, source) =>
           source.kind === "cid" &&
           (source.cid === deliveryCid || roleCids.has(source.cid)),
@@ -1902,10 +2033,14 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           squadIds,
           methods: [
             "squad.create",
+            "batch",
             "task.create",
             "task.activate",
+            "task.deactivate",
+            "task.close",
             "task.stage.insert",
             "task.stage.list",
+            "task.stage.gate.add",
             "task.resolveAndon",
             "runtime.attention",
             "runtime.status",
@@ -1916,6 +2051,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "artifact.list",
             "task.setTitle",
             "tag.create",
+            "tag.get",
             "role.put",
             "role.remove",
           ],
@@ -2005,10 +2141,10 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       ({ cid: deliveryCid } = await host.content.inspect({
         target: { root: null, path: "/fixture-delivery" },
       }));
-      const observed = async () => {
+      const observed = async (id = taskId) => {
         const { core } = await fixedCore(host, squadId);
         return {
-          task: await core.query({ type: "task.get", taskId }),
+          task: await core.query({ type: "task.get", taskId: id }),
           squad: await core.query({ type: "squad.get" }),
         };
       };
@@ -2067,6 +2203,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "task.stage.submission.review",
             "task.create",
             "task.setTitle",
+            "task.setDescription",
             "tag.set",
             "batch",
             "note.save",
@@ -2075,7 +2212,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           dispatch: {
             squadId,
             generation,
-            taskId,
+            taskId: binding.taskId,
             stageId,
             role: dev,
             executionId: binding.id,
@@ -2249,6 +2386,13 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       const followUp = await invoke(worker, "task.create", draftTask);
       assert.equal(followUp.result.value.status, "backlog");
       const own = followUp.result.value.taskId;
+      const ownTarget = { kind: "task", id: own };
+      const ownDescription = await invoke(worker, "task.setDescription", {
+        generation,
+        taskId: own,
+        description: "Own backlog description",
+      });
+      assert.ok(ownDescription.result, JSON.stringify(ownDescription));
       assert.ok(
         (
           await invoke(worker, "task.setTitle", {
@@ -2282,7 +2426,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           await invoke(token, "tag.create", {
             generation,
             tagId: "followup",
-            type: "flag",
+            type: "string",
             description: "",
             options: [],
           })
@@ -2293,8 +2437,8 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           await invoke(worker, "tag.set", {
             generation,
             tagId: "followup",
-            target: { kind: "task", id: own },
-            value: true,
+            target: ownTarget,
+            value: "backlog",
           })
         ).result,
       );
@@ -2316,6 +2460,56 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         ).error.data.code,
         "FORBIDDEN",
       );
+      const activateOwn = await invoke(token, "task.activate", {
+        generation,
+        taskId: own,
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: dev,
+              contract: { text: "Follow-up contract", attachments: [] },
+              gates: [],
+            },
+          ],
+        },
+      });
+      assert.equal(
+        activateOwn.result?.value.status,
+        "active",
+        JSON.stringify(activateOwn),
+      );
+      const ownBefore = (await observed(own)).task;
+      assert.equal(ownBefore.title, "Own backlog");
+      assert.equal(ownBefore.description, "Own backlog description");
+      const readTag = async (tagId) => {
+        const reply = await invoke(token, "tag.get", {
+          tagId,
+          filter: [],
+          page: all,
+        });
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const tagsBefore = await readTag("followup");
+      assert.deepEqual(tagsBefore.value.bindings.items, [
+        { target: ownTarget, value: "backlog" },
+      ]);
+      for (const [method, params] of [
+        ["task.setTitle", { taskId: own, title: "Not backlog" }],
+        ["task.setDescription", { taskId: own, description: "Not backlog" }],
+        ["tag.set", { tagId: "followup", target: ownTarget, value: "active" }],
+      ]) {
+        const reply = await invoke(worker, method, { generation, ...params });
+        assert.equal(
+          reply.error?.data?.code,
+          "FORBIDDEN",
+          JSON.stringify(reply),
+        );
+      }
+      assert.deepEqual((await observed(own)).task, ownBefore);
+      assert.deepEqual(await readTag("followup"), tagsBefore);
       const noteId = uuidV7();
       const note = (token, id) =>
         rpc(
@@ -2388,7 +2582,12 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           expectedAndonRev: rev,
           reason: "verified",
         });
-      assert.equal((await resolve(expectedAndonRev)).error.data.code, "BUSY");
+      const assertBusyBeforeCore = async () => {
+        const before = coreResolutions;
+        assert.equal((await resolve(expectedAndonRev)).error.data.code, "BUSY");
+        assert.equal(coreResolutions, before);
+      };
+      await assertBusyBeforeCore();
       const database = new DatabaseSync(join(home, "runtime.sqlite"));
       try {
         const key = [squadId, executionId];
@@ -2437,6 +2636,13 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         insertedDuringAndon.result,
         JSON.stringify(insertedDuringAndon),
       );
+      const assertStopped = async (id, status, rev, stoppedWorker) => {
+        const { task } = await observed(id);
+        assert.equal(task.status, status);
+        assert.equal(task.andon?.atRev, rev);
+        assert.equal((await note(stoppedWorker, uuidV7())).httpStatus, 401);
+      };
+      await assertStopped(taskId, "active", expectedAndonRev, worker);
       const attention = await invoke(token, "runtime.attention", {
         scope: [],
         page: { limit: 10, cursor: null },
@@ -2455,7 +2661,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         { ...finished, isolated: true, reusable: true },
       ]) {
         await daemon.recordExecution(squadId, facts);
-        assert.equal((await resolve(expectedAndonRev)).error.data.code, "BUSY");
+        await assertBusyBeforeCore();
       }
       const verified = {
         ...finished,
@@ -2464,6 +2670,16 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         sideEffectsVerified: true,
       };
       await daemon.recordExecution(squadId, verified);
+      assert.equal(
+        (
+          await invoke(token, "task.stage.submission.get", {
+            taskId,
+            stageId,
+            submissionId,
+          })
+        ).result.value.status,
+        "pending",
+      );
       const beforeDuplicate = await runtimeStatus();
       await daemon.recordExecution(squadId, verified);
       assert.deepEqual(await runtimeStatus(), beforeDuplicate);
@@ -2482,6 +2698,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         },
       });
       assert.equal(resumed.result.structuredContent.value.status, "active");
+      assert.equal(coreResolutions, 2);
       const history = await invoke(token, "task.stage.submission.get", {
         taskId,
         stageId,
@@ -2489,6 +2706,90 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       });
       assert.equal(history.result.value.status, "invalidated");
       assert.equal(history.result.value.reviews[0].outcome, "approved");
+      const closeExecution = {
+        ...execution,
+        taskId: own,
+        id: uuidV7(),
+        dispatchId: uuidV7(),
+      };
+      await daemon.recordExecution(squadId, closeExecution);
+      const ownRev = (await observed(own)).task.rev;
+      const closeWorker = issueWorker(ownRev, closeExecution);
+      const closeAndon = await raise(closeWorker, ownRev);
+      assert.ok(closeAndon.result, JSON.stringify(closeAndon));
+      const closeAndonRev = closeAndon.result.value.andonRev;
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      const gateDuringAndon = await invoke(token, "task.stage.gate.add", {
+        generation,
+        taskId: own,
+        stageId,
+        gate: { kind: "review", reviewer: "user" },
+      });
+      assert.ok(gateDuringAndon.result, JSON.stringify(gateDuringAndon));
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      const batchDuringAndon = await invoke(token, "batch", {
+        mode: { kind: "write", generation },
+        operations: [
+          {
+            method: "task.setTitle",
+            params: { taskId: own, title: "Batch while stopped" },
+          },
+        ],
+      });
+      assert.deepEqual(
+        batchDuringAndon.result?.results,
+        [null],
+        JSON.stringify(batchDuringAndon),
+      );
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      assert.equal((await observed(own)).task.title, "Batch while stopped");
+      const deactivated = await invoke(token, "task.deactivate", {
+        generation,
+        taskId: own,
+        reason: "Stop without clearing the light",
+      });
+      assert.equal(
+        deactivated.result?.value.status,
+        "backlog",
+        JSON.stringify(deactivated),
+      );
+      await assertStopped(own, "backlog", closeAndonRev, closeWorker);
+      const reactivated = await invoke(token, "task.activate", {
+        generation,
+        taskId: own,
+        plan: { kind: "none" },
+      });
+      assert.equal(
+        reactivated.result?.value.status,
+        "active",
+        JSON.stringify(reactivated),
+      );
+      await assertStopped(own, "active", closeAndonRev, closeWorker);
+      const restartClosedWork = () =>
+        daemon.recordExecution(squadId, {
+          ...closeExecution,
+          id: uuidV7(),
+          dispatchId: uuidV7(),
+        });
+      await assert.rejects(restartClosedWork(), { code: "FORBIDDEN" });
+      const beforeClose = coreResolutions;
+      const closed = await invoke(token, "task.close", {
+        generation,
+        taskId: own,
+        resolution: { kind: "obsolete" },
+        reason: "Terminate stopped work without resuming",
+      });
+      assert.equal(
+        closed.result?.value.status,
+        "closed",
+        JSON.stringify(closed),
+      );
+      const closedTask = (await observed(own)).task;
+      assert.equal(closedTask.status, "closed");
+      assert.equal(closedTask.andon, null);
+      assert.equal(coreResolutions, beforeClose);
+      assert.equal((await note(closeWorker, uuidV7())).httpStatus, 401);
+      await assert.rejects(restartClosedWork(), { code: "FORBIDDEN" });
       const replacement = {
         ...execution,
         id: uuidV7(),
