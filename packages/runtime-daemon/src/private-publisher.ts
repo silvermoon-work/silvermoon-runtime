@@ -110,7 +110,7 @@ function segment(id: string) {
 }
 
 // CARv1 containing a DAG-PB UnixFS empty directory.
-function emptyDirectoryCar() {
+export function emptyDirectoryCar() {
   const block = Buffer.from([0x0a, 0x02, 0x08, 0x01]);
   const cid = Buffer.concat([
     Buffer.from([1, 0x70, 0x12, 0x20]),

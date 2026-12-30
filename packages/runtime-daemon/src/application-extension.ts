@@ -250,9 +250,41 @@ export class Extensions {
     const { id, cid } = parseRef(kind, this.scope, value);
     if (!this.visible({ kind, id })) throw new BusinessError("FORBIDDEN");
     const path = `/${kind}s/${id}`;
-    if ((await this.content.stat(path))?.cid !== cid)
-      throw new BusinessError("NOT_FOUND");
-    return { id, cid, path, ref: value };
+    if ((await this.content.stat(path))?.cid === cid)
+      return { id, cid, path, ref: value };
+    const request = this.call.request;
+    if (
+      kind === "checker" &&
+      request.method === "checker.get" &&
+      request.params.snapshot.kind === "fixed"
+    ) {
+      const frozen = `/frozen/checkers/${id}/${safeId(cid)}`;
+      if (
+        (await this.content.stat(frozen))?.cid === cid &&
+        (await this.content.stat("/templates"))?.kind === "directory"
+      ) {
+        for (const { name } of await this.content.list("/templates")) {
+          if (!this.visible({ kind: "template", id: name })) continue;
+          const template = `/templates/${safeId(name)}`;
+          if (
+            (await this.content.stat(`${template}/.checkers/${id}`))?.cid !==
+            cid
+          )
+            continue;
+          const info = await this.#info("template", name, template);
+          if (
+            "stages" in info &&
+            info.stages.some(({ gates }) =>
+              gates.some(
+                (gate) => gate.kind === "check" && gate.checkerRef === value,
+              ),
+            )
+          )
+            return { id, cid, path: frozen, ref: value };
+        }
+      }
+    }
+    throw new BusinessError("NOT_FOUND");
   }
 
   async #info(kind: Asset, id: string, path: string): Promise<AssetView> {

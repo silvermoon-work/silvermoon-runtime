@@ -325,6 +325,120 @@ it("AC-4 dispatches an authorized atomic batch once and never prepares a denied 
   expect(writes).toBe(1);
 });
 
+it("allows only a create-only Preset batch under the issuing grant and returned squad version", async () => {
+  const grants = new Grants();
+  const input = {
+    actor: "Assistant",
+    principalId: "assistant",
+    squadIds: [],
+    methods: [
+      "squad.create",
+      "batch",
+      "role.put",
+      "squad.get",
+      "squad.setName",
+    ],
+    expiresAt: Date.now() + 30_000,
+  } as const;
+  const { grant } = grants.issue({ ...input, allowPresetBootstrap: true });
+  const normal = grants.issue(input).grant;
+  const gateway = new Gateway({
+    grants,
+    receipts: new MemoryReceipts(),
+    application: {
+      authorize: () => true,
+      prepare: () => ({
+        commit: () => ({
+          value: { id: squadId, name: "test" },
+          generation: squadId,
+          rev: 1,
+        }),
+      }),
+    },
+  });
+  const signal = new AbortController().signal;
+  const batch = (
+    id = squadId,
+    generation = squadId,
+    operation: unknown = {
+      method: "role.put",
+      params: {
+        id: "agent",
+        source: { kind: "cid", cid: "content" },
+        expectedRef: null,
+      },
+    },
+  ) => {
+    const request = checkRequest({
+      jsonrpc: "2.0",
+      id: uuidV7(),
+      method: "batch",
+      params: {
+        squadId: id,
+        mode: { kind: "write", generation },
+        operations: [operation],
+      },
+    });
+    if (!request.ok) throw new Error(request.issue.rule);
+    return request.value;
+  };
+  const observed = batch();
+  try {
+    expect(() => gateway.authorize(observed, grant, signal)).toThrow(
+      "FORBIDDEN",
+    );
+    const create = {
+      jsonrpc: "2.0",
+      id: uuidV7(),
+      method: "squad.create",
+      params: { name: "test", description: "" },
+    } as const;
+    await expect(gateway.call(create, grant, signal)).resolves.toHaveProperty(
+      "result.value.id",
+      squadId,
+    );
+    expect(() => gateway.authorize(observed, normal, signal)).toThrow(
+      "FORBIDDEN",
+    );
+    expect(() => gateway.authorize(batch(uuidV7()), grant, signal)).toThrow(
+      "FORBIDDEN",
+    );
+    expect(() =>
+      gateway.authorize(batch(squadId, uuidV7()), grant, signal),
+    ).toThrow("FORBIDDEN");
+    expect(() =>
+      gateway.authorize(
+        batch(squadId, squadId, {
+          method: "squad.setName",
+          params: { name: "denied" },
+        }),
+        grant,
+        signal,
+      ),
+    ).toThrow("FORBIDDEN");
+    expect(() => gateway.authorize(observed, grant, signal)).not.toThrow();
+    expect(() => gateway.authorize(observed, grant, signal)).not.toThrow();
+    await gateway.call(create, grant, signal);
+    expect(() => gateway.authorize(batch(), grant, signal)).toThrow(
+      "FORBIDDEN",
+    );
+    expect(() =>
+      gateway.authorize(
+        {
+          jsonrpc: "2.0",
+          id: uuidV7(),
+          method: "squad.get",
+          params: { squadId },
+        },
+        grant,
+        signal,
+      ),
+    ).toThrow("FORBIDDEN");
+  } finally {
+    grants.close();
+  }
+});
+
 it("AC-8 hard denies Worker andon resolution and rejects a replaced dispatch", async () => {
   const grants = new Grants(Date.now, () => true);
   const worker = {

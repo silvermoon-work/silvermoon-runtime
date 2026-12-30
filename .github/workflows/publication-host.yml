@@ -1,12 +1,18 @@
 name: Private publication Host
 on:
   pull_request:
+  workflow_dispatch:
   push:
-    branches: ["silvermoon/**"]
+    branches: [main, "silvermoon/**"]
     paths:
       - .github/workflows/publication-host.yml
       - packages/runtime-daemon/**
+      - packages/runtime-client/**
       - packages/runtime-protocol/**
+      - packages/silvermoon-cli/**
+      - scripts/launch-cli.mjs
+      - package.json
+      - package-lock.json
       - src/**
       - test/agent.mjs
       - test/guarded-execution.mjs
@@ -27,6 +33,7 @@ jobs:
     env:
       SM_IPAB: ${{ github.workspace }}/.pinned-ipab
       SM_CORE: ${{ github.workspace }}/.pinned-core
+      SM_PRESETS: ${{ github.workspace }}/.pinned-presets
     steps:
       - uses: actions/checkout@v6
       - uses: actions/checkout@v6
@@ -44,6 +51,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version-file: .pinned-ipab/.node-version
+      - uses: actions/checkout@v6
+        with:
+          repository: silvermoon-work/silvermoon-presets
+          ref: b0e7e1272f1deaf9e64f50dca21d3b3a93c2b82d
+          path: .pinned-presets
+          persist-credentials: false
       - uses: pnpm/action-setup@v6
         with:
           package_json_file: .pinned-ipab/package.json
@@ -70,6 +83,12 @@ jobs:
       - run: npm install --global npm@11.9.0
       - run: npm ci
       - run: npm run build
+      - name: Verify the CLI against the real publication Host
+        shell: pwsh
+        run: |
+          npm exec --no -- vitest run packages/silvermoon-cli/test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
       - run: node --test test/guarded-execution.mjs
       - run: node --test test/publication-crash.mjs
-      - run: node --test test/publication-host.mjs
+      - run: node --test --test-skip-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs

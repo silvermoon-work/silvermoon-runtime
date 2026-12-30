@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { channel as diagnosticsChannel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import fs from "node:fs";
 import {
@@ -10,6 +11,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -33,6 +35,7 @@ import { openPublication } from "../packages/runtime-daemon/dist/publication.js"
 import { readTreeEvidence } from "../packages/runtime-daemon/dist/process-host.js";
 import { publicationKernelOptions } from "./publication-kernel.mjs";
 import { getCheckerFixtureSupervisor } from "./execution-fixtures.mjs";
+import { createCliLauncher } from "../scripts/launch-cli.mjs";
 
 async function load(env, ...path) {
   const root = process.env[env];
@@ -4393,6 +4396,36 @@ test(
   },
 );
 
+async function cliWithGrant(home, token, principal, args, stdin = "") {
+  const child = spawn(
+    process.execPath,
+    [
+      fileURLToPath(
+        new URL("../packages/silvermoon-cli/dist/bin.js", import.meta.url),
+      ),
+      ...args,
+      "--json",
+    ],
+    {
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        SILVERMOON_HOME: home,
+        SILVERMOON_TOKEN: token,
+        SILVERMOON_PRINCIPAL: principal,
+        SILVERMOON_SOURCE_FD: "",
+      },
+    },
+  );
+  const stdout = [];
+  child.stdout.on("data", (chunk) => stdout.push(chunk));
+  child.stderr.resume();
+  child.stdin.end(stdin);
+  const [exit] = await once(child, "close");
+  return { exit, ...JSON.parse(Buffer.concat(stdout).toString("utf8")) };
+}
+
 test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
   await fixture(async (home, stateDir) => {
     let deliveryCid;
@@ -4465,6 +4498,7 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
             "task.resolveAndon",
             "runtime.attention",
             "runtime.status",
+            "runtime.subscribe",
             "execution.get",
             "task.stage.submission.review",
             "task.stage.submission.get",
@@ -4815,24 +4849,63 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         length: 4,
       });
       assert.equal(frame.subarray(headerEnd).toString(), "opos");
-      const review = await assistantMcp("tools/call", {
-        name: "task.stage.submission.review",
-        arguments: {
-          squadId,
+      const local = (argv, input) =>
+        cliWithGrant(
+          home,
+          token,
+          "andon-fixture",
+          [...argv, "--squad", squadId],
+          input,
+        );
+      const target = [
+        "--task",
+        taskId,
+        "--stage",
+        stageId,
+        "--submission",
+        String(submissionId),
+      ];
+      const file = await local([
+        "artifact",
+        "read",
+        ...target,
+        "--path",
+        "result.md",
+        "--offset",
+        "2",
+        "--length",
+        "4",
+      ]);
+      assert.equal(file.exit, 0, JSON.stringify(file));
+      assert.equal(Buffer.from(file.data.content, "base64").toString(), "opos");
+      const needUser = await local([
+        "wait",
+        "--condition",
+        "need-user",
+        "--scope",
+        "all",
+        "--timeout-ms",
+        "0",
+      ]);
+      assert.equal(needUser.exit, 0, JSON.stringify(needUser));
+      assert.equal(needUser.data.matched[0].fact.submissionId, submissionId);
+      const confirmed = await local(
+        [
+          "review",
+          ...target,
+          "--generation",
           generation,
-          taskId,
-          stageId,
-          submissionId,
-          gateId: userGate.gateId,
-          decision: { kind: "approve", comment: "read the result" },
-          reviewAs: { kind: "user", confirmation: "confirmed by user fixture" },
-        },
-      });
-      assert.equal(
-        review.result.structuredContent?.value.submissionStatus,
-        "pending",
-        JSON.stringify(review),
+          "--gate",
+          userGate.gateId,
+          "--decision",
+          "approve",
+          "--confirmation",
+          "-",
+        ],
+        "confirmed by user fixture",
       );
+      assert.equal(confirmed.exit, 0, JSON.stringify(confirmed));
+      assert.equal(confirmed.data.value.submissionStatus, "pending");
       const afterReview = await observed();
       const worker = issueWorker(afterReview.task.rev);
       const draftTask = {
@@ -5111,6 +5184,17 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       });
       assert.deepEqual(attention.result.items[0].executionIds, [executionId]);
       assert.equal(attention.result.items[0].andonRev, expectedAndonRev);
+      const waiting = await local([
+        "wait",
+        "--scope",
+        "all",
+        "--condition",
+        "andon",
+        "--timeout-ms",
+        "0",
+      ]);
+      assert.equal(waiting.exit, 0, JSON.stringify(waiting));
+      assert.equal(waiting.data.matched[0].fact.andonRev, expectedAndonRev);
       const finished = {
         ...execution,
         status: "finished",
@@ -5145,21 +5229,28 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       const beforeDuplicate = await runtimeStatus();
       await daemon.recordExecution(squadId, verified);
       assert.deepEqual(await runtimeStatus(), beforeDuplicate);
-      assert.equal(
-        (await resolve(expectedAndonRev - 1)).error.data.code,
-        "STALE",
+      const resolution = [
+        "resolve-andon",
+        "--task",
+        taskId,
+        "--generation",
+        generation,
+        "--reason",
+        "-",
+        "--expected-andon-rev",
+      ];
+      const stale = await local(
+        [...resolution, String(expectedAndonRev - 1)],
+        "verified",
       );
-      const resumed = await assistantMcp("tools/call", {
-        name: "task.resolveAndon",
-        arguments: {
-          squadId,
-          generation,
-          taskId,
-          expectedAndonRev,
-          reason: "verified",
-        },
-      });
-      assert.equal(resumed.result.structuredContent.value.status, "active");
+      assert.equal(stale.error.code, "STALE");
+      assert.equal(stale.requests.length, 1);
+      const resumed = await local(
+        [...resolution, String(expectedAndonRev)],
+        "verified",
+      );
+      assert.equal(resumed.exit, 0, JSON.stringify(resumed));
+      assert.equal(resumed.data.value.status, "active");
       assert.equal(coreResolutions, 2);
       const history = await invoke(token, "task.stage.submission.get", {
         taskId,
@@ -5406,6 +5497,80 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
         ),
         [{ gateId, outcome: "approved", summary: "role review" }],
       );
+      const approvalTarget = [
+        "review",
+        "--task",
+        taskId,
+        "--stage",
+        stageId,
+        "--submission",
+        String(secondSubmission),
+        "--gate",
+        userGate.gateId,
+        "--generation",
+        generation,
+      ];
+      const reviewViaCli = (argv, input) =>
+        cliWithGrant(
+          home,
+          recoveredToken,
+          "andon-fixture",
+          [...argv, "--squad", squadId],
+          input,
+        );
+      const readSecond = async () => {
+        const reply = await invoke(
+          recoveredToken,
+          "task.stage.submission.get",
+          {
+            taskId,
+            stageId,
+            submissionId: secondSubmission,
+          },
+        );
+        assert.ok(reply.result, JSON.stringify(reply));
+        return reply.result;
+      };
+      const blank = await reviewViaCli(
+        [...approvalTarget, "--decision", "approve", "--confirmation", "-"],
+        " \t\r\n",
+      );
+      const confirmation = join(home, "confirmed-rejection.txt");
+      await writeFile(confirmation, "PRIVATE_CONFIRMATION_FIXTURE");
+      const rejectionArgs = [
+        ...approvalTarget,
+        "--decision",
+        "reject",
+        "--confirmation",
+        confirmation,
+        "--reason",
+        "-",
+      ];
+      const blankReason = await reviewViaCli(rejectionArgs, " \t\r\n");
+      for (const invalid of [blank, blankReason]) {
+        assert.equal(invalid.exit, 2, JSON.stringify(invalid));
+        assert.deepEqual(invalid.requests, []);
+      }
+      assert.deepEqual(await readSecond(), retained.result);
+      const rejection = await reviewViaCli(
+        rejectionArgs,
+        "PRIVATE_REJECTION_FIXTURE",
+      );
+      assert.equal(rejection.exit, 0, JSON.stringify(rejection));
+      assert.deepEqual(
+        rejection.requests.map(({ method }) => method),
+        ["task.stage.submission.review"],
+      );
+      assert.equal(rejection.data.value.submissionStatus, "rejected");
+      assert.equal(rejection.data.value.consensusRev, null);
+      const afterRejection = (await readSecond()).value;
+      assert.equal(afterRejection.status, "rejected");
+      assert.equal(
+        afterRejection.reviews.find(
+          (review) => review.gateId === userGate.gateId,
+        )?.outcome,
+        "rejected",
+      );
     } finally {
       await daemon.stop();
     }
@@ -5422,6 +5587,902 @@ function attached(host) {
     }),
   };
 }
+
+test("silvermoon-cli uses real IPC and private source leases for official Preset round trips", async () => {
+  assert.ok(process.env.SM_PRESETS, "Missing pinned checkout: SM_PRESETS");
+  await fixture(async (home, stateDir) => {
+    let launcher;
+    let checkerUpdate;
+    let authorizedSnapshot;
+    let presetFault;
+    const daemon = await startDaemon({
+      home,
+      publication: {
+        homeId,
+        initialize: true,
+        host: {
+          ...factories,
+          createClient(dir) {
+            const ipc = factories.createClient(dir);
+            const route = ipc.localContent.private;
+            const commit = route.content.commit;
+            route.content.commit = async (input) => {
+              const fault = presetFault;
+              if (!fault || fault.kind === "reject") return commit(input);
+              const root = `/homes/${homeId}/squads/`;
+              const publishing = input.changes.some(
+                ({ path }) =>
+                  path.startsWith(root) &&
+                  !path.slice(root.length).includes("/") &&
+                  (fault.kind === "create-ack" ||
+                    path === `${root}${fault.squadId}`),
+              );
+              if (!publishing) return commit(input);
+              fault.publications++;
+              await commit(input);
+              throw new Error("test: lost preset publication acknowledgement");
+            };
+            return ipc;
+          },
+        },
+        core: { abiVersion, SilvermoonCore },
+        authorizeSource(call, source, fixed) {
+          if (
+            !fixed &&
+            call.request.method === "batch" &&
+            presetFault?.principal === call.grant.principalId
+          ) {
+            presetFault.squadId = call.request.params.squadId;
+            presetFault.batchIds.add(call.request.id);
+            if (presetFault.kind === "reject") return false;
+          }
+          return (
+            launcher?.authorizeSource(call, source, fixed) === true ||
+            (checkerUpdate?.principal === call.grant.principalId &&
+              checkerUpdate?.cid === source.cid)
+          );
+        },
+      },
+      recover: async () => {},
+      stopExecutions: async () => {},
+      report,
+    });
+    const issues = [];
+    let staging = 0;
+    let released = 0;
+    try {
+      const privateContent =
+        factories.createClient(stateDir).localContent.private;
+      launcher = createCliLauncher({
+        home,
+        privateContent: {
+          ...privateContent,
+          async createTemporaryRoot(input) {
+            staging++;
+            assert.ok(input.ttlMs > 0 && input.ttlMs <= 300_000);
+            const lease = await privateContent.createTemporaryRoot(input);
+            return {
+              ...lease,
+              async release() {
+                await lease.release();
+                released++;
+              },
+            };
+          },
+        },
+        authorizeAttachment: ({ squadId, bundleCid, templateRef }) =>
+          authorizedSnapshot?.squadId === squadId &&
+          authorizedSnapshot?.bundleCid === bundleCid &&
+          authorizedSnapshot?.templateRef === templateRef,
+        report: (code) => issues.push(code),
+      });
+      const methods = [
+        "adapter.list",
+        "squad.list",
+        "squad.create",
+        "squad.get",
+        "batch",
+        "role.put",
+        "checker.put",
+        "template.put",
+        "wiki.put",
+        "role.list",
+        "role.get",
+        "template.list",
+        "template.get",
+        "template.remove",
+        "checker.list",
+        "checker.get",
+        "wiki.get",
+        "wiki.list",
+        "runtime.status",
+        "runtime.subscribe",
+        "runtime.attention",
+        "task.create",
+        "task.get",
+        "task.close",
+        "task.list",
+        "bulletin.post",
+        "bulletin.list",
+      ];
+      const windows = process.platform === "win32";
+      const inputScript = join(
+        home,
+        windows ? "pipe-input.ps1" : "pipe-input.sh",
+      );
+      await writeFile(
+        inputScript,
+        windows
+          ? "\uFEFF$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n" +
+              "$arguments = @(ConvertFrom-Json $env:SM_TEST_ARGS)\n" +
+              "@'\n中文 `literal` $value  \n'@ | & $env:SM_TEST_NODE $env:SM_TEST_BIN @arguments\nexit $LASTEXITCODE\n"
+          : 'printf \'%s\\n\' \'中文 `literal` $value  \' | "$SM_TEST_NODE" "$SM_TEST_BIN" "$@"\n',
+      );
+      const cli = async (
+        argv,
+        {
+          scope = [],
+          bridge = false,
+          input = "",
+          shell = false,
+          principal = randomUUID(),
+          machine = true,
+          waitCheck,
+          expectedRpcCount,
+        } = {},
+      ) => {
+        const token = daemon.grants.issue({
+          actor: "Assistant",
+          principalId: principal,
+          squadIds: scope,
+          methods,
+          ...(bridge && !scope.length ? { allowPresetBootstrap: true } : {}),
+          expiresAt: Date.now() + 120_000,
+        }).token;
+        const inject = windows && waitCheck === "cancel";
+        const stdio = ["pipe", "pipe", "pipe", ...(inject ? ["ipc"] : [])];
+        const args = machine ? [...argv, "--json"] : argv;
+        const preload = inject
+          ? [
+              "--import",
+              "data:text/javascript,process.once('message',()=>{process.disconnect();process.emit('SIGINT')})",
+            ]
+          : [];
+        const bin = fileURLToPath(
+          new URL("../packages/silvermoon-cli/dist/bin.js", import.meta.url),
+        );
+        const { child, finished } = bridge
+          ? launcher.launch({ principal, token, argv: args, stdio })
+          : {
+              child: spawn(
+                shell
+                  ? windows
+                    ? "powershell.exe"
+                    : "/bin/bash"
+                  : process.execPath,
+                shell
+                  ? windows
+                    ? ["-NoProfile", "-NonInteractive", "-File", inputScript]
+                    : [inputScript, ...args]
+                  : [...preload, bin, ...args],
+                {
+                  stdio,
+                  windowsHide: true,
+                  env: {
+                    ...process.env,
+                    SILVERMOON_HOME: home,
+                    SILVERMOON_TOKEN: token,
+                    SILVERMOON_PRINCIPAL: principal,
+                    SILVERMOON_SOURCE_FD: "",
+                    SM_TEST_NODE: process.execPath,
+                    SM_TEST_BIN: bin,
+                    SM_TEST_ARGS: JSON.stringify(args),
+                  },
+                },
+              ),
+            };
+        const stdout = [];
+        const stderr = [];
+        child.stdout.on("data", (chunk) => stdout.push(chunk));
+        child.stderr.on("data", (chunk) => stderr.push(chunk));
+        const eventClosed = Promise.withResolvers();
+        let watching = false;
+        let interrupted = false;
+        let rpcCount = 0;
+        const serverRequests = diagnosticsChannel("http.server.request.start");
+        const onRequest = ({ request, response }) => {
+          if (request.headers.authorization !== `Bearer ${token}`) return;
+          if (request.url === "/rpc") rpcCount++;
+          if (request.url === "/events") {
+            watching = true;
+            response.once("close", eventClosed.resolve);
+          } else if (
+            watching &&
+            request.url === "/rpc" &&
+            waitCheck === "cancel" &&
+            !interrupted
+          ) {
+            interrupted = true;
+            // Windows does not deliver SIGINT via child.kill; exercise the bin's handler in-process.
+            if (inject) child.send("interrupt");
+            else child.kill("SIGINT");
+          }
+        };
+        const track = waitCheck || expectedRpcCount !== undefined;
+        if (track) serverRequests.subscribe(onRequest);
+        child.stdin.end(input);
+        try {
+          const [exit] = await once(
+            child,
+            "close",
+            waitCheck ? { signal: AbortSignal.timeout(15_000) } : {},
+          );
+          await finished;
+          if (expectedRpcCount !== undefined)
+            assert.equal(rpcCount, expectedRpcCount);
+          if (waitCheck) {
+            assert.equal(watching, true);
+            assert.equal(interrupted, waitCheck === "cancel");
+            await Promise.race([
+              eventClosed.promise,
+              delay(2_000, undefined, { ref: false }).then(() =>
+                assert.fail("CLI left the SSE stream open"),
+              ),
+            ]);
+          }
+          const diagnostic = Buffer.concat(stderr).toString("utf8");
+          const text = Buffer.concat(stdout).toString("utf8");
+          assert.ok(!diagnostic.includes(token));
+          assert.ok(!text.includes(token));
+          return machine
+            ? { exit, diagnostic, ...JSON.parse(text) }
+            : { exit, diagnostic, text };
+        } finally {
+          if (track) serverRequests.unsubscribe(onRequest);
+          if (child.exitCode === null && child.signalCode === null)
+            child.kill();
+        }
+      };
+      const base = [
+        "preset",
+        "import",
+        "--squad",
+        "new",
+        "--name",
+        "CLI integration",
+        "--description",
+        "-",
+        "--from",
+        join(process.env.SM_PRESETS, "presets", "software-dev"),
+      ];
+      const unsupported = await cli(base, { input: "说明" });
+      assert.equal(unsupported.exit, 5);
+      assert.equal(unsupported.error.code, "SOURCE_UNAVAILABLE");
+      assert.deepEqual(unsupported.requests, []);
+      assert.equal(staging, 0);
+      const imported = await cli(base, {
+        bridge: true,
+        input: "说明 `literal` $env\r\n  ",
+      });
+      assert.equal(imported.exit, 0, JSON.stringify(imported));
+      assert.deepEqual(imported.data.summary, {
+        role: 6,
+        checker: 0,
+        template: 7,
+        wiki: 0,
+      });
+      assert.deepEqual(
+        imported.requests.map(({ method }) => method),
+        ["squad.create", "batch"],
+      );
+      assert.equal(staging, 13);
+      const squadId = imported.squadId;
+      const scope = [squadId];
+      const team = ["--squad", squadId];
+      const squad = await cli(["squad", "get", ...team], { scope });
+      assert.equal(squad.exit, 0, JSON.stringify(squad));
+      assert.equal(squad.data.description, "说明 `literal` $env\r\n  ");
+      const announcement = await cli(
+        [
+          "bulletin",
+          "post",
+          ...team,
+          "--generation",
+          imported.data.result.generation,
+          "--body",
+          "-",
+        ],
+        { scope, shell: true },
+      );
+      assert.equal(announcement.exit, 0, JSON.stringify(announcement));
+      const announcements = await cli(["bulletin", "list", ...team], { scope });
+      assert.equal(
+        announcements.data.pages[0].value.items[0].text,
+        `中文 \`literal\` $value  ${windows ? "\r\n" : "\n"}`,
+      );
+      const idle = await cli(
+        [
+          "wait",
+          ...team,
+          "--scope",
+          "all",
+          "--condition",
+          "squad-idle",
+          "--timeout-ms",
+          "0",
+        ],
+        { scope },
+      );
+      assert.equal(idle.exit, 0, JSON.stringify(idle));
+      assert.equal(idle.data.matched[0].condition, "squad-idle");
+      const wait = [
+        "wait",
+        ...team,
+        "--scope",
+        "all",
+        "--condition",
+        "andon",
+        "--timeout-ms",
+      ];
+      const timedOut = await cli([...wait, "500"], {
+        scope,
+        waitCheck: "timeout",
+      });
+      assert.equal(timedOut.exit, 0, JSON.stringify(timedOut));
+      assert.deepEqual(timedOut.data, { outcome: "timeout", matched: [] });
+      assert.deepEqual(timedOut.requests, []);
+      const cancelled = await cli([...wait, "60000"], {
+        scope,
+        waitCheck: "cancel",
+      });
+      assert.equal(cancelled.exit, 130, JSON.stringify(cancelled));
+      assert.equal(cancelled.data, null);
+      assert.match(cancelled.diagnostic, /本地操作已取消/);
+      assert.deepEqual(cancelled.requests, []);
+      const task = await cli(
+        [
+          "task",
+          "create",
+          ...team,
+          "--generation",
+          imported.data.result.generation,
+          "--task",
+          "terminal",
+          "--title",
+          "observed lifecycle",
+          "--description",
+          "-",
+          "--workspace",
+          "",
+          "--priority",
+          "normal",
+        ],
+        { scope, input: "backlog" },
+      );
+      assert.equal(task.exit, 0, JSON.stringify(task));
+      const resolution = join(home, "resolution.json");
+      await writeFile(resolution, '{"kind":"obsolete"}');
+      const closed = await cli(
+        [
+          "task",
+          "close",
+          ...team,
+          "--generation",
+          imported.data.result.generation,
+          "--task",
+          "terminal",
+          "--resolution",
+          resolution,
+          "--reason",
+          "-",
+        ],
+        { scope, input: "No delivery required." },
+      );
+      assert.equal(closed.exit, 0, JSON.stringify(closed));
+      const terminal = await cli(
+        [
+          "wait",
+          ...team,
+          "--condition",
+          "task-terminal",
+          "--scope",
+          "all",
+          "--timeout-ms",
+          "0",
+        ],
+        { scope },
+      );
+      assert.equal(terminal.exit, 0, JSON.stringify(terminal));
+      assert.equal(terminal.data.matched[0].fact.id, "terminal");
+      const roles = await cli(["role", "list", ...team, "--limit", "2"], {
+        scope,
+      });
+      assert.equal(roles.exit, 0, JSON.stringify(roles));
+      assert.equal(roles.data.pages.length, 3);
+      const role = roles.data.pages[0].value.items[0];
+      const out = join(home, "exported");
+      const exported = await cli(
+        ["preset", "export", ...team, "--role", role.id, "--out", out],
+        { scope },
+      );
+      assert.equal(exported.exit, 0, JSON.stringify(exported));
+      assert.equal(exported.data.summary.role, 1);
+      const manifest = JSON.parse(
+        await readFile(join(out, "manifest.json"), "utf8"),
+      );
+      assert.equal(manifest.entries[0].id, role.id);
+      assert.equal(
+        (await readFile(join(out, "entries", "0", "prompt.md"))).length,
+        manifest.entries[0].files[0].size,
+      );
+      const duplicate = await cli(
+        ["preset", "export", ...team, "--role", role.id, "--out", out],
+        { scope },
+      );
+      assert.equal(duplicate.error.code, "PRESET_OUTPUT_EXISTS");
+      const encodedWiki = Buffer.from("中文\r\n`literal` $foo  \n");
+      const written = await cli(
+        [
+          "wiki",
+          "put",
+          ...team,
+          "--generation",
+          imported.data.result.generation,
+          "--path",
+          "测试.md",
+          "--create-only",
+          "--body",
+          "-",
+        ],
+        { scope, bridge: true, input: encodedWiki },
+      );
+      assert.equal(written.exit, 0, JSON.stringify(written));
+      const fetched = await cli(
+        [
+          "wiki",
+          "get",
+          ...team,
+          "--path",
+          "测试.md",
+          "--offset",
+          "1",
+          "--length",
+          "4",
+        ],
+        { scope },
+      );
+      assert.equal(fetched.exit, 0, JSON.stringify(fetched));
+      assert.deepEqual(
+        Buffer.from(fetched.data.content, "base64"),
+        encodedWiki.subarray(1, 5),
+      );
+      const small = join(home, "small");
+      const wabt = await wabtFactory();
+      const [wasm, checkerJson] = checkerFiles(wabt, "quality", "pass");
+      const checker = JSON.parse(checkerJson[1]);
+      const attachedBytes = Buffer.from("fixed attachment\n");
+      const entries = [
+        {
+          key: "role:author",
+          kind: "role",
+          id: "author",
+          title: "Author",
+          description: "",
+          promptPath: "prompt.md",
+          skills: [],
+          files: [{ path: "prompt.md", size: 2 }],
+        },
+        checker,
+        {
+          key: "template:workflow",
+          kind: "template",
+          id: "workflow",
+          title: "Workflow",
+          files: [{ path: "attachment.md", size: attachedBytes.length }],
+          stages: [
+            {
+              stageId: "qa",
+              proposer: "role:author",
+              contract: { text: "", attachments: ["attachment.md"] },
+              gates: [
+                { kind: "check", checker: "checker:quality", params: {} },
+              ],
+            },
+          ],
+        },
+        {
+          key: "wiki:readme.md",
+          kind: "wiki",
+          path: "readme.md",
+          document: "document",
+          files: [{ path: "document", size: 2 }],
+        },
+      ];
+      const assets = [
+        ["prompt.md", "go"],
+        wasm,
+        ["attachment.md", attachedBytes],
+        ["document", "ok"],
+      ];
+      for (const [index, [path, bytes]] of assets.entries()) {
+        const directory = join(small, "entries", String(index));
+        await mkdir(directory, { recursive: true });
+        await writeFile(join(directory, path), bytes);
+      }
+      await writeFile(
+        join(small, "manifest.json"),
+        JSON.stringify({ format: 1, entries }),
+      );
+      const importExisting = [
+        "preset",
+        "import",
+        ...team,
+        "--generation",
+        written.data.generation,
+        "--from",
+        small,
+      ];
+      const beforeInvalid = staging;
+      const unwanted = join(small, "entries", "0", "undeclared");
+      await writeFile(unwanted, "not part of the asset");
+      const invalid = await cli(importExisting, { scope, bridge: true });
+      assert.equal(invalid.exit, 2, JSON.stringify(invalid));
+      assert.deepEqual(invalid.requests, []);
+      assert.equal(staging, beforeInvalid);
+      await rm(unwanted);
+      await symlink(
+        join(small, "entries", "0"),
+        unwanted,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+      const linked = await cli(importExisting, { scope, bridge: true });
+      assert.equal(linked.exit, 2, JSON.stringify(linked));
+      assert.deepEqual(linked.requests, []);
+      assert.equal(staging, beforeInvalid);
+      await rm(unwanted);
+      const smallImported = await cli(importExisting, { scope, bridge: true });
+      assert.equal(smallImported.exit, 0, JSON.stringify(smallImported));
+      assert.deepEqual(
+        smallImported.requests.map(({ method }) => method),
+        ["batch"],
+      );
+      assert.deepEqual(smallImported.data.summary, {
+        role: 1,
+        checker: 1,
+        template: 1,
+        wiki: 1,
+      });
+      const conflict = await cli(importExisting, { scope, bridge: true });
+      assert.equal(conflict.exit, 3, JSON.stringify(conflict));
+      assert.equal(conflict.requests.length, 1);
+      const templates = await cli(["template", "list", ...team], { scope });
+      const templateRef = templates.data.pages[0].value.items.find(
+        ({ id }) => id === "workflow",
+      ).ref;
+      const checkers = await cli(["checker", "list", ...team], { scope });
+      const oldRef = checkers.data.pages[0].value.items[0].ref;
+      const v2 = await sourceTree(
+        privateContent,
+        "/test-checker-v2",
+        checkerFiles(wabt, "quality", "fail"),
+      );
+      checkerUpdate = { cid: v2.cid, principal: randomUUID() };
+      const sourceFile = join(home, "checker-v2.json");
+      await writeFile(sourceFile, JSON.stringify(v2));
+      const updated = await cli(
+        [
+          "checker",
+          "put",
+          ...team,
+          "--id",
+          "quality",
+          "--generation",
+          written.data.generation,
+          "--expected-ref",
+          oldRef,
+          "--source",
+          sourceFile,
+        ],
+        { scope, principal: checkerUpdate.principal },
+      );
+      assert.equal(updated.exit, 0, JSON.stringify(updated));
+      assert.notEqual(updated.data.value, oldRef);
+      const latestChecker = await cli(
+        ["checker", "get", ...team, "--ref", oldRef],
+        { scope },
+      );
+      assert.equal(latestChecker.error.code, "NOT_FOUND");
+      authorizedSnapshot = {
+        squadId,
+        bundleCid: updated.data.bundleCid,
+        templateRef,
+      };
+      const frozenOut = join(home, "frozen");
+      const denied = await cli(
+        [
+          "preset",
+          "export",
+          ...team,
+          "--template",
+          "workflow",
+          "--out",
+          frozenOut,
+        ],
+        { scope },
+      );
+      assert.equal(denied.exit, 5, JSON.stringify(denied));
+      await assert.rejects(access(frozenOut), { code: "ENOENT" });
+      const frozen = await cli(
+        [
+          "preset",
+          "export",
+          ...team,
+          "--template",
+          "workflow",
+          "--wiki",
+          "readme.md",
+          "--out",
+          frozenOut,
+        ],
+        { scope, bridge: true },
+      );
+      assert.equal(frozen.exit, 0, JSON.stringify(frozen));
+      assert.equal(frozen.data.bundleCid, updated.data.bundleCid);
+      const frozenEntries = JSON.parse(
+        await readFile(join(frozenOut, "manifest.json"), "utf8"),
+      ).entries;
+      const index = frozenEntries.findIndex(({ kind }) => kind === "checker");
+      assert.deepEqual(
+        await readFile(join(frozenOut, "entries", String(index), "check.wasm")),
+        wasm[1],
+      );
+      const templateIndex = frozenEntries.findIndex(
+        ({ kind }) => kind === "template",
+      );
+      assert.deepEqual(
+        await readFile(
+          join(frozenOut, "entries", String(templateIndex), "attachment.md"),
+        ),
+        attachedBytes,
+      );
+      const reimported = await cli(
+        [
+          "preset",
+          "import",
+          "--squad",
+          "new",
+          "--name",
+          "roundtrip",
+          "--description",
+          "-",
+          "--from",
+          frozenOut,
+        ],
+        { bridge: true },
+      );
+      assert.equal(reimported.exit, 0, JSON.stringify(reimported));
+      assert.deepEqual(reimported.data.summary, smallImported.data.summary);
+      const roundTripScope = [reimported.data.squadId];
+      const roundTripTeam = ["--squad", reimported.data.squadId];
+      const roundTripTemplate = await cli(
+        ["template", "list", ...roundTripTeam],
+        { scope: roundTripScope },
+      );
+      const roundTripRef = roundTripTemplate.data.pages[0].value.items.find(
+        ({ id }) => id === "workflow",
+      ).ref;
+      authorizedSnapshot = {
+        squadId: reimported.data.squadId,
+        bundleCid: reimported.data.result.bundleCid,
+        templateRef: roundTripRef,
+      };
+      const roundTripOut = join(home, "roundtrip-export");
+      const roundTripExport = await cli(
+        [
+          "preset",
+          "export",
+          ...roundTripTeam,
+          "--template",
+          "workflow",
+          "--wiki",
+          "readme.md",
+          "--out",
+          roundTripOut,
+        ],
+        { scope: roundTripScope, bridge: true },
+      );
+      assert.equal(roundTripExport.exit, 0, JSON.stringify(roundTripExport));
+      const roundTripEntries = JSON.parse(
+        await readFile(join(roundTripOut, "manifest.json"), "utf8"),
+      ).entries;
+      for (const [kind, path, bytes] of [
+        ["checker", "check.wasm", wasm[1]],
+        ["template", "attachment.md", attachedBytes],
+      ]) {
+        const index = roundTripEntries.findIndex(
+          (entry) => entry.kind === kind,
+        );
+        assert.deepEqual(
+          await readFile(join(roundTripOut, "entries", String(index), path)),
+          bytes,
+        );
+      }
+      const historical = (args, cid, scope) =>
+        [[], ["--path", "check.wasm"]].map((path) =>
+          cli(
+            [
+              "checker",
+              "get",
+              ...args,
+              "--ref",
+              oldRef,
+              "--bundle-cid",
+              cid,
+              ...path,
+            ],
+            { scope },
+          ),
+        );
+      const [oldInfo, oldFile] = await Promise.all(
+        historical(team, updated.data.bundleCid, scope),
+      );
+      assert.equal(oldInfo.exit, 0, JSON.stringify(oldInfo));
+      assert.equal(oldInfo.data.value.id, "quality");
+      assert.equal(oldFile.exit, 0, JSON.stringify(oldFile));
+      assert.deepEqual(Buffer.from(oldFile.data.content, "base64"), wasm[1]);
+      const withoutReference = await cli(
+        [
+          "template",
+          "remove",
+          ...team,
+          "--id",
+          "workflow",
+          "--expected-ref",
+          templateRef,
+          "--generation",
+          updated.data.generation,
+        ],
+        { scope },
+      );
+      assert.equal(withoutReference.exit, 0, JSON.stringify(withoutReference));
+      for (const reply of await Promise.all([
+        ...historical(team, withoutReference.data.bundleCid, scope),
+        ...historical(team, imported.data.result.bundleCid, scope),
+        ...historical(
+          roundTripTeam,
+          reimported.data.result.bundleCid,
+          roundTripScope,
+        ),
+      ])) {
+        assert.equal(reply.exit, 3, JSON.stringify(reply));
+        assert.equal(reply.error.code, "NOT_FOUND");
+        assert.equal(reply.data, null);
+        assert.deepEqual(reply.requests, []);
+      }
+      for (const kind of ["reject", "batch-ack", "create-ack"]) {
+        for (const machine of [true, false]) {
+          const beforeStaging = staging;
+          const beforeRelease = released;
+          const fault = {
+            kind,
+            principal: randomUUID(),
+            publications: 0,
+            batchIds: new Set(),
+          };
+          presetFault = fault;
+          const result = await cli(
+            [
+              "preset",
+              "import",
+              "--squad",
+              "new",
+              "--name",
+              `${kind}-${machine}`,
+              "--description",
+              "-",
+              "--from",
+              small,
+            ],
+            {
+              bridge: true,
+              principal: fault.principal,
+              machine,
+              input: "PRIVATE_PRESET_FIXTURE",
+              expectedRpcCount: kind === "create-ack" ? 1 : 2,
+            },
+          );
+          presetFault = undefined;
+          assert.equal(
+            result.exit,
+            kind === "reject" ? 5 : 4,
+            JSON.stringify(result),
+          );
+          const expectedCode =
+            kind === "reject" ? "FORBIDDEN" : "COMMIT_UNKNOWN";
+          assert.match(result.diagnostic, new RegExp(expectedCode));
+          assert.match(
+            result.diagnostic,
+            new RegExp(
+              `提交状态：${kind === "reject" ? "rejected" : "unknown"}`,
+            ),
+          );
+          assert.ok(!JSON.stringify(result).includes("PRIVATE_PRESET_FIXTURE"));
+          assert.ok(!result.diagnostic.includes(small));
+          assert.equal(fault.publications, kind === "reject" ? 0 : 1);
+          assert.equal(staging - beforeStaging, 4);
+          assert.equal(released - beforeRelease, kind === "reject" ? 4 : 0);
+          if (!machine) {
+            assert.equal(result.text, "");
+            if (kind === "create-ack") {
+              assert.match(result.diagnostic, /方法：squad.create/);
+              assert.match(result.diagnostic, /请求 ID：[0-9a-f-]{36}/);
+              assert.match(result.diagnostic, /小队 ID 未知/);
+              assert.equal(fault.batchIds.size, 0);
+            } else {
+              assert.equal(fault.batchIds.size, 1);
+              assert.match(
+                result.diagnostic,
+                new RegExp(`请求 ID：${[...fault.batchIds][0]}`),
+              );
+              assert.match(result.diagnostic, /建队请求 ID：[0-9a-f-]{36}/);
+              assert.match(result.diagnostic, /方法：batch/);
+              assert.match(
+                result.diagnostic,
+                new RegExp(`小队：${fault.squadId}`),
+              );
+              assert.match(
+                result.diagnostic,
+                kind === "reject" ? /已保留新建空队/ : /不要以新请求重放/,
+              );
+            }
+            continue;
+          }
+          assert.deepEqual(
+            result.requests.map(({ method }) => method),
+            kind === "create-ack"
+              ? ["squad.create"]
+              : ["squad.create", "batch"],
+          );
+          assert.equal(result.error.id, result.requests.at(-1).id);
+          assert.equal(
+            result.error.code,
+            kind === "reject" ? "FORBIDDEN" : "COMMIT_UNKNOWN",
+          );
+          assert.equal(
+            result.error.commit,
+            kind === "reject" ? "rejected" : "unknown",
+          );
+          if (kind === "create-ack") {
+            assert.equal(result.squadId, null);
+            assert.equal(result.error.preset?.squadId ?? null, null);
+            assert.equal(fault.batchIds.size, 0);
+            continue;
+          }
+          assert.deepEqual([...fault.batchIds], [result.error.id]);
+          assert.equal(result.error.preset.squadId, fault.squadId);
+          assert.equal(result.squadId, fault.squadId);
+          assert.equal(
+            result.error.preset.retainedEmptySquad,
+            kind === "reject" ? true : null,
+          );
+          if (kind === "reject") {
+            const retained = await cli(
+              ["role", "list", "--squad", fault.squadId],
+              {
+                scope: [fault.squadId],
+              },
+            );
+            assert.equal(retained.exit, 0, JSON.stringify(retained));
+            assert.deepEqual(retained.data.pages[0].value.items, []);
+          }
+        }
+      }
+      assert.deepEqual(issues, []);
+    } finally {
+      await daemon.stop();
+    }
+  });
+});
 
 test("application reconciles a lost publication ACK after restart and rejects a real Host CAS conflict", async (t) => {
   for (const fault of ["ack", "cas"]) {

@@ -52,6 +52,8 @@ export type ImportOptions = {
   preset: Preset;
   limits: PresetLimits;
   idMap?: Readonly<Record<string, string>>;
+  /** Upper bound for an adapter that always returns ASCII alphanumeric CID sources. */
+  maxSourceCidLength?: number;
   signal?: AbortSignal;
   prepareSource(
     asset: PreparedAsset,
@@ -103,6 +105,7 @@ export async function importPreset(
     idMap = {},
     limits,
     prepareSource,
+    maxSourceCidLength,
     signal = emptySignal,
   } = options;
   const target = readTarget(options.target);
@@ -123,6 +126,13 @@ export async function importPreset(
       ? { name: target.name, description: target.description }
       : null;
   if (create) preflight("squad.create", create, maxBytes);
+  if (
+    maxSourceCidLength !== undefined &&
+    (!Number.isSafeInteger(maxSourceCidLength) ||
+      maxSourceCidLength < 1 ||
+      maxSourceCidLength > maxBytes)
+  )
+    throw limit("Invalid Preset source CID budget");
   const batch = (route: Route, operations: Batch["operations"]): Batch => ({
     squadId: route.squadId,
     mode: { kind: "write", generation: route.generation },
@@ -132,7 +142,12 @@ export async function importPreset(
     "batch",
     batch(
       validationRoute,
-      rewritten.map((entry) => operation(entry, { kind: "cid", cid: "x" })),
+      rewritten.map((entry) =>
+        operation(entry, {
+          kind: "cid",
+          cid: "x".repeat(maxSourceCidLength ?? 1),
+        }),
+      ),
     ),
     maxBytes,
   );
@@ -175,6 +190,13 @@ export async function importPreset(
         { cause },
       );
     });
+    if (
+      maxSourceCidLength !== undefined &&
+      (source.kind !== "cid" ||
+        source.cid.length > maxSourceCidLength ||
+        !/^[a-zA-Z0-9]+$/.test(source.cid))
+    )
+      throw new ClientError("input", "Prepared source violates its CID budget");
     const checked = checkRequest({
       jsonrpc: "2.0",
       id: placeholderId,

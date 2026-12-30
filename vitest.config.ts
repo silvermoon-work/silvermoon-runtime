@@ -4,10 +4,14 @@ const thresholds = { lines: 90, statements: 90, functions: 90, branches: 85 };
 
 export default defineConfig({
   test: {
-    include: ["packages/runtime-{protocol,client,daemon}/test/**/*.test.ts"],
+    include: [
+      "packages/{runtime-protocol,runtime-client,runtime-daemon,silvermoon-cli}/test/**/*.test.ts",
+    ],
     coverage: {
       provider: "v8",
-      include: ["packages/runtime-{protocol,client,daemon}/src/**/*.ts"],
+      include: [
+        "packages/{runtime-protocol,runtime-client,runtime-daemon,silvermoon-cli}/src/**/*.ts",
+      ],
       exclude: ["**/*.d.ts"],
       reporter: ["text", "json-summary"],
       thresholds: {

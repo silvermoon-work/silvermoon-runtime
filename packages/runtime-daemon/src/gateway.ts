@@ -44,7 +44,7 @@ export type GrantSpec = {
   expiresAt: number;
 } & (
   | { actor: "Worker"; dispatch: Dispatch }
-  | { actor: "Assistant" }
+  | { actor: "Assistant"; allowPresetBootstrap?: true }
   | { actor: "Observer"; taskIds?: Readonly<Record<string, readonly string[]>> }
 );
 
@@ -310,6 +310,10 @@ type GatewayOptions = {
 );
 
 export class Gateway {
+  readonly #presetBootstrap = new WeakMap<
+    Grant,
+    { squadId: string; generation: string; batchId?: string }
+  >();
   readonly #unrecorded = new Map<string, Map<string, string>>();
   readonly #pendingKeys = new Set<string>();
   readonly #writes = new Map<string, { tail: Promise<void>; count: number }>();
@@ -338,9 +342,25 @@ export class Gateway {
   #authorize(call: Call) {
     const { grant, request } = call;
     const { application } = this.options;
+    const bootstrap = this.#presetBootstrap.get(grant);
+    const bootstrapped =
+      request.method === "batch" &&
+      request.params.mode.kind === "write" &&
+      bootstrap?.squadId === request.params.squadId &&
+      bootstrap.generation === request.params.mode.generation &&
+      (bootstrap.batchId === undefined || bootstrap.batchId === request.id) &&
+      request.params.operations.every(
+        (operation) =>
+          (operation.method === "role.put" ||
+            operation.method === "checker.put" ||
+            operation.method === "template.put" ||
+            operation.method === "wiki.put") &&
+          operation.params.expectedRef === null,
+      );
     if (
       !this.allows(grant, request.method) ||
       ("squadId" in request.params &&
+        !bootstrapped &&
         !grant.squadIds.includes(request.params.squadId))
     )
       throw new BusinessError("FORBIDDEN");
@@ -365,6 +385,7 @@ export class Gateway {
         if (!this.allows(grant, method)) return false;
         if (
           "squadId" in params &&
+          !bootstrapped &&
           (typeof params["squadId"] !== "string" ||
             !grant.squadIds.includes(params["squadId"]))
         )
@@ -408,6 +429,7 @@ export class Gateway {
         location ? Number(location[1]) : undefined,
       );
     }
+    if (bootstrapped && bootstrap) bootstrap.batchId ??= request.id;
   }
 
   authorize(request: Request, grant: Grant, signal: AbortSignal) {
@@ -464,7 +486,27 @@ export class Gateway {
       this.#authorize(call);
       if (responseChannel(request) !== "json" || !withinLimits(request))
         return protocolError(-32602, request.id);
-      if (isWrite(request)) return await this.#write(call);
+      if (isWrite(request)) {
+        const response = await this.#write(call);
+        if (
+          request.method === "squad.create" &&
+          grant.actor === "Assistant" &&
+          grant.allowPresetBootstrap &&
+          !this.#presetBootstrap.has(grant) &&
+          this.options.grants.valid(grant) &&
+          "result" in response
+        ) {
+          const created = actions["squad.create"].success.safeParse(
+            response.result,
+          );
+          if (created.success)
+            this.#presetBootstrap.set(grant, {
+              squadId: created.data.value.id,
+              generation: created.data.generation,
+            });
+        }
+        return response;
+      }
       const read =
         this.options.publication?.read &&
         (request.method === "squad.get" || request.method === "policy.get")
