@@ -7,7 +7,6 @@ import { coreBundle, emptyDirectory, fileCids, treeCids } from "./samples.mjs";
 const absent = { kind: "absent" };
 const reset = Symbol("reset cursor epoch");
 const rawCodec = [0x55];
-const dagPbCodec = [0x70];
 const dagJsonCodec = [0xa9, 0x02];
 const expect = (cid) => (cid === null ? absent : { kind: "equal", cid });
 const bind = (path, cid, old) => ({
