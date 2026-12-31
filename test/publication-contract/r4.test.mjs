@@ -6,6 +6,7 @@ import { caseKeys, trackCases } from "./r4-cases.mjs";
 const isCheckerResult = (key) => key.startsWith("H32/");
 const isDelivery = (key) =>
   ["H14", "H29", "H30", "H31"].includes(key.split("/")[0]);
+const isWorkerProtocol = (key) => /^H(?:1[7-9]|2[0-7])\//.test(key);
 
 test("R4: scenario ledger rejects missing, extra, repeated and unexecuted keys", () => {
   const registerOnly = { test() {} };
@@ -127,6 +128,9 @@ async function business(run) {
   await run("H43", "", "observed divergence stays fenced", () =>
     recoverOriginalDelta(true),
   );
+}
+
+async function worker(run) {
   const { workerPreflight } = await import("./r4-runner.mjs");
   for (const [id, mode] of [
     ["H17", "unbound"],
@@ -185,9 +189,11 @@ test("R4: publication contracts", async (t) => {
     for (const [name, select, execute] of [
       [
         "publication business",
-        (key) => !isCheckerResult(key) && !isDelivery(key),
+        (key) =>
+          !isCheckerResult(key) && !isDelivery(key) && !isWorkerProtocol(key),
         business,
       ],
+      ["Worker preflight and protocol", isWorkerProtocol, worker],
       ["Runner delivery", isDelivery, delivery],
       ["Checker verdict and recovery", isCheckerResult, checker],
     ])
