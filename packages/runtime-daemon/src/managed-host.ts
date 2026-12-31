@@ -36,7 +36,10 @@ export type LocalContentPort = Pick<
   "downloadCar" | "downloadFile" | "uploadCar" | "uploadFile"
 > & {
   content: Pick<RootClient["content"], "inspect" | "list" | "probe">;
-  createTemporaryRoot(input: { cid: string; ttlMs: number }): Promise<Draft>;
+  createTemporaryRoot(input: {
+    cid: string | null;
+    ttlMs: number;
+  }): Promise<Draft>;
 };
 type Endpoint = { endpoint: string; stateDir: string; stateHash: string };
 type Status = Endpoint & {

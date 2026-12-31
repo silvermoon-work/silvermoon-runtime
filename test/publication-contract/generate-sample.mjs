@@ -2,7 +2,6 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { realFactory } from "./real.mjs";
 
 const corePath = process.env.SM_CORE;
@@ -17,8 +16,15 @@ assert.equal(abiVersion, "0.2.0");
 const fixture = await (await realFactory())();
 try {
   const { root } = fixture;
-  const { cid } = await root.uploadCar(emptyDirectoryCar());
-  const draft = await root.createTemporaryRoot({ cid, ttlMs: 300_000 });
+  const draft = await root.createTemporaryRoot({ cid: null, ttlMs: 300_000 });
+  const { headCid: cid } = await draft.client.content.snapshot();
+  const empty = await draft.client.downloadCar({
+    target: { root: cid, path: "/" },
+  });
+  const emptyDirectory = {
+    root: cid,
+    carHex: Buffer.concat(await empty.stream.toArray()).toString("hex"),
+  };
   const generation = "019cf522-b000-7000-8000-000000000001";
   const manifest = await draft.client.uploadFile(
     Buffer.from(
@@ -75,6 +81,7 @@ try {
         root: headCid,
         carHex: Buffer.concat(await car.stream.toArray()).toString("hex"),
         tree,
+        emptyDirectory,
       },
       null,
       2,

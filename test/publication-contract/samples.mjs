@@ -63,3 +63,9 @@ export const editedHeads = [
 export const treeCids = new Map(
   trees.map((tree, i) => [JSON.stringify(tree), editedHeads[i]]),
 );
+// Exported by generate-sample.mjs from a null root on pinned IPAB a80ebf70.
+export const emptyDirectory = {
+  root: "bafybeiczsscdsbs7ffqz55asqdf3smv6klcw3gofszvwlyarci47bgf354",
+  carHex:
+    "3aa265726f6f747381d82a5825000170122059948439065f29619ef41280cbb932be52c56d99c5966b65e0111239f098bbef6776657273696f6e01280170122059948439065f29619ef41280cbb932be52c56d99c5966b65e0111239f098bbef0a020801",
+};

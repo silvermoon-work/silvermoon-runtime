@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
-import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { openPublication } from "../../packages/runtime-daemon/dist/publication.js";
 import { coreBundle, editedHeads, fileCids } from "./samples.mjs";
 
@@ -17,7 +16,10 @@ const inspect = (root, path, cid) =>
   root.content.inspect({ target: target(path, cid) });
 const commit = (root, changes, expectedHead = null) =>
   root.content.commit({ changes, expectedHead });
-const seed = async (root) => (await root.uploadCar(emptyDirectoryCar())).cid;
+const emptyDraft = (root) =>
+  root.createTemporaryRoot({ cid: null, ttlMs: 300_000 });
+const emptyCid = async (root) =>
+  (await (await emptyDraft(root)).client.content.snapshot()).headCid;
 const upload = async (root, text) =>
   (await root.uploadFile(Buffer.from(text))).cid;
 const missing = `bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`;
@@ -52,11 +54,7 @@ async function immutableNodeVector({ root }, record) {
     bytes((await client.downloadFile({ target: target(path, cid) })).stream);
 
   for (const { step, text, fileFirst } of cases) {
-    const base = await seed(root);
-    const builder = await root.createTemporaryRoot({
-      cid: base,
-      ttlMs: 300_000,
-    });
+    const builder = await emptyDraft(root);
     const leaf = await upload(builder.client, text);
     assert.equal(leaf, fileCids.get(text));
     const payload = JSON.stringify([["z", leaf]]);
@@ -122,7 +120,7 @@ async function immutableNodeVector({ root }, record) {
 
 async function rootVector(f, record) {
   const { root, clock } = f;
-  const directory = await seed(root);
+  const directory = await emptyCid(root);
   assertCid(directory);
   const data = Buffer.from("contract-file");
   const uploaded = await root.uploadFile(data);
@@ -358,7 +356,7 @@ async function rootVector(f, record) {
 
 async function hostVector(f, record) {
   const { root, host } = f;
-  const candidate = await seed(root);
+  const candidate = await emptyCid(root);
   const other = await upload(root, "other");
   const fence = await host.token("publish-fence");
   const next = await host.token("cancel-fence");
@@ -396,12 +394,43 @@ async function hostVector(f, record) {
     ),
   );
   const pair = { root: candidate, fence };
-  const racers = await Promise.all([
-    host.publish("squad", blank, pair),
-    host.publish("squad", blank, pair),
+  const officialPath = "/homes/contract/squads/squad";
+  const fencePath = "/homes/contract/control/squad/fence";
+  const base = { root: other, fence: await host.token("race-base") };
+  const initialOffset = f.calls("commit");
+  assert.equal(await host.publish("squad", blank, base), true);
+  assert.deepEqual(f.commitsSince(initialOffset), [
+    {
+      expectedHead: protectedHead.headCid,
+      changes: [
+        bind(officialPath, base.root, absent),
+        bind(fencePath, base.fence, absent),
+      ],
+    },
   ]);
-  assert.deepEqual(racers.sort(), [false, true]);
+  const { headCid: raceHead } = await root.content.snapshot();
+  const alternate = {
+    root: await upload(root, "second"),
+    fence: await host.token("race-alternate"),
+  };
+  const raceOffset = f.calls("commit");
+  const racers = await Promise.all([
+    host.publish("squad", base, pair),
+    host.publish("squad", base, alternate),
+  ]);
+  assert.deepEqual(racers, [true, false]);
   const publishedHead = await root.content.snapshot();
+  assert.deepEqual(await host.pair("squad"), pair);
+  assert.deepEqual(
+    f.commitsSince(raceOffset),
+    [pair, alternate].map(({ root, fence }, index) => ({
+      expectedHead: index === 0 ? raceHead : publishedHead.headCid,
+      changes: [
+        bind(officialPath, root, equal(base.root)),
+        bind(fencePath, fence, equal(base.fence)),
+      ],
+    })),
+  );
   assert.equal(await host.publish("squad", { root: null, fence }, pair), false);
   assert.equal(
     await host.publish("squad", { root: candidate, fence: null }, pair),
@@ -422,6 +451,34 @@ async function hostVector(f, record) {
     cursor: winner.cursor,
   });
   assert.deepEqual(await host.pair("squad"), pair);
+  const beforeDrift = await root.content.snapshot();
+  const cancelOffset = f.calls("commit");
+  f.inject("commit", "barrier", {
+    effect: async () => {
+      const drift = await commit(
+        f.peer,
+        [bind(officialPath, other, equal(candidate))],
+        beforeDrift.headCid,
+      );
+      assert.deepEqual(await host.pair("squad"), { root: other, fence });
+      winner = drift;
+    },
+  });
+  const rootRaced = await host.cancel("squad", pair, next);
+  assert.equal(rootRaced, false);
+  assert.deepEqual(f.commitsSince(cancelOffset), [
+    {
+      expectedHead: beforeDrift.headCid,
+      changes: [bind(fencePath, next, equal(fence))],
+    },
+  ]);
+  assert.deepEqual(await host.pair("squad"), { root: other, fence });
+  assert.equal((await root.content.snapshot()).headCid, winner.headCid);
+  await commit(
+    f.peer,
+    [bind(officialPath, candidate, equal(other))],
+    winner.headCid,
+  );
   assert.deepEqual(await host.pins("squad"), pins);
   assert.deepEqual(await host.pair("other"), blank);
   const canceled = await host.cancel("squad", pair, next);
@@ -443,6 +500,7 @@ async function hostVector(f, record) {
     errors,
     racers,
     raced,
+    rootRaced,
     canceled,
     pins,
     pair,
@@ -452,13 +510,24 @@ async function hostVector(f, record) {
 
 async function leaseVector(f, record) {
   const { root, clock } = f;
-  const base = await seed(root);
-  const draft = (ttlMs) => root.createTemporaryRoot({ cid: base, ttlMs });
+  const existing = await upload(root, "other");
+  const { headCid: privateHead } = await commit(root, [
+    bind("/existing", existing, absent),
+  ]);
+  const base = await emptyCid(root);
+  const draft = (ttlMs) => root.createTemporaryRoot({ cid: null, ttlMs });
   const left = await draft(300_000);
   const right = await draft(300_000);
+  assert.notEqual(privateHead, base);
+  await failure(inspect(left.client, "/existing"), "content.notFound");
+  const inherited = await root.createTemporaryRoot({
+    cid: privateHead,
+    ttlMs: 300_000,
+  });
+  assert.equal((await inspect(inherited.client, "/existing")).cid, existing);
+  await inherited.release();
   const invalid = await failure(draft(999), "protocol.invalidRequest");
   // H6's single kernel advances its cursor for draft writes too.
-  const { headCid: privateHead } = await root.content.snapshot();
   const file = await upload(left.client, "draft-only");
   await commit(left.client, [bind("/draft", file)]);
   assert.equal((await inspect(left.client, "/draft")).cid, file);
@@ -500,7 +569,7 @@ async function leaseVector(f, record) {
 }
 
 async function recoveryVector(f, record) {
-  const candidate = await seed(f.root);
+  const candidate = await emptyCid(f.root);
   const other = await upload(f.root, "divergent fence");
   let initialized = false;
   const attempts = new Set();
