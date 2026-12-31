@@ -1,4 +1,3 @@
-import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { BusinessError } from "../../packages/runtime-daemon/dist/rpc.js";
 import { memoryPublisher } from "./memory.mjs";
 
@@ -110,8 +109,10 @@ export function managedMemoryPublisher(root) {
         throw new BusinessError("UNAVAILABLE");
     },
     async draft(base) {
-      const cid = base ?? (await root.uploadCar(emptyDirectoryCar())).cid;
-      const draft = await root.createTemporaryRoot({ cid, ttlMs: 300_000 });
+      const draft = await root.createTemporaryRoot({
+        cid: base ?? null,
+        ttlMs: 300_000,
+      });
       return {
         client: draft.client,
         candidate: async () => (await draft.client.content.snapshot()).headCid,

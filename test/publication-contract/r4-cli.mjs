@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { run } from "../../packages/silvermoon-cli/dist/run.js";
 import { readInput } from "../../packages/silvermoon-cli/dist/inputs.js";
-import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { memoryRoot } from "./memory.mjs";
 import { managedMemoryPublisher } from "./r4-memory.mjs";
 import { openLightRuntime } from "./r4-runtime.mjs";
@@ -142,9 +141,8 @@ export async function presetFault(kind, machine) {
     const grant = issue([], true);
     const source = {
       async upload(kind, files) {
-        const { cid: seed } = await root.uploadCar(emptyDirectoryCar());
         const draft = await root.createTemporaryRoot({
-          cid: seed,
+          cid: null,
           ttlMs: 300_000,
         });
         staged.push(draft);
