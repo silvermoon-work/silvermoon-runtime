@@ -35,7 +35,8 @@ test("R4: scenario ledger rejects missing, extra, repeated and unexecuted keys",
 });
 
 async function business(run) {
-  const { positionalBatch, versionRollback } = await import("./r4-batch.mjs");
+  const { attachmentReplay, positionalBatch, versionRollback } =
+    await import("./r4-batch.mjs");
   await run(
     "H01",
     "",
@@ -84,7 +85,10 @@ async function business(run) {
     "H39",
     "",
     "private rollback and unaffected local policy",
-    versionRollback,
+    async () => {
+      await versionRollback();
+      await attachmentReplay();
+    },
   );
   const { presetFault } = await import("./r4-cli.mjs");
   for (const kind of ["reject", "batch-ack", "create-ack"])

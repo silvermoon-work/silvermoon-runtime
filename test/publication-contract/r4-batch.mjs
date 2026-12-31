@@ -6,6 +6,7 @@ import { checkRequest } from "@silvermoon-ai/runtime-protocol";
 import { uuidV7 } from "../../packages/runtime-daemon/dist/gateway.js";
 import { sendEvents } from "../../packages/runtime-daemon/dist/streams.js";
 import { memoryRoot } from "./memory.mjs";
+import { TaskCore } from "./r4-access.mjs";
 import { managedMemoryPublisher } from "./r4-memory.mjs";
 import { FixtureCore, lightCase, openLightRuntime } from "./r4-runtime.mjs";
 
@@ -195,6 +196,119 @@ export async function versionRollback() {
         version: 1,
         ...policy,
       });
+    },
+  );
+}
+
+export async function attachmentReplay() {
+  let fixtureCid;
+  let attachmentBuilds = 0;
+  class AttachmentCore extends TaskCore {
+    async batch(input) {
+      if (
+        input.operations.some(
+          (item) => item.action?.type === "task.stage.setContract",
+        )
+      )
+        attachmentBuilds++;
+      return super.batch(input);
+    }
+  }
+  await lightCase(
+    {
+      config: {
+        core: { abiVersion: "0.2.0", SilvermoonCore: AttachmentCore },
+        authorizeSource: (_call, source, fixed) =>
+          source.kind === "ipab" &&
+          source.path === "/fixture" &&
+          (!fixed || fixed.cid === fixtureCid),
+      },
+    },
+    async ({ call, clock, create, host, issue, root }) => {
+      const { squadId, generation } = await create("attachment");
+      const grant = issue(
+        [squadId],
+        ["task.create", "task.stage.setContract", "wiki.put"],
+      );
+      const send = (method, params, id) =>
+        call(grant, method, { squadId, generation, ...params }, id);
+      const taskId = "fixture-task";
+      const stageId = "impl";
+      const created = await send("task.create", {
+        identity: { kind: "specified", taskId },
+        title: "Attachment fixture",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: "dev",
+              contract: { text: "", attachments: [] },
+              gates: [],
+            },
+          ],
+        },
+        activate: false,
+      });
+      assert.ok(created.result, JSON.stringify(created));
+      const source = { kind: "ipab", path: "/fixture" };
+      ({ cid: fixtureCid } = await root.uploadFile(
+        Buffer.from("fixture input"),
+      ));
+      await root.content.commit({
+        expectedHead: null,
+        changes: [
+          {
+            path: source.path,
+            kind: "bind",
+            cid: fixtureCid,
+            expect: { kind: "absent" },
+          },
+        ],
+      });
+      const id = uuidV7(clock.now());
+      const setContract = () =>
+        send(
+          "task.stage.setContract",
+          {
+            taskId,
+            stageId,
+            contract: { text: "", attachments: [source] },
+          },
+          id,
+        );
+      const original = await setContract();
+      assert.deepEqual(
+        original.result,
+        {
+          generation,
+          rev: created.result.rev + 1,
+        },
+        JSON.stringify(original),
+      );
+      const wiki = await send("wiki.put", {
+        path: "fixture",
+        expectedRef: null,
+        source,
+      });
+      assert.ok(wiki.result, JSON.stringify(wiki));
+      await root.content.commit({
+        expectedHead: null,
+        changes: [
+          {
+            path: source.path,
+            kind: "remove",
+            expect: { kind: "equal", cid: fixtureCid },
+          },
+        ],
+      });
+      const beforeReplay = await host.pair(squadId);
+      assert.deepEqual(await setContract(), original);
+      assert.equal(attachmentBuilds, 1);
+      assert.deepEqual(await host.pair(squadId), beforeReplay);
     },
   );
 }

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { join, sep } from "node:path";
 import { uuidV7 } from "../../packages/runtime-daemon/dist/gateway.js";
+import { TaskCore } from "./r4-access.mjs";
 import { lightCase } from "./r4-runtime.mjs";
 
 const fields = [
@@ -24,6 +26,8 @@ export async function wikiTags() {
     "tag.unset",
     "tag.get",
     "tag.update",
+    "task.create",
+    "task.setWorkspace",
   ];
   let allowedCid;
   let allowed = true;
@@ -36,6 +40,7 @@ export async function wikiTags() {
   await lightCase(
     {
       config: {
+        core: { abiVersion: "0.2.0", SilvermoonCore: TaskCore },
         authorizeSource(_call, source, fixed) {
           if (!fixed) authorizations++;
           return (
@@ -96,7 +101,7 @@ export async function wikiTags() {
         };
       },
     },
-    async ({ root, host, clock, create, issue, call }) => {
+    async ({ root, host, home, clock, create, issue, call }) => {
       const body = await root.uploadFile(Buffer.from("document"));
       allowedCid = body.cid;
       const sourcePath = "/fixture-readable";
@@ -352,6 +357,33 @@ export async function wikiTags() {
         (await read("tag.unset", unset)).bundleCid,
         cleared.bundleCid,
       );
+
+      const taskId = "workspace-fixture";
+      const caller = join(home, "caller");
+      const workspace = [caller, "missing", "..", "new-workspace"].join(sep);
+      const outside = join(caller, "new-workspace");
+      const readWorkspace = async () => {
+        const { root } = await host.pair(squadId);
+        const core = new TaskCore({ root: host.reader(root) });
+        return (await core.query({ type: "task.get", taskId })).workspace;
+      };
+      await read("task.create", {
+        generation,
+        identity: { kind: "specified", taskId },
+        title: "Caller workspace",
+        description: "",
+        priority: "normal",
+        workspace,
+        plan: { kind: "none" },
+        activate: false,
+      });
+      assert.equal(await readWorkspace(), workspace);
+      await read("task.setWorkspace", {
+        generation,
+        taskId,
+        workspace: outside,
+      });
+      assert.equal(await readWorkspace(), outside);
     },
   );
 }

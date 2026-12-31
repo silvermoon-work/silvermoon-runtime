@@ -83,6 +83,13 @@ export class TaskCore extends FixtureCore {
             contractDigest: item.action.contractDigest,
           });
           break;
+        case "task.stage.setContract": {
+          const stage = tasks[taskId].stages.find(({ id }) => id === stageId);
+          assert.ok(stage);
+          stage.contractPath = item.action.contractPath;
+          stage.contractDigest = item.action.contractDigest;
+          break;
+        }
         case "task.stage.gate.add":
           tasks[taskId].stages
             .find(({ id }) => id === stageId)
