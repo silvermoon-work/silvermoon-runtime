@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test as register } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import wabtFactory from "wabt";
@@ -96,7 +96,7 @@ const factories = {
       active = binding;
     });
     const rootId = () =>
-      fixture?.host?.getStore().homes.get("runtime", homeId)?.rootId;
+      fixture?.host?.getStore().homes.get("runtime", fixture.homeId)?.rootId;
     const head = async () => {
       const id = rootId();
       return id
@@ -173,6 +173,9 @@ const factories = {
 };
 const all = { limit: 20, cursor: null };
 const latest = { kind: "latest" };
+const test = (...args) => {
+  if (import.meta.main) register(...args);
+};
 
 function checkerFiles(
   wabt,
@@ -316,7 +319,10 @@ async function roleSource(host, roleId, title = roleId, skill = null) {
 
 async function fixedCore(host, squadId) {
   const { cid } = await host.content.inspect({
-    target: { root: null, path: `/homes/${homeId}/squads/${squadId}` },
+    target: {
+      root: null,
+      path: `/homes/${fixtures.getStore().homeId}/squads/${squadId}`,
+    },
   });
   return {
     cid,
@@ -384,7 +390,7 @@ async function checkRestrictedChecker() {
   });
 }
 
-async function fixture(fn) {
+async function fixture(fn, shared) {
   const root = await mkdtemp(join(tmpdir(), "sm-host-"));
   const home = join(root, "home");
   let failure;
@@ -392,13 +398,17 @@ async function fixture(fn) {
     await ensureSecureDirectory(home);
     await ensureSecureDirectory(join(home, "run"));
     const physical = await realpath(home);
-    const stateDir = join(await realpath(root), "host");
-    await ensureSecureDirectory(stateDir);
-    const state = { stateDir, host: undefined };
+    const stateDir = shared?.stateDir ?? join(await realpath(root), "host");
+    if (!shared) await ensureSecureDirectory(stateDir);
+    const state = {
+      stateDir,
+      host: shared?.host,
+      homeId: shared ? randomUUID() : homeId,
+    };
     try {
-      await fixtures.run(state, () => fn(physical, stateDir));
+      await fixtures.run(state, () => fn(physical, stateDir, state.homeId));
     } finally {
-      await state.host?.stop();
+      if (!shared) await state.host?.stop();
     }
   } catch (error) {
     failure = error;
@@ -462,7 +472,7 @@ async function observeCallerFiles(mock, caller, run) {
   }
 }
 
-function rpc(socketPath, token, method, params, id = uuidV7()) {
+export function rpc(socketPath, token, method, params, id = uuidV7()) {
   return new Promise((resolve, reject) => {
     const req = request(
       {
@@ -551,7 +561,7 @@ async function mcp(base, actor, token) {
   return async (method, params) => (await send(method, params)).json();
 }
 
-function channel(socketPath, token, path, accept, method, params) {
+export function channel(socketPath, token, path, accept, method, params) {
   return new Promise((resolve, reject) => {
     const req = request(
       {
@@ -575,7 +585,7 @@ function channel(socketPath, token, path, accept, method, params) {
   });
 }
 
-async function* versionEvents(response) {
+export async function* versionEvents(response) {
   let pending = "";
   for await (const chunk of response) {
     pending += String(chunk);
@@ -761,8 +771,12 @@ test("application uses real Core for positional batch reads and atomic failures"
       });
       assert.equal((await request("squad.get", {})).result.name, "after");
       assert.ok(
-        (await request("squad.setName", { generation, name: "cursor update" }))
-          .result,
+        (
+          await request("squad.setName", {
+            generation,
+            name: "cursor update",
+          })
+        ).result,
       );
       assert.equal((await list(first.next)).error.data.code, "CURSOR_STALE");
       const snapshot = (await request("runtime.status", { scope: [] })).result
@@ -857,8 +871,12 @@ test("application uses real Core for positional batch reads and atomic failures"
         assert.equal((await updates.next()).value.event, "runtime");
         daemon.grants.revoke(observer.grant.id);
         assert.ok(
-          (await request("squad.setName", { generation, name: "after revoke" }))
-            .result,
+          (
+            await request("squad.setName", {
+              generation,
+              name: "after revoke",
+            })
+          ).result,
         );
         const closed = await updates.next().catch((error) => {
           assert.equal(error.code, "ECONNRESET");
@@ -1476,7 +1494,11 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
         operations: [
           {
             method: "wiki.move",
-            params: { fromPath: "a/b", toPath: "c/d", expectedRef: source.ref },
+            params: {
+              fromPath: "a/b",
+              toPath: "c/d",
+              expectedRef: source.ref,
+            },
           },
           ...tagReads.map((params) => ({ method: "tag.get", params })),
         ],
@@ -1792,7 +1814,11 @@ test("application imports SDK assets and keeps in-use Checker content after remo
       }).token;
       const client = createClient({
         transport: {
-          binding: { home: homeId, principal: "asset-fixture", dispatch: null },
+          binding: {
+            home: homeId,
+            principal: "asset-fixture",
+            dispatch: null,
+          },
           rpc: ({ method, params, id }) =>
             rpc(daemon.addresses.ipc, scoped, method, params, id),
           file: () => {
@@ -1988,7 +2014,10 @@ test("application imports SDK assets and keeps in-use Checker content after remo
         cid: (await host.uploadFile(Buffer.from("attachment"))).cid,
       };
       sources.add(attachment.cid);
-      const contract = { text: "Replaced contract", attachments: [attachment] };
+      const contract = {
+        text: "Replaced contract",
+        attachments: [attachment],
+      };
       const gate = { kind: "check", checkerRef: rebuilt.value, params: {} };
       const rejectedTask = async (id, plan, activate) => {
         await assert.rejects(
@@ -2595,13 +2624,16 @@ for (const boundary of [
   "checker-claim",
   "checker-identity",
 ])
-  test(
+  if (import.meta.main) registerRunnerCrash(boundary);
+
+function registerRunnerCrash(boundary, shared) {
+  register(
     boundary === "runtime-late-proof"
       ? "Runner quarantines a committed execution locally until tree evidence arrives"
       : `Runner recovers an abnormal daemon exit at ${boundary}`,
     { timeout: 120_000 },
     async ({ mock }) => {
-      await fixture(async (home, stateDir) => {
+      await fixture(async (home, stateDir, homeId) => {
         const checking = boundary.startsWith("checker-");
         const cancelling = boundary.startsWith("cancel-");
         const rejection = boundary === "cancel-reject";
@@ -2955,7 +2987,7 @@ for (const boundary of [
 
           worker = fork(
             fileURLToPath(new URL("./runner-crash-child.mjs", import.meta.url)),
-            [home, squadId, boundary, stateDir],
+            [home, squadId, boundary, stateDir, homeId],
             { execArgv: [], stdio: ["ignore", "pipe", "inherit", "ipc"] },
           );
           const exited = once(worker, "exit");
@@ -3240,9 +3272,10 @@ for (const boundary of [
           if (worker) worker.kill("SIGKILL");
           await daemon?.stop();
         }
-      });
+      }, shared?.());
     },
   );
+}
 
 for (const [mode, diagnostic, expectedCalls] of [
   [null, "BINDING_MISSING"],
@@ -3471,7 +3504,9 @@ for (const [mode, diagnostic, expectedCalls] of [
               },
               roleBindings: diagnostic
                 ? {}
-                : { qa: { adapter: "fixture", model: "model-b", options: {} } },
+                : {
+                    qa: { adapter: "fixture", model: "model-b", options: {} },
+                  },
             });
             failSkillRead = mode === "missing-skill";
           }
@@ -3793,7 +3828,10 @@ for (const [mode, diagnostic, expectedCalls] of [
                   stageId: "work",
                   submissionId: stage.currentSubmissionId,
                   gateId: user.gateId,
-                  reviewAs: { kind: "user", confirmation: "confirmed fixture" },
+                  reviewAs: {
+                    kind: "user",
+                    confirmation: "confirmed fixture",
+                  },
                   decision: { kind: "approve", comment: "confirmed" },
                 },
               });
@@ -4298,90 +4336,87 @@ test(
   },
 );
 
-test(
-  "guarded execution persists its native identity before releasing business code",
-  { timeout: 60_000 },
-  async () => {
-    await fixture(async (home) => {
-      const start = (initialize) =>
-        startDaemon({
-          home,
-          publication: {
-            homeId,
-            initialize,
-            host: factories,
-            core: { abiVersion, SilvermoonCore },
-          },
-          recover: async () => {},
-          stopExecutions: async () => {},
-          report,
-        });
-      let daemon = await start(true);
-      try {
-        const issue = (squadIds) =>
-          daemon.grants.issue({
-            actor: "Assistant",
-            principalId: "guarded-launch-fixture",
-            squadIds,
-            methods: [
-              "squad.create",
-              "task.create",
-              "task.setTitle",
-              "execution.get",
-            ],
-            expiresAt: Date.now() + 60_000,
-          }).token;
-        const created = await rpc(
-          daemon.addresses.ipc,
-          issue([]),
-          "squad.create",
-          { name: "Guard", description: "" },
-        );
-        const {
-          generation,
-          value: { id: squadId },
-        } = created.result;
-        let token = issue([squadId]);
-        const taskId = "guarded";
-        const stageId = "work";
-        const task = await rpc(daemon.addresses.ipc, token, "task.create", {
-          squadId,
-          generation,
-          identity: { kind: "specified", taskId },
-          title: "Work",
-          description: "",
-          priority: "normal",
-          workspace: "",
-          plan: {
-            kind: "inline",
-            stages: [
-              {
-                stageId,
-                proposer: "dev",
-                contract: { text: "A contract", attachments: [] },
-                gates: [],
-              },
-            ],
-          },
-          activate: true,
-        });
-        assert.ok(task.result, JSON.stringify(task));
-        const id = uuidV7();
-        const execution = {
-          id,
-          taskId,
-          stageId,
-          generation,
-          kind: "check",
-          status: "starting",
-          startedAt: null,
-          finishedAt: null,
-          result: { kind: "pending" },
-          diagnostics: [],
-        };
-        await daemon.recordExecution(squadId, execution);
-        const dbPath = join(home, "runtime.sqlite");
-        const source = `
+const guardedIdentity = async (shared) => {
+  await fixture(async (home, _stateDir, homeId) => {
+    const start = (initialize) =>
+      startDaemon({
+        home,
+        publication: {
+          homeId,
+          initialize,
+          host: factories,
+          core: { abiVersion, SilvermoonCore },
+        },
+        recover: async () => {},
+        stopExecutions: async () => {},
+        report,
+      });
+    let daemon = await start(true);
+    try {
+      const issue = (squadIds) =>
+        daemon.grants.issue({
+          actor: "Assistant",
+          principalId: "guarded-launch-fixture",
+          squadIds,
+          methods: [
+            "squad.create",
+            "task.create",
+            "task.setTitle",
+            "execution.get",
+          ],
+          expiresAt: Date.now() + 60_000,
+        }).token;
+      const created = await rpc(
+        daemon.addresses.ipc,
+        issue([]),
+        "squad.create",
+        { name: "Guard", description: "" },
+      );
+      const {
+        generation,
+        value: { id: squadId },
+      } = created.result;
+      let token = issue([squadId]);
+      const taskId = "guarded";
+      const stageId = "work";
+      const task = await rpc(daemon.addresses.ipc, token, "task.create", {
+        squadId,
+        generation,
+        identity: { kind: "specified", taskId },
+        title: "Work",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: "dev",
+              contract: { text: "A contract", attachments: [] },
+              gates: [],
+            },
+          ],
+        },
+        activate: true,
+      });
+      assert.ok(task.result, JSON.stringify(task));
+      const id = uuidV7();
+      const execution = {
+        id,
+        taskId,
+        stageId,
+        generation,
+        kind: "check",
+        status: "starting",
+        startedAt: null,
+        finishedAt: null,
+        result: { kind: "pending" },
+        diagnostics: [],
+      };
+      await daemon.recordExecution(squadId, execution);
+      const dbPath = join(home, "runtime.sqlite");
+      const source = `
         const { DatabaseSync } = require("node:sqlite");
         const db = new DatabaseSync(process.argv[1], { readOnly: true });
         const { value } = db.prepare("SELECT value FROM executions WHERE key = ? ORDER BY version DESC LIMIT 1").get(process.argv[2]);
@@ -4390,105 +4425,109 @@ test(
         process.stdout.write(launch.monitorId);
         process.stdin.resume();
       `;
-        const child = await daemon.startBusinessExecution(
-          squadId,
-          generation,
-          id,
-          [],
-          {
-            command: process.execPath,
-            args: ["--eval", source, dbPath, id],
-            cwd: home,
-          },
-        );
-        const [launchId] = await once(child.child.stdout, "data", {
-          signal: AbortSignal.timeout(10_000),
-        });
-        assert.equal(launchId.toString(), child.instance);
-        await daemon.recordExecution(squadId, {
-          ...execution,
-          status: "running",
-        });
-        const terminal = {
-          ...execution,
-          status: "finished",
-          finishedAt: Date.now(),
-          result: { kind: "completed" },
-        };
-        await assert.rejects(daemon.recordExecution(squadId, terminal), {
-          code: "BUSY",
-        });
-        child.child.stdin.end();
-        assert.deepEqual(await child.exit, { code: 0, signal: null });
-        await daemon.stop();
-        const evidencePath = join(
-          home,
-          "run",
-          "launches",
-          `${child.instance}.empty`,
-        );
-        const proof = await readFile(evidencePath);
-        await writeFile(evidencePath, `v1 ${child.instance} 1 1\n`);
-        daemon = await start(false);
-        token = issue([squadId]);
-        const held = await rpc(daemon.addresses.ipc, token, "execution.get", {
-          squadId,
-          executionId: id,
-        });
-        assert.ok(held.result, JSON.stringify(held));
-        assert.equal(held.result.status, "cancelling");
-        assert.deepEqual(held.result.result, {
-          kind: "error",
-          code: "PROCESS_CLEANUP_UNCONFIRMED",
-        });
-        const blockedWrite = await rpc(
-          daemon.addresses.ipc,
-          token,
-          "task.setTitle",
-          { squadId, generation, taskId, title: "Not now" },
-        );
-        assert.equal(blockedWrite.error?.data?.code, "BUSY");
-        await assert.rejects(daemon.recordExecution(squadId, terminal), {
-          code: "BUSY",
-        });
-        await daemon.stop();
-        await writeFile(evidencePath, proof);
-        daemon = await start(false);
-        token = issue([squadId]);
-        const recovered = await rpc(
-          daemon.addresses.ipc,
-          token,
-          "execution.get",
-          { squadId, executionId: id },
-        );
-        assert.ok(recovered.result, JSON.stringify(recovered));
-        assert.equal(recovered.result.status, "cancelling");
-        assert.deepEqual(recovered.result.result, {
-          kind: "error",
-          code: "EXECUTION_RECEIPT_MISSING",
-        });
-        assert.equal(Object.hasOwn(recovered.result, "launch"), false);
-        await daemon.recordExecution(squadId, terminal);
-        await assert.rejects(
-          daemon.startBusinessExecution(squadId, generation, id, [], {
-            command: process.execPath,
-            args: [],
-            cwd: home,
-          }),
-          { code: "STALE" },
-        );
-        const view = await rpc(daemon.addresses.ipc, token, "execution.get", {
-          squadId,
-          executionId: id,
-        });
-        assert.ok(view.result, JSON.stringify(view));
-        assert.equal(Object.hasOwn(view.result, "launch"), false);
-      } finally {
-        await daemon.stop();
-      }
-    });
-  },
-);
+      const child = await daemon.startBusinessExecution(
+        squadId,
+        generation,
+        id,
+        [],
+        {
+          command: process.execPath,
+          args: ["--eval", source, dbPath, id],
+          cwd: home,
+        },
+      );
+      const [launchId] = await once(child.child.stdout, "data", {
+        signal: AbortSignal.timeout(10_000),
+      });
+      assert.equal(launchId.toString(), child.instance);
+      await daemon.recordExecution(squadId, {
+        ...execution,
+        status: "running",
+      });
+      const terminal = {
+        ...execution,
+        status: "finished",
+        finishedAt: Date.now(),
+        result: { kind: "completed" },
+      };
+      await assert.rejects(daemon.recordExecution(squadId, terminal), {
+        code: "BUSY",
+      });
+      child.child.stdin.end();
+      assert.deepEqual(await child.exit, { code: 0, signal: null });
+      await daemon.stop();
+      const evidencePath = join(
+        home,
+        "run",
+        "launches",
+        `${child.instance}.empty`,
+      );
+      const proof = await readFile(evidencePath);
+      await writeFile(evidencePath, `v1 ${child.instance} 1 1\n`);
+      daemon = await start(false);
+      token = issue([squadId]);
+      const held = await rpc(daemon.addresses.ipc, token, "execution.get", {
+        squadId,
+        executionId: id,
+      });
+      assert.ok(held.result, JSON.stringify(held));
+      assert.equal(held.result.status, "cancelling");
+      assert.deepEqual(held.result.result, {
+        kind: "error",
+        code: "PROCESS_CLEANUP_UNCONFIRMED",
+      });
+      const blockedWrite = await rpc(
+        daemon.addresses.ipc,
+        token,
+        "task.setTitle",
+        { squadId, generation, taskId, title: "Not now" },
+      );
+      assert.equal(blockedWrite.error?.data?.code, "BUSY");
+      await assert.rejects(daemon.recordExecution(squadId, terminal), {
+        code: "BUSY",
+      });
+      if (shared) return;
+      await daemon.stop();
+      await writeFile(evidencePath, proof);
+      daemon = await start(false);
+      token = issue([squadId]);
+      const recovered = await rpc(
+        daemon.addresses.ipc,
+        token,
+        "execution.get",
+        { squadId, executionId: id },
+      );
+      assert.ok(recovered.result, JSON.stringify(recovered));
+      assert.equal(recovered.result.status, "cancelling");
+      assert.deepEqual(recovered.result.result, {
+        kind: "error",
+        code: "EXECUTION_RECEIPT_MISSING",
+      });
+      assert.equal(Object.hasOwn(recovered.result, "launch"), false);
+      await daemon.recordExecution(squadId, terminal);
+      await assert.rejects(
+        daemon.startBusinessExecution(squadId, generation, id, [], {
+          command: process.execPath,
+          args: [],
+          cwd: home,
+        }),
+        { code: "STALE" },
+      );
+      const view = await rpc(daemon.addresses.ipc, token, "execution.get", {
+        squadId,
+        executionId: id,
+      });
+      assert.ok(view.result, JSON.stringify(view));
+      assert.equal(Object.hasOwn(view.result, "launch"), false);
+    } finally {
+      await daemon.stop();
+    }
+  }, shared?.());
+};
+
+const guardedIdentityName =
+  "guarded execution persists its native identity before releasing business code";
+test(guardedIdentityName, { timeout: 60_000 }, () => guardedIdentity());
 
 async function cliWithGrant(home, token, principal, args, stdin = "") {
   const child = spawn(
@@ -4520,8 +4559,8 @@ async function cliWithGrant(home, token, principal, args, stdin = "") {
   return { exit, ...JSON.parse(Buffer.concat(stdout).toString("utf8")) };
 }
 
-test("application denies Worker MCP resolveAndon and waits for verified isolation", async () => {
-  await fixture(async (home, stateDir) => {
+async function workerIsolation(shared) {
+  await fixture(async (home, stateDir, homeId) => {
     let deliveryCid;
     const roleCids = new Set();
     let officialPath;
@@ -4853,6 +4892,24 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
           reason: "needs isolation",
         });
       const firstWorker = issueWorker(before.task.rev);
+      if (shared) {
+        await denyWorkerResolution(firstWorker);
+        const raised = await raise(firstWorker, before.task.rev);
+        assert.ok(raised.result, JSON.stringify(raised));
+        const checked = await invoke(token, "task.resolveAndon", {
+          generation,
+          taskId,
+          expectedAndonRev: raised.result.value.andonRev,
+          reason: "verified",
+        });
+        assert.equal(
+          checked.error?.data?.code,
+          "BUSY",
+          JSON.stringify(checked),
+        );
+        assert.equal(coreResolutions, 0);
+        return;
+      }
       const proposalRequestId = uuidV7();
       const [proposed, staleRaise] = await competing(
         () => propose(firstWorker, before.task.rev, proposalRequestId),
@@ -5159,34 +5216,37 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
       const beforeNote = await runtimeStatus();
       assert.deepEqual((await note(worker, noteId)).result, { version: 1 });
       assert.deepEqual(await runtimeStatus(), beforeNote);
-      const denied = await invoke(worker, "task.resolveAndon", {
-        generation,
-        taskId,
-        expectedAndonRev: 0,
-        reason: "forbidden",
-      });
-      assert.equal(denied.error.data.code, "FORBIDDEN");
-      const workerMcp = await mcp(daemon.addresses.mcp, "worker", worker);
-      assert.ok(
-        !(await workerMcp("tools/list")).result.tools.some(
-          ({ name }) => name === "task.resolveAndon",
-        ),
-      );
-      assert.equal(
-        (
-          await workerMcp("tools/call", {
-            name: "task.resolveAndon",
-            arguments: {
-              squadId,
-              generation,
-              taskId,
-              expectedAndonRev: 0,
-              reason: "forbidden",
-            },
-          })
-        ).error.code,
-        -32602,
-      );
+      await denyWorkerResolution(worker);
+      async function denyWorkerResolution(worker) {
+        const denied = await invoke(worker, "task.resolveAndon", {
+          generation,
+          taskId,
+          expectedAndonRev: 0,
+          reason: "forbidden",
+        });
+        assert.equal(denied.error.data.code, "FORBIDDEN");
+        const workerMcp = await mcp(daemon.addresses.mcp, "worker", worker);
+        assert.ok(
+          !(await workerMcp("tools/list")).result.tools.some(
+            ({ name }) => name === "task.resolveAndon",
+          ),
+        );
+        assert.equal(
+          (
+            await workerMcp("tools/call", {
+              name: "task.resolveAndon",
+              arguments: {
+                squadId,
+                generation,
+                taskId,
+                expectedAndonRev: 0,
+                reason: "forbidden",
+              },
+            })
+          ).error.code,
+          -32602,
+        );
+      }
       const [raised, lateProposal] = await competing(
         () => raise(worker, afterReview.task.rev),
         issueWorker(afterReview.task.rev),
@@ -5668,8 +5728,22 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
     } finally {
       await daemon.stop();
     }
-  });
-});
+  }, shared?.());
+}
+
+const workerIsolationName =
+  "application denies Worker MCP resolveAndon and waits for verified isolation";
+test(workerIsolationName, () => workerIsolation());
+
+export function registerNativeHostSmoke(shared) {
+  registerRunnerCrash("claim", shared);
+  register(guardedIdentityName, { timeout: 60_000 }, () =>
+    guardedIdentity(shared),
+  );
+  register(workerIsolationName, { timeout: 60_000 }, () =>
+    workerIsolation(shared),
+  );
+}
 
 function attached(host) {
   fixtures.getStore().host = host;
@@ -5983,7 +6057,9 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
         { scope, shell: true },
       );
       assert.equal(announcement.exit, 0, JSON.stringify(announcement));
-      const announcements = await cli(["bulletin", "list", ...team], { scope });
+      const announcements = await cli(["bulletin", "list", ...team], {
+        scope,
+      });
       assert.equal(
         announcements.data.pages[0].value.items[0].text,
         `中文 \`literal\` $value  ${windows ? "\r\n" : "\n"}`,
@@ -6228,7 +6304,10 @@ test("silvermoon-cli uses real IPC and private source leases for official Preset
       assert.deepEqual(linked.requests, []);
       assert.equal(staging, beforeInvalid);
       await rm(unwanted);
-      const smallImported = await cli(importExisting, { scope, bridge: true });
+      const smallImported = await cli(importExisting, {
+        scope,
+        bridge: true,
+      });
       assert.equal(smallImported.exit, 0, JSON.stringify(smallImported));
       assert.deepEqual(
         smallImported.requests.map(({ method }) => method),
@@ -6886,9 +6965,9 @@ async function crashingWriter(home, stateDir, encodedIdentity) {
   });
 }
 
-if (process.argv[2] === "--crash-writer") {
+if (import.meta.main && process.argv[2] === "--crash-writer") {
   await crashingWriter(process.argv[3], process.argv[4], process.argv[5]);
-} else {
+} else if (import.meta.main) {
   test(
     "H1/H5: private daemon publication, real Core update, no shared changes",
     { timeout: 100_000 },

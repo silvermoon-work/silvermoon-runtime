@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "buildNode": "26.15.1",
+  "runtimeNode": "24.14.0",
+  "runtimeAbi": "137",
+  "npm": "11.9.0",
+  "sources": {
+    "ipab": {
+      "repo": "ipab",
+      "sha": "a80ebf7062e349ebab7e83f00b4ecc4d69657da1",
+      "lock": "dc94fb20d1e9e04ee9b1e97a9cc2c2122a45d8b69d682a51d3c9dea9c650890e",
+      "pnpm": "12.29.0",
+      "packages": ["host", "host-client", "gateway"]
+    },
+    "core": {
+      "repo": "silvermoon-core",
+      "sha": "69280b0aa8e378baddf9fafe8e0b5a7129323e16",
+      "lock": "dfdbb29a6d3914f44eed7bc6e7ed65d0f82ddff9f8c55684c44f9694a84e3268",
+      "pnpm": "11.28.12",
+      "packages": ["core"]
+    },
+    "presets": {
+      "repo": "silvermoon-presets",
+      "sha": "b0e7e1272f1deaf9e64f50dca21d3b3a93c2b82d",
+      "tree": "93583c1b3d3489c064322fefaffc3e452ad2f702"
+    }
+  },
+  "kernel": {
+    "version": "0.4.0-rc.1",
+    "abi": "2.0.0",
+    "linux-x64": {
+      "suffix": "linux-x64-gnu",
+      "sha256": "2a9cf6e839907fc41100781a69d7bb1ac9c01b85a346c275d4990fa3f0c5f547"
+    },
+    "win32-x64": {
+      "suffix": "win32-x64-msvc",
+      "sha256": "24a5cc310c46e9278ec278d3b8aa48f0eede0d74e36761094bff0c00f93228a1"
+    }
+  }
+}
