@@ -52,14 +52,14 @@ async function immutableNodeVector({ root }, record) {
     bytes((await client.downloadFile({ target: target(path, cid) })).stream);
 
   for (const { step, text, fileFirst } of cases) {
-    const leaf = await upload(root, text);
-    assert.equal(leaf, fileCids.get(text));
-    const payload = JSON.stringify([["z", leaf]]);
     const base = await seed(root);
     const builder = await root.createTemporaryRoot({
       cid: base,
       ttlMs: 300_000,
     });
+    const leaf = await upload(builder.client, text);
+    assert.equal(leaf, fileCids.get(text));
+    const payload = JSON.stringify([["z", leaf]]);
     const state = await builder.client.content.snapshot();
     let file;
     if (fileFirst) {
@@ -77,7 +77,7 @@ async function immutableNodeVector({ root }, record) {
       ttlMs: 300_000,
     });
     const check = async () => {
-      const item = await inspect(builder.client, "/", directory);
+      const item = await inspect(observer.client, "/", directory);
       assert.equal(item.node.kind, "directory", `${step}: immutable node kind`);
       assert.deepEqual(
         await observer.client.content.list({
@@ -92,7 +92,7 @@ async function immutableNodeVector({ root }, record) {
           next: null,
         },
       );
-      assert.equal((await inspect(builder.client, "/z", directory)).cid, leaf);
+      assert.equal((await inspect(observer.client, "/z", directory)).cid, leaf);
       assert.equal(
         (await read(observer.client, "/z", directory)).toString(),
         text,

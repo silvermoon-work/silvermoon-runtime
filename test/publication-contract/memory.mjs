@@ -7,6 +7,9 @@ import { coreBundle, fileCids, treeCids } from "./samples.mjs";
 
 const absent = { kind: "absent" };
 const reset = Symbol("reset cursor epoch");
+const rawCodec = [0x55];
+const dagPbCodec = [0x70];
+const dagJsonCodec = [0xa9, 0x02];
 const expect = (cid) => (cid === null ? absent : { kind: "equal", cid });
 const bind = (path, cid, old) => ({
   kind: "bind",
@@ -22,7 +25,7 @@ const sorted = (entries) =>
 function cid(codec, bytes) {
   const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
   const digest = Buffer.concat([
-    Buffer.from([1, codec, 0x12, 0x20]),
+    Buffer.from([1, ...codec, 0x12, 0x20]),
     createHash("sha256").update(bytes).digest(),
   ]);
   let value = 0;
@@ -56,7 +59,7 @@ function ttl(value = 300_000) {
 }
 
 export function memoryRoot(clock, carFixtures = []) {
-  const empty = cid(0x70, Buffer.from([0x0a, 2, 8, 1]));
+  const empty = cid(dagPbCodec, Buffer.from([0x0a, 2, 8, 1]));
   const nodes = new Map([[empty, { kind: "directory", entries: new Map() }]]);
   const samples = new Map([[empty, { bytes: emptyDirectoryCar(), tree: [] }]]);
   // Only pre-characterized CARs are supported; edited trees are not serialized.
@@ -100,7 +103,7 @@ export function memoryRoot(clock, carFixtures = []) {
     else entries.delete(part);
     const key = JSON.stringify(sorted(entries));
     const id = entries.size
-      ? (treeCids.get(key) ?? cid(0x55, Buffer.from(key)))
+      ? (treeCids.get(key) ?? cid(dagJsonCodec, Buffer.from(key)))
       : empty;
     staged.set(id, { kind: "directory", entries });
     return id;
@@ -209,7 +212,7 @@ export function memoryRoot(clock, carFixtures = []) {
         const key = bytes.toString("utf8");
         const id =
           (bytes.equals(Buffer.from(key)) && fileCids.get(key)) ||
-          cid(0x55, bytes);
+          cid(rawCodec, bytes);
         nodes.set(id, { kind: "file", bytes });
         return { cid: id, protectedUntil: protectedUntil() };
       },
