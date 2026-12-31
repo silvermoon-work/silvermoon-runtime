@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
-import { checkRequest } from "@silvermoon-ai/runtime-protocol";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   Gateway,
   Grants,
   uuidV7,
 } from "../../packages/runtime-daemon/dist/gateway.js";
 import { assembleManagedPublication } from "../../packages/runtime-daemon/dist/managed-publication.js";
+import { handleRpc } from "../../packages/runtime-daemon/dist/rpc.js";
+import { memoryRoot } from "./memory.mjs";
+import { managedMemoryPublisher } from "./r4-memory.mjs";
 
 export class FixtureCore {
   constructor({ root }) {
@@ -31,8 +36,18 @@ export async function openLightRuntime({
   openHost,
   report,
   config,
+  admitWorker,
+  isLoaded,
+  startBusiness,
 }) {
   const bootId = uuidV7(clock.now());
+  const grants = new Grants(clock.now, admitWorker);
+  const workerHost = startBusiness && {
+    grants,
+    endpoint: () => assert.fail("preflight must not request an MCP endpoint"),
+    hasExecutionLease: () => false,
+    confirmIsolation: () => assert.fail("no native execution to confirm"),
+  };
   const runtime = await assembleManagedPublication(
     home,
     {
@@ -41,10 +56,15 @@ export async function openLightRuntime({
       ...config,
     },
     report,
-    { verifyOwner: async () => {}, runtimeId: bootId },
+    {
+      verifyOwner: async () => {},
+      runtimeId: bootId,
+      isLoaded,
+      startBusiness,
+      workerHost,
+    },
     openHost,
   );
-  const grants = new Grants(clock.now);
   const gateway = new Gateway({
     application: runtime.application,
     publication: runtime.driver,
@@ -56,14 +76,83 @@ export async function openLightRuntime({
     bootId,
     grants,
     gateway,
+    startRunner: runtime.startRunner,
+    recordExecution: runtime.recordExecution,
     call(grant, method, params, id = uuidV7(clock.now())) {
-      const checked = checkRequest({ jsonrpc: "2.0", id, method, params });
-      assert.ok(checked.ok, JSON.stringify(checked));
-      return gateway.call(checked.value, grant, grant.signal);
+      return handleRpc(
+        { jsonrpc: "2.0", id, method, params },
+        "json",
+        (request) => gateway.call(request, grant, grant.signal),
+      );
     },
     close() {
       grants.close();
       return runtime.close();
     },
   };
+}
+
+export async function lightCase(
+  { config, wrapHost = (host) => host, admitWorker, isLoaded, startBusiness },
+  operation,
+) {
+  const home = await mkdtemp(join(tmpdir(), "sm-r4-case-"));
+  const timestamp = Date.now();
+  const clock = { now: () => timestamp };
+  const root = memoryRoot(clock);
+  const host = managedMemoryPublisher(root);
+  const reports = [];
+  let runtime;
+  try {
+    runtime = await openLightRuntime({
+      home,
+      clock,
+      openHost: async () => wrapHost(host),
+      report: (code) => reports.push(code),
+      config: { initialize: true, ...config },
+      admitWorker,
+      isLoaded,
+      startBusiness,
+    });
+    const issue = (squadIds, methods, actor = { actor: "Assistant" }) =>
+      runtime.grants.issue({
+        ...actor,
+        principalId: actor.actor.toLowerCase(),
+        squadIds,
+        methods,
+        expiresAt: timestamp + 60_000,
+      }).grant;
+    const create = async (name) => {
+      const reply = await runtime.call(
+        issue([], ["squad.create"]),
+        "squad.create",
+        {
+          name,
+          description: "",
+        },
+      );
+      assert.ok(reply.result, JSON.stringify(reply));
+      const {
+        generation,
+        value: { id: squadId },
+      } = reply.result;
+      return { squadId, generation };
+    };
+    await operation({
+      ...runtime,
+      home,
+      root,
+      host,
+      reports,
+      clock,
+      create,
+      issue,
+    });
+  } finally {
+    try {
+      await runtime?.close();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }
 }
