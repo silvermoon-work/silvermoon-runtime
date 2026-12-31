@@ -12,13 +12,14 @@ test("light publication contract cannot load the real adapter or spawn", async (
   let resolutions = 0;
   let spawns = 0;
   const { spawn } = childProcess.ChildProcess.prototype;
-  const { spawnSync } = childProcess;
+  const synchronous = ["spawnSync", "execSync", "execFileSync"];
+  const original = synchronous.map((name) => childProcess[name]);
   function denySpawn() {
     spawns++;
     throw new Error("contract guard: subprocess");
   }
   childProcess.ChildProcess.prototype.spawn = denySpawn;
-  childProcess.spawnSync = denySpawn;
+  for (const name of synchronous) childProcess[name] = denySpawn;
   syncBuiltinESMExports();
   const hooks = registerHooks({
     resolve(specifier, context, next) {
@@ -66,7 +67,8 @@ test("light publication contract cannot load the real adapter or spawn", async (
   } finally {
     hooks.deregister();
     childProcess.ChildProcess.prototype.spawn = spawn;
-    childProcess.spawnSync = spawnSync;
+    for (const [index, name] of synchronous.entries())
+      childProcess[name] = original[index];
     syncBuiltinESMExports();
   }
 });

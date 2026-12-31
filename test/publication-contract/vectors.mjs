@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { openPublication } from "../../packages/runtime-daemon/dist/publication.js";
+import { coreBundle, editedHeads } from "./samples.mjs";
 
 const blank = { root: null, fence: null };
 const any = { kind: "any" };
@@ -55,6 +56,7 @@ async function rootVector(f, record) {
   const b = await upload(root, "second");
   const original = await root.content.snapshot();
   const first = await commit(root, [bind("/a", a, absent), bind("/b", b)]);
+  assert.equal(first.headCid, editedHeads[0]);
   assert.equal(first.previousHead, original.headCid);
   assert.notEqual(first.cursor, original.cursor);
   assert.notEqual(first.headCid, original.headCid);
@@ -65,7 +67,7 @@ async function rootVector(f, record) {
   assert.deepEqual(await inspect(root, "/a"), {
     cid: a,
     rootCid: first.headCid,
-    node: { kind: "file" },
+    node: { kind: "file", size: "13" },
   });
   const request = root.content.list({
     target: target("/"),
@@ -77,6 +79,7 @@ async function rootVector(f, record) {
     [bind("/a", b, equal(a)), bind("/c", a)],
     first.headCid,
   );
+  assert.equal(second.headCid, editedHeads[1]);
   const page = await request;
   assert.deepEqual(page, {
     cid: first.headCid,
@@ -142,6 +145,26 @@ async function rootVector(f, record) {
     root.downloadFile({ target: target("/", a), signal: abort.signal }),
     "ABORT_ERR",
   );
+  const transferErrors = [
+    await failure(
+      root.downloadFile({
+        target: target("/", a),
+        range: { start: 99, end: 101 },
+      }),
+      "content.unsatisfiedRange",
+    ),
+    await failure(
+      root.downloadFile({
+        target: target("/", a),
+        range: { start: 3, end: 1 },
+      }),
+      "protocol.invalidRange",
+    ),
+    await failure(
+      root.downloadFile({ target: target("/", directory) }),
+      "content.wrongKind",
+    ),
+  ];
   const car = await root.downloadCar({ target: target("/", directory) });
   assert.equal(car.rootCid, directory);
   assert.equal(car.nodeCid, directory);
@@ -157,9 +180,37 @@ async function rootVector(f, record) {
     probes,
     notFound,
     aborted,
+    transferErrors,
     transfers,
     car: carBytes.toString("hex"),
   });
+
+  assert.deepEqual(
+    (await root.content.probe({ cids: [coreBundle.root] })).states,
+    ["missing"],
+  );
+  const bundleBytes = Buffer.from(coreBundle.carHex, "hex");
+  const bundle = await root.uploadCar(Readable.from([bundleBytes]));
+  assert.equal(bundle.cid, coreBundle.root);
+  assert.ok(Date.parse(bundle.protectedUntil) > clock.now());
+  const manifest = await inspect(root, "/squad.json", bundle.cid);
+  assert.deepEqual(manifest, {
+    cid: coreBundle.file,
+    rootCid: coreBundle.root,
+    node: { kind: "file", size: String(Buffer.byteLength(coreBundle.text)) },
+  });
+  const manifestFile = await root.downloadFile({
+    target: target("/squad.json", bundle.cid),
+  });
+  const text = (await bytes(manifestFile.stream)).toString();
+  assert.equal(text, coreBundle.text);
+  const bundleCar = await root.downloadCar({ target: target("/", bundle.cid) });
+  assert.equal(bundleCar.rootCid, bundle.cid);
+  assert.equal(bundleCar.nodeCid, bundle.cid);
+  const exported = await bytes(bundleCar.stream);
+  assert.deepEqual(exported, bundleBytes);
+  assert.equal((await root.uploadCar(exported)).cid, bundle.cid);
+  record("core-bundle-car", { manifest, revision: JSON.parse(text).rev });
 
   const base = await root.content.snapshot();
   assert.equal(base.headCid, second.headCid);
@@ -170,7 +221,7 @@ async function rootVector(f, record) {
     [[bind("/a", a, equal(a))], null, "content.pathConflict"],
     [[remove("/a", absent)], null, "content.pathConflict"],
     [[remove("/a", equal(a))], null, "content.pathConflict"],
-    [[bind("/new", missing)], null, "content.notFound"],
+    [[bind("/new", missing)], null, "content.incomplete"],
   ]) {
     failures.push(await failure(commit(root, changes, head), code));
     assert.deepEqual(await root.content.snapshot(), base);
@@ -179,11 +230,12 @@ async function rootVector(f, record) {
     assert.equal((await inspect(root, "/c")).cid, a);
     await failure(inspect(root, "/new"), "content.notFound");
   }
-  await commit(root, [
+  const removed = await commit(root, [
     remove("/a", equal(b)),
     remove("/b"),
     remove("/missing", absent),
   ]);
+  assert.equal(removed.headCid, editedHeads[2]);
   await failure(inspect(root, "/a"), "content.notFound");
   await failure(inspect(root, "/b"), "content.notFound");
   const raceBase = await root.content.snapshot();
@@ -201,6 +253,7 @@ async function rootVector(f, record) {
     headCid: winner.headCid,
     cursor: winner.cursor,
   });
+  assert.equal(winner.headCid, editedHeads[3]);
   assert.equal((await inspect(root, "/winner")).cid, b);
   await failure(inspect(root, "/loser"), "content.notFound");
   record("atomic-cas", { failures, loser });
@@ -212,9 +265,15 @@ async function rootVector(f, record) {
   f.inject("commit", "afterCommit");
   const lost = await failure(commit(root, [bind("/ack", a)]), "INJECTED");
   const after = await root.content.snapshot();
+  assert.equal(after.headCid, editedHeads[4]);
   assert.notEqual(after.cursor, before.cursor);
   await f.reconnect();
-  assert.deepEqual(await f.root.content.snapshot(), after);
+  const reconnected = await f.root.content.snapshot();
+  assert.equal(reconnected.headCid, after.headCid);
+  const cursorShape = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+$/;
+  assert.match(after.cursor, cursorShape);
+  assert.match(reconnected.cursor, cursorShape);
+  assert.notEqual(reconnected.cursor.split(":")[0], after.cursor.split(":")[0]);
   assert.equal((await inspect(f.root, "/ack")).cid, a);
   await failure(inspect(f.root, "/ack", before.headCid), "content.notFound");
   record("root-reconnect", { unsent, lost, committed: a });
@@ -235,7 +294,7 @@ async function hostVector(f, record) {
   assert.equal(await host.complete(missing), false);
   await host.protect("squad", "attempt", candidate);
   await host.protect("squad", "attempt", candidate);
-  const pins = [{ name: "attempt", cid: candidate }];
+  const pins = [{ name: "attempt", cid: candidate, kind: "directory" }];
   const protectedHead = await root.content.snapshot();
   const errors = [
     await failure(
@@ -320,6 +379,7 @@ async function leaseVector(f, record) {
   const draft = (ttlMs) => root.createTemporaryRoot({ cid: base, ttlMs });
   const left = await draft(300_000);
   const right = await draft(300_000);
+  const invalid = await failure(draft(999), "protocol.invalidRequest");
   const privateHead = await root.content.snapshot();
   const file = await upload(left.client, "draft-only");
   await commit(left.client, [bind("/draft", file)]);
@@ -340,15 +400,10 @@ async function leaseVector(f, record) {
   await replacement.client.content.snapshot();
   const gone = "temporaryRoot.gone";
   const released = await failure(left.client.content.snapshot(), gone);
-  assert.match(left.handle, /^private\./);
-  assert.match(replacement.handle, /^private\./);
-  assert.notEqual(left.handle, replacement.handle);
   f.inject("renew", "before");
   const renewFailed = await failure(replacement.renew(300_000), "INJECTED");
-  if (clock.before) {
-    clock.before(expiry);
-    await replacement.client.content.snapshot();
-  }
+  await clock.before(expiry);
+  await replacement.client.content.snapshot();
   await clock.reach(expiry);
   const expired = [
     await failure(commit(replacement.client, [bind("/draft", file)]), gone),
@@ -363,13 +418,15 @@ async function leaseVector(f, record) {
   await replacement.release();
   assert.equal((await right.client.content.snapshot()).headCid, base);
   assert.deepEqual(await root.content.snapshot(), privateHead);
-  record("draft-life", { released, renewFailed, expired, file, base });
+  record("draft-life", { invalid, released, renewFailed, expired, file, base });
 }
 
 async function recoveryVector(f, record) {
   const candidate = await seed(f.root);
   const other = await upload(f.root, "divergent fence");
   let initialized = false;
+  const attempts = new Set();
+  const tokens = new Set();
   const open = () => {
     const publication = openPublication({
       home: f.home,
@@ -431,7 +488,12 @@ async function recoveryVector(f, record) {
     const pins = await f.host.pins(scope);
     assert.equal(pins.length, health ? 0 : 1);
     if (!health) {
-      assert.match(pins[0].name, /^[a-f0-9-]{36}$/);
+      assert.match(
+        pins[0].name,
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+      );
+      assert.ok(!attempts.has(pins[0].name), `reused attempt for ${scope}`);
+      attempts.add(pins[0].name);
       assert.equal(pins[0].cid, candidate);
     }
     if (mode === "root-only")
@@ -469,7 +531,7 @@ async function recoveryVector(f, record) {
           restart.execute(input),
           quarantines[mode] ? "COMMIT_UNKNOWN" : "UNAVAILABLE",
         );
-        assert.equal(restart.factVersion("notes", scope, "fact"), null);
+        assert.equal(restart.factVersion("notes", scope, "fact"), 0);
       }
       const state = restart.checkpoint(scope);
       if (!quarantines[mode])
@@ -510,10 +572,20 @@ async function recoveryVector(f, record) {
     if (row) {
       assert.equal(row.attempt, pins[0].name);
       assertCid(row.fence);
+      assert.ok(
+        !tokens.has(row.fence),
+        `reused publication fence for ${scope}`,
+      );
+      tokens.add(row.fence);
       if (mode === "published")
         assert.deepEqual(pair, { root: candidate, fence: row.fence });
       if (expected === "failed") {
         assert.notEqual(row.cancel, row.fence);
+        assert.ok(
+          !tokens.has(row.cancel),
+          `reused cancellation fence for ${scope}`,
+        );
+        tokens.add(row.cancel);
         assert.equal(await f.host.token(row.cancel_value), row.cancel);
         assert.deepEqual(pair, { root: null, fence: row.cancel });
         assert.equal(

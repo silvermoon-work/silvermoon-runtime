@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openPrivatePublisher } from "../../packages/runtime-daemon/dist/private-publisher.js";
 
 export async function makeFixture(backend) {
   const directory = await mkdtemp(join(tmpdir(), "sm-contract-"));
@@ -10,9 +9,7 @@ export async function makeFixture(backend) {
   const pending = new Map();
   const calls = new Map();
   const leases = [];
-  let publisher;
-  let raw;
-  const stateDir = join(home, "publication-host");
+  let connection;
 
   function wrap(op, operation) {
     return async (...args) => {
@@ -65,35 +62,14 @@ export async function makeFixture(backend) {
   }
 
   async function connect(initialize) {
-    publisher = await openPrivatePublisher({
-      home,
-      homeId: "contract",
-      initialize,
-      report: (code) => process.stderr.write(`${code}\n`),
-      factories: {
-        ...backend.factories,
-        createClient(path) {
-          const ipc = backend.factories.createClient(path);
-          raw = ipc.localContent.private;
-          return {
-            handle: draft.handle,
-            endpoint: ipc.endpoint,
-            localContent: {
-              private: {
-                ...root(raw),
-                createTemporaryRoot: (input) => raw.createTemporaryRoot(input),
-              },
-            },
-          };
-        },
-      },
-    });
+    connection = await backend.connect({ home, initialize, wrapRoot: root });
   }
 
   const fixture = {
     home,
     clock: backend.clock,
     get root() {
+      const { raw } = connection;
       return {
         ...root(raw),
         async createTemporaryRoot(input) {
@@ -113,9 +89,10 @@ export async function makeFixture(backend) {
       };
     },
     get peer() {
-      return backend.factories.createClient(stateDir).localContent.private;
+      return connection.peer();
     },
     get host() {
+      const { publisher } = connection;
       return Object.fromEntries(
         [
           "pair",
@@ -154,15 +131,15 @@ export async function makeFixture(backend) {
       });
     },
     async reconnect() {
-      await publisher.stop();
-      publisher = undefined;
+      await connection.publisher.stop();
+      connection = undefined;
       await connect(false);
     },
     async dispose() {
       const errors = [];
       for (const cleanup of [
         ...leases.reverse(),
-        () => publisher?.stop(),
+        () => connection?.publisher.stop(),
         () => rm(directory, { recursive: true, force: true, maxRetries: 10 }),
       ]) {
         try {
@@ -179,7 +156,6 @@ export async function makeFixture(backend) {
     },
   };
   try {
-    await backend.factories.createStateDirectory(stateDir);
     await connect(true);
     return fixture;
   } catch (error) {
