@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { actions, uuidTime } from "@silvermoon-ai/runtime-protocol";
@@ -11,13 +11,11 @@ import {
   canonical,
   uuidV7,
 } from "./gateway.js";
-import {
-  openPrivatePublisher,
-  type HostFactories,
-  type RootClient,
-} from "./private-publisher.js";
+import { openPrivatePublisher, type RootClient } from "./private-publisher.js";
+import { validHomeId, type HostFactories } from "./managed-host.js";
+import { publicationIntent } from "./publication-binding.js";
 import { openPublication } from "./publication.js";
-import type { FactWrite } from "./publication-store.js";
+import { readFactStore, type FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
 import { parseJson } from "./input.js";
@@ -134,6 +132,7 @@ function terminatesDispatch(method: Call["request"]["method"]) {
 export type PublicationConfig = {
   homeId: string;
   initialize?: boolean;
+  recoverInitialization?: boolean;
   host: HostFactories;
   core?: CoreModule;
   runner?: boolean;
@@ -302,50 +301,82 @@ export async function managedPublication(
     !Number.isSafeInteger(futureSkewMs) ||
     futureSkewMs < 0 ||
     futureSkewMs > 300_000 ||
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(config.homeId)
+    !validHomeId(config.homeId)
   )
     throw new BusinessError("UNAVAILABLE");
-  if (config.initialize) {
-    for (const name of ["runtime.sqlite", "publication-host"]) {
-      await lstat(join(home, name)).then(
-        () => {
-          throw new BusinessError("UNAVAILABLE");
-        },
-        (error: unknown) => {
-          if (!(
-            error instanceof Error &&
-            "code" in error &&
-            error.code === "ENOENT"
-          ))
-            throw error;
-        },
-      );
-    }
-    await config.host.createStateDirectory(join(home, "publication-host"));
-  }
+  const opening = await publicationIntent({ ...config, home }).catch(
+    (error: unknown) => {
+      report("DEPENDENCY_FAILURE");
+      if (
+        error instanceof Error &&
+        error.message === "PUBLICATION_BINDING_MIGRATION_REQUIRED"
+      )
+        throw error;
+      throw new BusinessError("UNAVAILABLE");
+    },
+  );
   const host = await openPrivatePublisher({
-    home,
-    homeId: config.homeId,
-    initialize: config.initialize === true,
+    intent: opening.intent,
     factories: config.host,
+    verifyOwner,
     report,
   });
   let publication: ReturnType<typeof openPublication> | undefined;
   try {
+    const encoded = canonical([config.homeId, host.identity]);
+    const head = await host.snapshot();
+    if (opening.saved) {
+      const { checkpoints, pending } = opening.saved;
+      const byScope = new Map(checkpoints.map((row) => [row.scope, row]));
+      for (const entry of pending) {
+        if (!byScope.has(entry.scope))
+          byScope.set(entry.scope, {
+            scope: entry.scope,
+            root: null,
+            fence: null,
+            quarantine: null,
+          });
+      }
+      let history = false;
+      let evidence = false;
+      for (const [scope, row] of byScope) {
+        if (typeof scope !== "string") throw new BusinessError("UNAVAILABLE");
+        const pair = await host.pair(scope, head);
+        const inFlight = pending.filter((entry) => entry.scope === scope);
+        history ||=
+          row.root !== null ||
+          row.fence !== null ||
+          inFlight.some(
+            ({ base }) =>
+              base !== null && (base.root !== null || base.fence !== null),
+          );
+        evidence ||= pair.root !== null || pair.fence !== null;
+      }
+      if (
+        (history && !evidence) ||
+        opening.saved.encoded !== encoded ||
+        !readFactStore(
+          home,
+          (_, current, fileId) =>
+            current === encoded && fileId === opening.saved?.fileId,
+        )
+      )
+        throw new BusinessError("UNAVAILABLE");
+    }
+    await verifyOwner();
+    if ((await host.snapshot()) !== head)
+      throw new BusinessError("UNAVAILABLE");
     const journal = openPublication({
       home,
-      homeId: canonical([config.homeId, host.identity]),
-      host: {
-        ...host,
-        async verify(probe) {
-          await verifyOwner();
-          await host.verify(probe);
-        },
-      },
-      initialize: config.initialize === true,
+      homeId: encoded,
+      host,
+      initialize: opening.intent.kind === "initialize",
       report,
     });
     publication = journal;
+    if (readFactStore(home, (_, current) => current) !== encoded)
+      throw new BusinessError("UNAVAILABLE");
+    await opening.clear();
     await journal.recover(async (blocked) => {
       await config.restore?.(blocked);
       await restoreIndexes({
@@ -2198,6 +2229,15 @@ export async function managedPublication(
       await Promise.all([...checks.values()].map(({ done }) => done));
       await Promise.all([...workers.values()].map(({ done }) => done));
     };
+    host.revoked.addEventListener(
+      "abort",
+      () => {
+        clearInterval(timer);
+        clearInterval(isolationTimer);
+        void stopRunner().catch(() => report("DEPENDENCY_FAILURE"));
+      },
+      { once: true },
+    );
     return {
       driver,
       application: app?.application,
@@ -2528,13 +2568,20 @@ export async function managedPublication(
         clearInterval(isolationTimer);
         await maintenance;
         await isolationMaintenance;
-        await journal.close();
-        await host.stop();
+        try {
+          await journal.close();
+        } finally {
+          await host.stop();
+        }
       },
     };
   } catch (error) {
-    await publication?.close();
-    await host.stop();
+    report("DEPENDENCY_FAILURE");
+    try {
+      await publication?.close();
+    } finally {
+      await host.stop().catch(() => report("DEPENDENCY_FAILURE"));
+    }
     throw error;
   }
 }

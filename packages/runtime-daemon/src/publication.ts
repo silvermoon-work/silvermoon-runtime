@@ -10,6 +10,7 @@ import { BusinessError } from "./rpc.js";
 
 export type PrivatePublicationHost = {
   verify(probe?: "temporary-root"): Promise<void>;
+  assertActive?(): void;
   pair(scope: string): Promise<Pair>;
   protect(scope: string, attempt: string, candidate: string): Promise<void>;
   protected(
@@ -58,6 +59,7 @@ export function openPublication(options: Options) {
     options.home,
     options.homeId,
     options.initialize === true,
+    host.assertActive,
   );
   const queues = new Map<string, { tail: Promise<void>; count: number }>();
   const active = new Map<string, string>();
@@ -69,6 +71,7 @@ export function openPublication(options: Options) {
 
   function persist<T>(write: () => T): T {
     try {
+      host.assertActive?.();
       return write();
     } catch (error) {
       if (!(error instanceof BusinessError)) {
@@ -84,6 +87,11 @@ export function openPublication(options: Options) {
       await host.verify(probe);
     } catch {
       report?.("DEPENDENCY_FAILURE");
+      try {
+        host.assertActive?.();
+      } catch {
+        fatal = true;
+      }
       throw new BusinessError("UNAVAILABLE");
     }
   }
@@ -146,6 +154,7 @@ export function openPublication(options: Options) {
     }
     input.authorize();
     const inputs = input.freeze ? await input.freeze() : null;
+    await verify();
     input.authorize();
     input.authorizeInputs?.(inputs);
     persist(() => store.claim({ ...input, attempt: randomUUID(), inputs }));
@@ -208,6 +217,7 @@ export function openPublication(options: Options) {
           diverged = true;
           throw new BusinessError("STALE");
         }
+        await verify();
         persist(() => store.finish(current, after, plan));
       } else {
         if (plan.generation !== before.generation)
@@ -216,6 +226,7 @@ export function openPublication(options: Options) {
         if (diverged) throw new BusinessError("COMMIT_UNKNOWN");
         input.authorize();
         input.authorizeInputs?.(inputs);
+        await verify();
         persist(() => store.finish(current, before, plan));
       }
       committed = true;
@@ -268,6 +279,7 @@ export function openPublication(options: Options) {
   async function execute(input: Input) {
     if (closed || fatal || !ready || recovering)
       throw new BusinessError("UNAVAILABLE");
+    host.assertActive?.();
     input.authorize();
     store.expiry(input.timestamp);
     const previous = store.entry(input.key);
@@ -445,6 +457,7 @@ export function openPublication(options: Options) {
           }
           quarantine(scope, reason);
         }
+        await verify();
         await restore?.((scope) => store.blocked(scope));
         ready = true;
       } finally {
@@ -475,6 +488,7 @@ export function openPublication(options: Options) {
           }
         }
       }
+      await verify();
       persist(() => store.expire(now, ttlMs));
     },
     async close() {

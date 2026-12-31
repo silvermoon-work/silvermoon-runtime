@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
 import type { Readable } from "node:stream";
-import { checkDirectory } from "./home.js";
+import { connectPublicationHome } from "./managed-host.js";
 import type { PrivatePublicationHost } from "./publication.js";
 import type { Pair } from "./publication-store.js";
 import { BusinessError } from "./rpc.js";
@@ -59,31 +57,10 @@ export type RootClient = {
     contentLength: number;
   }>;
 };
-type Draft = {
+export type Draft = {
   client: RootClient;
   release(): Promise<void>;
   renew(ttlMs: number): Promise<{ expiresAt: string }>;
-};
-type LocalClient = {
-  endpoint: string;
-  localContent: {
-    private: RootClient & {
-      createTemporaryRoot(input: {
-        cid: string;
-        ttlMs: number;
-      }): Promise<Draft>;
-    };
-  };
-};
-type LocalHost = {
-  start(): Promise<unknown>;
-  stop(): Promise<void>;
-  getEndpoint(): string;
-};
-export type HostFactories = {
-  createStateDirectory(stateDir: string): Promise<unknown>;
-  createHost(stateDir: string): LocalHost;
-  createClient(stateDir: string): LocalClient;
 };
 
 const code = (error: unknown) =>
@@ -130,84 +107,13 @@ export function emptyDirectoryCar() {
   ]);
 }
 
-export async function openPrivatePublisher(input: {
-  home: string;
-  homeId: string;
-  factories: HostFactories;
-  initialize: boolean;
-  report: (code: "DEPENDENCY_FAILURE") => void;
-}) {
-  const { home, factories } = input;
-  const stateDir = join(home, "publication-host");
-  await checkDirectory(stateDir);
-  if (relative(stateDir, await realpath(stateDir)) !== "")
-    throw new BusinessError("UNAVAILABLE");
-  const host = factories.createHost(stateDir);
+export async function openPrivatePublisher(
+  input: Parameters<typeof connectPublicationHome>[0],
+) {
+  const route = await connectPublicationHome(input);
   try {
-    await host.start();
-    const ipc = factories.createClient(stateDir);
-    const endpoint = ipc.endpoint;
-    const directory = await lstat(stateDir);
-    const privateContent = ipc.localContent?.private;
-    const createTemporaryRoot = privateContent?.createTemporaryRoot;
-    const localPath =
-      process.platform === "win32"
-        ? /^\\\\\.\\pipe\\ipab-host-[a-f0-9]+-[a-f0-9]+$/.test(endpoint)
-        : isAbsolute(endpoint) && !endpoint.startsWith("//");
-    if (
-      !localPath ||
-      host.getEndpoint() !== endpoint ||
-      typeof createTemporaryRoot !== "function"
-    )
-      throw new BusinessError("UNAVAILABLE");
-    const privateDir = join(stateDir, "private-v1");
-    const device = join(privateDir, "ipab-private-device");
-    const checkIdentityFiles = async () => {
-      await checkDirectory(privateDir);
-      for (const path of [
-        device,
-        join(stateDir, "private-v1.owner"),
-        join(privateDir, "ipab-private-store"),
-      ]) {
-        const info = await lstat(path);
-        if (!info.isFile() || info.nlink !== 1)
-          throw new BusinessError("UNAVAILABLE");
-      }
-      if (
-        (await readFile(join(stateDir, "private-v1.owner"), "utf8")) !==
-          "private-v1\n" ||
-        (await readFile(join(privateDir, "ipab-private-store"), "utf8")) !==
-          `${stateDir}\n`
-      )
-        throw new BusinessError("UNAVAILABLE");
-      const identity = (await readFile(device, "utf8")).trim();
-      if (!identity) throw new BusinessError("UNAVAILABLE");
-      return identity;
-    };
-    if (!input.initialize) await checkIdentityFiles();
-    await privateContent.content.snapshot();
-    const identity = await checkIdentityFiles();
-    function checkBinding() {
-      if (
-        ipc.endpoint !== endpoint ||
-        host.getEndpoint() !== endpoint ||
-        ipc.localContent?.private !== privateContent ||
-        privateContent.createTemporaryRoot !== createTemporaryRoot
-      )
-        throw new BusinessError("UNAVAILABLE");
-    }
-    async function checkRoute() {
-      checkBinding();
-      const seed = await privateContent.uploadCar(emptyDirectoryCar());
-      const capability = await createTemporaryRoot.call(privateContent, {
-        cid: seed.cid,
-        ttlMs: 300_000,
-      });
-      await capability.release();
-      checkBinding();
-    }
-    await checkRoute();
-    const homePath = `/homes/${segment(input.homeId)}`;
+    const { identity, snapshot, content: privateContent } = route;
+    const homePath = `/homes/${segment(identity.homeId)}`;
     const business = (scope: string) => `${homePath}/squads/${segment(scope)}`;
     const control = (scope: string) => `${homePath}/control/${segment(scope)}`;
     const fence = (scope: string) => `${control(scope)}/fence`;
@@ -225,43 +131,46 @@ export async function openPrivatePublisher(input: {
         throw error;
       }
     }
-    const snapshot = async () =>
-      (await privateContent.content.snapshot()).headCid;
-    const commit = async (
-      changes: Change[],
-      expectedHead: string | null = null,
-    ) => {
-      try {
-        checkBinding();
-        await privateContent.content.commit({ expectedHead, changes });
-        return true;
-      } catch (error) {
-        if (
-          code(error) === "content.pathConflict" ||
-          (expectedHead !== null && code(error) === "content.headConflict")
-        )
-          return false;
-        throw error;
-      }
+    let tail = Promise.resolve();
+    const commit = (changes: Change[], expectedHead: string | null = null) => {
+      const next = tail.then(async () => {
+        const head = await snapshot();
+        try {
+          await route.commit({ expectedHead: expectedHead ?? head, changes });
+          return true;
+        } catch (error) {
+          if (
+            code(error) === "content.pathConflict" ||
+            code(error) === "content.headConflict"
+          )
+            return false;
+          throw error;
+        }
+      });
+      tail = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
     };
     async function verify(probe?: "temporary-root") {
-      checkBinding();
-      await checkDirectory(stateDir);
-      const current = await lstat(stateDir);
-      if (
-        current.ino !== directory.ino ||
-        current.dev !== directory.dev ||
-        (await checkIdentityFiles()) !== identity
-      )
-        throw new BusinessError("UNAVAILABLE");
-      await snapshot();
-      if (probe === "temporary-root") await checkRoute();
+      const head = await snapshot();
+      if (probe === "temporary-root") {
+        const draft = await privateContent.createTemporaryRoot({
+          cid: head,
+          ttlMs: 300_000,
+        });
+        await draft.release();
+        route.assertActive();
+      }
     }
     const publisher = {
       identity,
       verify,
-      async pair(scope: string) {
-        const root = await snapshot();
+      assertActive: route.assertActive,
+      revoked: route.revoked,
+      async pair(scope: string, root?: string) {
+        root ??= await route.head();
         const [official, token] = await Promise.all([
           at(business(scope), root),
           at(fence(scope), root),
@@ -269,18 +178,21 @@ export async function openPrivatePublisher(input: {
         return { root: official, fence: token };
       },
       async token(value: string) {
+        await verify();
         return (await privateContent.uploadFile(Buffer.from(value))).cid;
       },
       async protect(scope: string, attempt: string, candidate: string) {
         const path = pin(scope, attempt);
         if (
           !(await commit([bind(path, candidate, null)])) &&
-          (await at(path, await snapshot())) !== candidate
+          (await at(path, await route.head())) !== candidate
         )
           throw new Error("CANDIDATE_PROTECTION_CONFLICT");
       },
       async protected(scope: string, attempt: string, candidate: string) {
-        return (await at(pin(scope, attempt), await snapshot())) === candidate;
+        return (
+          (await at(pin(scope, attempt), await route.head())) === candidate
+        );
       },
       async complete(candidate: string) {
         return (
@@ -294,7 +206,7 @@ export async function openPrivatePublisher(input: {
           !(await commit([
             { kind: "remove", path, expect: condition(candidate) },
           ])) &&
-          (await at(path, await snapshot())) !== null
+          (await at(path, await route.head())) !== null
         )
           throw new Error("CANDIDATE_UNPROTECT_CONFLICT");
       },
@@ -307,7 +219,7 @@ export async function openPrivatePublisher(input: {
         ]);
       },
       async cancel(scope: string, before: Pair, after: string) {
-        const head = await snapshot();
+        const head = await route.head();
         const [root, token] = await Promise.all([
           at(business(scope), head),
           at(fence(scope), head),
@@ -316,7 +228,8 @@ export async function openPrivatePublisher(input: {
           return { root, fence: token };
         return commit([bind(fence(scope), after, before.fence)], head);
       },
-      stop: () => host.stop(),
+      stop: route.stop,
+      homePath,
       snapshot,
       resolve: at,
       readFile: (root: string, path: string) =>
@@ -344,31 +257,34 @@ export async function openPrivatePublisher(input: {
           uploadCar: deny,
         };
       },
-      async list(root: string) {
+      async list(root: string, path = "/", expected = root) {
         const entries = [];
+        const seen = new Set<string>();
         let after: string | null = null;
         do {
           const page = await privateContent.content.list({
-            target: { root, path: "/" },
+            target: { root, path },
             after,
             limit: 200,
           });
           if (
             page.rootCid !== root ||
-            page.cid !== root ||
-            (page.next !== null && page.next === after)
+            page.cid !== expected ||
+            (page.next !== null && seen.has(page.next))
           )
             throw new Error("INVALID_PRIVATE_PAGE");
           entries.push(...page.entries);
           after = page.next;
+          if (after !== null) seen.add(after);
         } while (after !== null);
         return entries;
       },
       async pins(scope: string): Promise<{ name: string; cid: string }[]> {
-        const cid = await at(`${control(scope)}/pins`, await snapshot());
+        const cid = await at(`${control(scope)}/pins`, await route.head());
         return cid === null ? [] : publisher.list(cid);
       },
       async importSource(cid: string, draft: RootClient) {
+        await verify();
         const source = await privateContent.downloadCar({
           target: { root: cid, path: "/" },
         });
@@ -384,16 +300,18 @@ export async function openPrivatePublisher(input: {
         }
       },
       async draft(base: string | null) {
+        await verify();
         const ttlMs = 300_000;
         const cid =
           base ?? (await privateContent.uploadCar(emptyDirectoryCar())).cid;
+        if (base === null) await verify();
         const draft = await privateContent.createTemporaryRoot({ cid, ttlMs });
         let valid = true;
         let renewal: Promise<unknown> | undefined;
         const timer = setInterval(() => {
           if (renewal || !valid) return;
-          renewal = draft
-            .renew(ttlMs)
+          renewal = verify()
+            .then(() => draft.renew(ttlMs))
             .catch(() => {
               valid = false;
               input.report("DEPENDENCY_FAILURE");
@@ -403,9 +321,31 @@ export async function openPrivatePublisher(input: {
             });
         }, ttlMs / 2).unref();
         return {
-          client: draft.client,
+          client: {
+            downloadCar: (input) => draft.client.downloadCar(input),
+            downloadFile: (input) => draft.client.downloadFile(input),
+            content: {
+              snapshot: () => draft.client.content.snapshot(),
+              inspect: (input) => draft.client.content.inspect(input),
+              list: (input) => draft.client.content.list(input),
+              probe: (input) => draft.client.content.probe(input),
+              async commit(change) {
+                await verify();
+                return draft.client.content.commit(change);
+              },
+            },
+            async uploadFile(bytes) {
+              await verify();
+              return draft.client.uploadFile(bytes);
+            },
+            async uploadCar(bytes) {
+              await verify();
+              return draft.client.uploadCar(bytes);
+            },
+          } satisfies RootClient,
           async candidate() {
             if (!valid) throw new BusinessError("UNAVAILABLE");
+            await verify();
             return (await draft.client.content.snapshot()).headCid;
           },
           async release() {
@@ -419,7 +359,7 @@ export async function openPrivatePublisher(input: {
     return publisher;
   } catch (error) {
     input.report("DEPENDENCY_FAILURE");
-    await host.stop();
+    await route.stop().catch(() => input.report("DEPENDENCY_FAILURE"));
     if (error instanceof BusinessError) throw error;
     throw new BusinessError("UNAVAILABLE");
   }
