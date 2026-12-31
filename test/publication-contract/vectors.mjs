@@ -394,12 +394,43 @@ async function hostVector(f, record) {
     ),
   );
   const pair = { root: candidate, fence };
-  const racers = await Promise.all([
-    host.publish("squad", blank, pair),
-    host.publish("squad", blank, pair),
+  const officialPath = "/homes/contract/squads/squad";
+  const fencePath = "/homes/contract/control/squad/fence";
+  const base = { root: other, fence: await host.token("race-base") };
+  const initialOffset = f.calls("commit");
+  assert.equal(await host.publish("squad", blank, base), true);
+  assert.deepEqual(f.commitsSince(initialOffset), [
+    {
+      expectedHead: protectedHead.headCid,
+      changes: [
+        bind(officialPath, base.root, absent),
+        bind(fencePath, base.fence, absent),
+      ],
+    },
   ]);
-  assert.deepEqual(racers.sort(), [false, true]);
+  const { headCid: raceHead } = await root.content.snapshot();
+  const alternate = {
+    root: await upload(root, "second"),
+    fence: await host.token("race-alternate"),
+  };
+  const raceOffset = f.calls("commit");
+  const racers = await Promise.all([
+    host.publish("squad", base, pair),
+    host.publish("squad", base, alternate),
+  ]);
+  assert.deepEqual(racers, [true, false]);
   const publishedHead = await root.content.snapshot();
+  assert.deepEqual(await host.pair("squad"), pair);
+  assert.deepEqual(
+    f.commitsSince(raceOffset),
+    [pair, alternate].map(({ root, fence }, index) => ({
+      expectedHead: index === 0 ? raceHead : publishedHead.headCid,
+      changes: [
+        bind(officialPath, root, equal(base.root)),
+        bind(fencePath, fence, equal(base.fence)),
+      ],
+    })),
+  );
   assert.equal(await host.publish("squad", { root: null, fence }, pair), false);
   assert.equal(
     await host.publish("squad", { root: candidate, fence: null }, pair),
@@ -420,6 +451,34 @@ async function hostVector(f, record) {
     cursor: winner.cursor,
   });
   assert.deepEqual(await host.pair("squad"), pair);
+  const beforeDrift = await root.content.snapshot();
+  const cancelOffset = f.calls("commit");
+  f.inject("commit", "barrier", {
+    effect: async () => {
+      const drift = await commit(
+        f.peer,
+        [bind(officialPath, other, equal(candidate))],
+        beforeDrift.headCid,
+      );
+      assert.deepEqual(await host.pair("squad"), { root: other, fence });
+      winner = drift;
+    },
+  });
+  const rootRaced = await host.cancel("squad", pair, next);
+  assert.equal(rootRaced, false);
+  assert.deepEqual(f.commitsSince(cancelOffset), [
+    {
+      expectedHead: beforeDrift.headCid,
+      changes: [bind(fencePath, next, equal(fence))],
+    },
+  ]);
+  assert.deepEqual(await host.pair("squad"), { root: other, fence });
+  assert.equal((await root.content.snapshot()).headCid, winner.headCid);
+  await commit(
+    f.peer,
+    [bind(officialPath, candidate, equal(other))],
+    winner.headCid,
+  );
   assert.deepEqual(await host.pins("squad"), pins);
   assert.deepEqual(await host.pair("other"), blank);
   const canceled = await host.cancel("squad", pair, next);
@@ -441,6 +500,7 @@ async function hostVector(f, record) {
     errors,
     racers,
     raced,
+    rootRaced,
     canceled,
     pins,
     pair,

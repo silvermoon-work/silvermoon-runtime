@@ -314,18 +314,27 @@ export function memoryPublisher(root) {
     root: await at(official(scope), id),
     fence: await at(fence(scope), id),
   });
-  async function commit(changes, expectedHead = null) {
-    try {
-      await root.content.commit({ changes, expectedHead });
-      return true;
-    } catch (error) {
-      if (
-        error.code === "content.pathConflict" ||
-        (expectedHead !== null && error.code === "content.headConflict")
-      )
-        return false;
-      throw error;
-    }
+  let tail = Promise.resolve();
+  function commit(changes, expectedHead) {
+    const next = tail.then(async () => {
+      const base = expectedHead ?? (await head());
+      try {
+        await root.content.commit({ changes, expectedHead: base });
+        return true;
+      } catch (error) {
+        if (
+          error.code === "content.pathConflict" ||
+          error.code === "content.headConflict"
+        )
+          return false;
+        throw error;
+      }
+    });
+    tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
   return {
     async verify(probe) {

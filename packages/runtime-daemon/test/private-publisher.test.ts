@@ -187,3 +187,48 @@ test.each(["verify", "renew"] as const)(
     expect(f.report).not.toHaveBeenCalled();
   },
 );
+
+test("ordinary release reports a renewal rejection before releasing the SDK root", async () => {
+  vi.useFakeTimers();
+  const f = await fixture();
+  const pending = Promise.withResolvers<{ expiresAt: string }>();
+  f.renew.mockReturnValueOnce(pending.promise);
+  const draft = await f.publisher.draft("base");
+  await vi.advanceTimersByTimeAsync(150_000);
+  expect(f.renew).toHaveBeenCalledExactlyOnceWith(300_000);
+  f.release.mockImplementationOnce(async () => {
+    expect(f.report).toHaveBeenCalledExactlyOnceWith("DEPENDENCY_FAILURE");
+  });
+  const first = draft.release();
+  const second = draft.release();
+  expect(f.release).not.toHaveBeenCalled();
+  pending.reject(new Error("renew failed while draining"));
+  await Promise.all([first, second]);
+  await vi.advanceTimersByTimeAsync(300_000);
+  expect(f.renew).toHaveBeenCalledTimes(1);
+  expect(f.release).toHaveBeenCalledTimes(1);
+});
+
+test("renewal precheck rejection prevents SDK renewal, writes and handoff", async () => {
+  vi.useFakeTimers();
+  const f = await fixture();
+  const draft = await f.publisher.draft("base");
+  // Read a candidate before losing the lease, as publication does before pinning.
+  await expect(draft.candidate()).resolves.toBe("candidate");
+  f.snapshot.mockRejectedValueOnce(new Error("renewal precheck failed"));
+  await vi.advanceTimersByTimeAsync(150_000);
+  expect(f.report).toHaveBeenCalledExactlyOnceWith("DEPENDENCY_FAILURE");
+  expect(f.renew).not.toHaveBeenCalled();
+  await expect(draft.candidate()).rejects.toMatchObject({
+    code: "UNAVAILABLE",
+  });
+  await expect(draft.client.uploadFile(Buffer.from("x"))).rejects.toMatchObject(
+    {
+      code: "UNAVAILABLE",
+    },
+  );
+  await expect(draft.handoff()).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  expect(f.uploadFile).not.toHaveBeenCalled();
+  expect(f.release).toHaveBeenCalledTimes(1);
+  expect(vi.getTimerCount()).toBe(0);
+});

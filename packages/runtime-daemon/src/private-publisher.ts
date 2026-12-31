@@ -293,7 +293,6 @@ export async function openPrivatePublisher(
         let valid = true;
         let renewal: Promise<void> | undefined;
         let closing: Promise<void> | undefined;
-        let handingOff = false;
         function assertUsable() {
           if (!valid || closing) throw new BusinessError("UNAVAILABLE");
           route.assertActive();
@@ -313,7 +312,7 @@ export async function openPrivatePublisher(
             .catch(() => {
               valid = false;
               clearInterval(timer);
-              if (!closing || handingOff) input.report("DEPENDENCY_FAILURE");
+              input.report("DEPENDENCY_FAILURE");
             })
             .finally(() => {
               renewal = undefined;
@@ -350,7 +349,6 @@ export async function openPrivatePublisher(
           },
           release,
           async handoff() {
-            handingOff = true;
             await release();
             if (!valid) throw new BusinessError("UNAVAILABLE");
             route.assertActive();
