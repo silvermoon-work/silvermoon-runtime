@@ -324,6 +324,7 @@ test.each([
 test.each([
   "missing",
   "foreign-fence",
+  "received-divergence",
   "torn-pending",
   "published",
   "canceled",
@@ -368,6 +369,19 @@ test.each([
         store.finish(entry, base, plan);
       }
       setPair("stable", "stable-root", "stable-fence");
+      if (kind === "received-divergence") {
+        setPair("checked", "checked-root", "checked-fence");
+        store.claim({
+          key: "received",
+          scope: "new-scope",
+          timestamp: 101,
+          retainUntil: 200,
+          fingerprint: "received",
+          attempt: "received",
+          inputs: null,
+        });
+        setPair("new-scope", "unexpected-root", "unexpected-fence");
+      }
       if (kind === "foreign-fence") setPair("checked", null, "foreign");
       if (
         kind === "published" ||

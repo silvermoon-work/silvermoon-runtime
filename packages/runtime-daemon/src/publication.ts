@@ -80,7 +80,8 @@ export function resumePairMatches(
 ) {
   if (pending?.base && !sameCheckpoint(checkpoint, pending.base)) return false;
   if (same(checkpoint, actual)) return true;
-  const prepared = pending && preparedPublication(pending);
+  const prepared =
+    pending && pending.state !== "received" && preparedPublication(pending);
   if (!prepared) return false;
   const { base, candidate, fence, cancel } = prepared;
   return (

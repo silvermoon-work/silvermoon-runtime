@@ -280,7 +280,7 @@ export function bindingEvidence(db: DatabaseSync) {
       .map((row) => ({ scope: text(row.scope), ...decodeCheckpoint(row) })),
     pending: db
       .prepare(
-        "SELECT * FROM requests WHERE state IN ('prepared','unknown') ORDER BY t,key",
+        "SELECT * FROM requests WHERE state IN ('received','prepared','unknown') ORDER BY t,key",
       )
       .all()
       .map(decodeEntry),
