@@ -55,6 +55,10 @@ test(
         ),
         /contract guard: real dependency/,
       );
+      await assert.rejects(
+        import(new URL("../publication-host.mjs?r4-probe", import.meta.url)),
+        /contract guard: real dependency.*publication-host\.mjs/,
+      );
       assert.throws(
         () => childProcess.spawn(process.execPath, ["-v"]),
         /contract guard: subprocess/,
