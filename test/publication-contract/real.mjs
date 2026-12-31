@@ -1,57 +1,85 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { openPrivatePublisher } from "../../packages/runtime-daemon/dist/private-publisher.js";
+import {
+  fixtureHostFactories,
+  hostClient,
+  L1Host,
+} from "../publication-managed-fixture.mjs";
+import { publicationKernelOptions } from "../publication-kernel.mjs";
 import { makeFixture } from "./fixture.mjs";
 
 export async function realFactory() {
   const ipab = process.env.SM_IPAB;
   assert.ok(ipab, "SM_IPAB must point to the workflow's built pinned checkout");
-  const load = (name) =>
-    import(
-      pathToFileURL(join(ipab, "packages", name, "dist", "index.js")).href
-    );
-  const [{ L1Host }, { L1IpcClient, ensureSecureDirectory }, kernel] =
-    await Promise.all([
-      load("host"),
-      load("host-client"),
-      import("../publication-kernel.mjs"),
-    ]);
-  const options = await kernel.publicationKernelOptions(ipab);
-  return () =>
-    makeFixture({
-      async connect({ home, initialize, wrapRoot }) {
+  const options = await publicationKernelOptions(ipab);
+  return () => {
+    let host;
+    let identity;
+    return makeFixture({
+      async connect({ home, initialize, wrapCommit }) {
         const stateDir = join(home, "publication-host");
-        if (initialize) await ensureSecureDirectory(stateDir);
-        const peer = () => new L1IpcClient({ stateDir });
-        let raw;
-        const publisher = await openPrivatePublisher({
-          home,
-          homeId: "contract",
-          initialize,
-          report: (code) => process.stderr.write(`${code}\n`),
-          factories: {
-            createStateDirectory: ensureSecureDirectory,
-            createHost: (stateDir) =>
-              new L1Host({
-                stateDir,
-                initTrust: true,
-                maintenanceIntervalMs: 0,
-                ...options,
-              }),
-            createClient() {
-              const { endpoint, localContent } = peer();
-              raw = localContent.private;
-              return {
-                endpoint,
-                localContent: { private: wrapRoot(raw) },
-              };
-            },
-          },
+        if (host) await host.stop();
+        else await hostClient.ensureSecureDirectory(stateDir);
+        host = new L1Host({
+          stateDir,
+          initTrust: true,
+          maintenanceIntervalMs: 0,
+          ...options,
         });
-        return { publisher, raw, peer: () => peer().localContent.private };
+        await host.start();
+        let binding;
+        const factories = fixtureHostFactories(stateDir, (client) => {
+          async function capture(open) {
+            binding = await open;
+            identity = binding.identity;
+            return { ...binding, commit: wrapCommit(binding.commit) };
+          }
+          return {
+            initialize: (...args) => capture(client.initialize(...args)),
+            resume: (...args) => capture(client.resume(...args)),
+            close: () => client.close(),
+          };
+        });
+        const { content: port } = await factories.openLocalContent();
+        const publisher = await openPrivatePublisher({
+          intent: initialize
+            ? { kind: "initialize", homeId: "contract", initId: randomUUID() }
+            : { kind: "resume", expected: identity },
+          factories,
+          verifyOwner: async () => {},
+          report: (code) => process.stderr.write(`${code}\n`),
+        });
+        async function fixed({ target, ...input }) {
+          const root = target.root ?? (await binding.snapshot()).headCid;
+          return { ...input, target: { ...target, root } };
+        }
+        const raw = {
+          ...port,
+          content: {
+            async snapshot() {
+              const { headCid, cursor } = await binding.snapshot();
+              return { headCid, cursor };
+            },
+            inspect: async (input) => port.content.inspect(await fixed(input)),
+            list: async (input) => port.content.list(await fixed(input)),
+            probe: port.content.probe,
+            commit: async ({ expectedHead, changes }) =>
+              binding.commit({
+                expectedHead:
+                  expectedHead ?? (await binding.snapshot()).headCid,
+                changes,
+              }),
+          },
+          downloadCar: async (input) => port.downloadCar(await fixed(input)),
+          downloadFile: async (input) => port.downloadFile(await fixed(input)),
+        };
+        // A competing write uses the same exclusive binding, without the fault wrapper.
+        return { publisher, raw, peer: () => raw };
       },
+      stop: () => host?.stop(),
       clock: {
         wallTolerance: 50,
         now: Date.now,
@@ -70,4 +98,5 @@ export async function realFactory() {
         },
       },
     });
+  };
 }
