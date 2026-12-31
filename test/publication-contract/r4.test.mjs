@@ -30,6 +30,11 @@ test("R4: publication business contracts", { timeout: 15_000 }, async (t) => {
         await t.test(`H35: ${kind}/${machine ? "json" : "text"}`, () =>
           presetFault(kind, machine),
         );
+    const { presetRoundtrip } = await import("./r4-cli-roundtrip.mjs");
+    await t.test(
+      "H35: CLI import, export, Wiki bytes and wait",
+      presetRoundtrip,
+    );
     const { recoverOriginalDelta, rejectLostContinuity } =
       await import("./r4-journal.mjs");
     await t.test("H41: prepared write loses continuity", () =>

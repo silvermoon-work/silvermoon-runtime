@@ -61,6 +61,9 @@ export class TaskCore extends FixtureCore {
         case "task.setTitle":
           tasks[taskId].title = title;
           break;
+        case "task.setDescription":
+          tasks[taskId].description = item.action.description;
+          break;
         case "task.setWorkspace":
           tasks[taskId].workspace = workspace;
           break;
@@ -84,6 +87,11 @@ export class TaskCore extends FixtureCore {
           break;
         case "task.activate":
           tasks[taskId].status = "active";
+          break;
+        case "task.close":
+          assert.deepEqual(item.action.resolution, { kind: "obsolete" });
+          assert.equal(item.action.reason, "No delivery required.");
+          tasks[taskId].status = "closed";
           break;
         case "task.raiseAndon":
           assert.equal(actor.kind, "runner");

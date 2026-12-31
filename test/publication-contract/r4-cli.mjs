@@ -10,7 +10,7 @@ import { memoryRoot } from "./memory.mjs";
 import { managedMemoryPublisher } from "./r4-memory.mjs";
 import { openLightRuntime } from "./r4-runtime.mjs";
 
-async function smallPreset(home) {
+export async function smallPreset(home) {
   const dir = join(home, "small");
   const entries = [
     {
@@ -86,7 +86,6 @@ export async function presetFault(kind, machine) {
   let squadId;
   const cidByLease = new Map();
   try {
-    const from = await smallPreset(home);
     runtime = await openLightRuntime({
       home,
       clock,
@@ -122,6 +121,7 @@ export async function presetFault(kind, machine) {
         },
       },
     });
+    const from = await smallPreset(home);
     const issue = (squadIds, bootstrap = false) =>
       runtime.grants.issue({
         actor: "Assistant",

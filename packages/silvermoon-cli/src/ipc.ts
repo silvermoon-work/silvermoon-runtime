@@ -19,6 +19,7 @@ import {
 
 const windows = process.platform === "win32";
 const headMs = 10_000;
+const writeBatchHeadMs = 30_000;
 const idleMs = 30_000;
 const maxFrame = 65_536;
 
@@ -197,6 +198,7 @@ export async function connect(
     accept: string,
     serialized: string,
     signal: AbortSignal,
+    responseDeadlineMs = headMs,
   ) {
     let socketPath: string;
     try {
@@ -234,7 +236,7 @@ export async function connect(
       });
       const timer = setTimeout(
         () => req.destroy(new HostError("IPC_TIMEOUT")),
-        headMs,
+        responseDeadlineMs,
       );
       req.on("error", (error) => {
         clearTimeout(timer);
@@ -304,8 +306,19 @@ export async function connect(
   }
   return {
     binding: { home: physical, principal, dispatch: null },
-    async rpc(_req, signal, serialized) {
-      const res = await post("/rpc", "application/json", serialized, signal);
+    async rpc(req, signal, serialized) {
+      // Write batches validate and publish all child operations before replying.
+      const deadline =
+        req.method === "batch" && req.params.mode.kind === "write"
+          ? writeBatchHeadMs
+          : headMs;
+      const res = await post(
+        "/rpc",
+        "application/json",
+        serialized,
+        signal,
+        deadline,
+      );
       try {
         return await json(res);
       } finally {

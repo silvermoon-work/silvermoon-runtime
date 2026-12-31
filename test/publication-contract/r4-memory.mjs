@@ -20,7 +20,12 @@ export function managedMemoryPublisher(root) {
   }
   return {
     ...memoryPublisher(root),
-    identity: "memory-contract",
+    identity: {
+      owner: "runtime",
+      homeId: "contract",
+      deviceId: "memory-contract",
+      rootId: "memory-private-root",
+    },
     snapshot,
     resolve,
     readFile,

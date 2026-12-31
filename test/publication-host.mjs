@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { fork, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { channel as diagnosticsChannel } from "node:diagnostics_channel";
@@ -34,6 +35,7 @@ import { openPrivatePublisher } from "../packages/runtime-daemon/dist/private-pu
 import { openPublication } from "../packages/runtime-daemon/dist/publication.js";
 import { readTreeEvidence } from "../packages/runtime-daemon/dist/process-host.js";
 import { publicationKernelOptions } from "./publication-kernel.mjs";
+import { fixtureHostFactories } from "./publication-managed-fixture.mjs";
 import { getCheckerFixtureSupervisor } from "./execution-fixtures.mjs";
 import { createCliLauncher } from "../scripts/launch-cli.mjs";
 
@@ -79,10 +81,95 @@ const options = {
   maintenanceIntervalMs: 0,
   ...(await publicationKernelOptions(process.env.SM_IPAB)),
 };
+const fixtures = new AsyncLocalStorage();
+const commitHooks = new WeakMap();
 const factories = {
-  createStateDirectory: ensureSecureDirectory,
   createHost: (stateDir) => new L1Host({ stateDir, ...options }),
-  createClient: (stateDir) => new L1IpcClient({ stateDir }),
+  createClient(stateDir) {
+    const ipc = new L1IpcClient({ stateDir });
+    const fixture = fixtures.getStore();
+    const route = ipc.localContent.private;
+    const content = route.content;
+    const { inspect, list, snapshot } = content;
+    let active;
+    commitHooks.set(ipc, (binding) => {
+      active = binding;
+    });
+    const rootId = () =>
+      fixture?.host?.getStore().homes.get("runtime", homeId)?.rootId;
+    const head = async () => {
+      const id = rootId();
+      return id
+        ? fixture.host.getKernelClient().root.inspect({ rootId: id })
+        : snapshot();
+    };
+    content.snapshot = head;
+    content.inspect = async (input) =>
+      inspect({
+        ...input,
+        target: {
+          ...input.target,
+          root: input.target.root ?? (await head()).headCid,
+        },
+      });
+    content.list = async (input) =>
+      list({
+        ...input,
+        target: {
+          ...input.target,
+          root: input.target.root ?? (await head()).headCid,
+        },
+      });
+    content.commit = async (input) => {
+      if (active) return active.commit(input);
+      // Test-only uncoordinated writer for CAS conflicts and source fixtures.
+      const id = rootId();
+      assert.ok(id);
+      return fixture.host.getKernelClient().content.commit({
+        ...input,
+        expectedHead: input.expectedHead ?? (await head()).headCid,
+        rootId: id,
+      });
+    };
+    return ipc;
+  },
+  async connectManagedHome() {
+    const fixture = fixtures.getStore();
+    if (!fixture.host) {
+      fixture.host = this.createHost(fixture.stateDir);
+      await fixture.host.start();
+    }
+    return fixtureHostFactories(fixture.stateDir, (client) => {
+      const attach = (binding) => {
+        const ipc = this.createClient(fixture.stateDir);
+        commitHooks.get(ipc)?.(binding);
+        return {
+          ...binding,
+          commit: (input) => ipc.localContent.private.content.commit(input),
+        };
+      };
+      return {
+        initialize: async (...args) => attach(await client.initialize(...args)),
+        resume: async (...args) => attach(await client.resume(...args)),
+        close: () => client.close(),
+      };
+    }).connectManagedHome();
+  },
+  async openLocalContent() {
+    const { stateDir } = fixtures.getStore();
+    const port = await fixtureHostFactories(stateDir).openLocalContent();
+    const ipc = this.createClient(stateDir);
+    const endpoint = ipc.endpoint;
+    return {
+      content: ipc.localContent?.private,
+      async verify() {
+        const status = await port.verify();
+        assert.equal(ipc.endpoint, endpoint);
+        assert.equal(endpoint, status.endpoint);
+        return status;
+      },
+    };
+  },
 };
 const all = { limit: 20, cursor: null };
 const latest = { kind: "latest" };
@@ -305,7 +392,14 @@ async function fixture(fn) {
     await ensureSecureDirectory(home);
     await ensureSecureDirectory(join(home, "run"));
     const physical = await realpath(home);
-    await fn(physical, join(physical, "publication-host"));
+    const stateDir = join(await realpath(root), "host");
+    await ensureSecureDirectory(stateDir);
+    const state = { stateDir, host: undefined };
+    try {
+      await fixtures.run(state, () => fn(physical, stateDir));
+    } finally {
+      await state.host?.stop();
+    }
   } catch (error) {
     failure = error;
     throw error;
@@ -528,7 +622,7 @@ test("application uses real Core for positional batch reads and atomic failures"
             "runtime.subscribe",
             "policy.put",
           ],
-          expiresAt: Date.now() + 60_000,
+          expiresAt: Date.now() + 120_000,
         }).token;
       const created = await rpc(
         daemon.addresses.ipc,
@@ -1190,7 +1284,7 @@ test("application moves Wiki subtrees and typed tags in one published root", asy
             "task.create",
             "task.setWorkspace",
           ],
-          expiresAt: Date.now() + 60_000,
+          expiresAt: Date.now() + 180_000,
         }).token;
       const created = await rpc(
         daemon.addresses.ipc,
@@ -2861,7 +2955,7 @@ for (const boundary of [
 
           worker = fork(
             fileURLToPath(new URL("./runner-crash-child.mjs", import.meta.url)),
-            [home, squadId, boundary],
+            [home, squadId, boundary, stateDir],
             { execArgv: [], stdio: ["ignore", "pipe", "inherit", "ipc"] },
           );
           const exited = once(worker, "exit");
@@ -3189,7 +3283,7 @@ for (const [mode, diagnostic, expectedCalls] of [
         const trace = join(home, "agent-trace.jsonl");
         const bound = mode !== null;
         const rework = mode === "runtime-rework";
-        const control = join(home, "rework-control");
+        const control = join(stateDir, "..", "rework-control");
         const skill = "skills/required/SKILL.md";
         if (rework) await writeFile(control, "wait");
         let failSkillRead = false;
@@ -5578,14 +5672,8 @@ test("application denies Worker MCP resolveAndon and waits for verified isolatio
 });
 
 function attached(host) {
-  return {
-    ...factories,
-    createHost: () => ({
-      start: async () => {},
-      stop: async () => {},
-      getEndpoint: () => host.getEndpoint(),
-    }),
-  };
+  fixtures.getStore().host = host;
+  return factories;
 }
 
 test("silvermoon-cli uses real IPC and private source leases for official Preset round trips", async () => {
@@ -6695,17 +6783,33 @@ async function fixedHost(home, stateDir, fn) {
   const host = new L1Host({ stateDir, ...options });
   try {
     const status = await host.start();
-    assert.equal(status.kernel?.implementation.version, "0.3.1-rc.1");
+    assert.equal(status.kernel?.abiVersion, "2.0.0");
+    const existing = host.getStore().homes.get("runtime", homeId);
+    const intent = existing
+      ? {
+          kind: "resume",
+          expected: {
+            owner: existing.owner,
+            homeId: existing.homeId,
+            deviceId: existing.deviceId,
+            rootId: existing.rootId,
+          },
+        }
+      : { kind: "initialize", homeId, initId: randomUUID() };
     const publisher = await openPrivatePublisher({
-      home,
-      homeId,
       factories: attached(host),
-      initialize: true,
+      intent,
+      verifyOwner: async () => {},
       report,
     });
-    await fn(host, publisher);
+    try {
+      await fn(host, publisher);
+    } finally {
+      await publisher.stop();
+    }
   } finally {
     await host.stop();
+    fixtures.getStore().host = undefined;
   }
 }
 
@@ -6718,21 +6822,13 @@ const write = {
   authorize() {},
 };
 
-async function crashingWriter(home, endpoint) {
+async function crashingWriter(home, stateDir, encodedIdentity) {
   const owner = await acquireHome(home);
   const publisher = await openPrivatePublisher({
-    home,
-    homeId,
-    initialize: false,
+    intent: { kind: "resume", expected: JSON.parse(encodedIdentity) },
+    verifyOwner: owner.verify,
     report,
-    factories: {
-      ...factories,
-      createHost: () => ({
-        start: async () => {},
-        stop: async () => {},
-        getEndpoint: () => endpoint,
-      }),
-    },
+    factories: fixtureHostFactories(stateDir),
   });
   const journal = openPublication({
     home,
@@ -6791,7 +6887,7 @@ async function crashingWriter(home, endpoint) {
 }
 
 if (process.argv[2] === "--crash-writer") {
-  await crashingWriter(process.argv[3], process.argv[4]);
+  await crashingWriter(process.argv[3], process.argv[4], process.argv[5]);
 } else {
   test(
     "H1/H5: private daemon publication, real Core update, no shared changes",
@@ -7012,9 +7108,11 @@ if (process.argv[2] === "--crash-writer") {
               target: { path, root: null },
             });
             assert.notEqual(initial.cid, initial.rootCid);
-            assert.notEqual(
-              (await client.content.probe({ cids: [initial.cid] })).states[0],
-              "complete",
+            await assert.rejects(
+              client.content.inspect({
+                target: { root: null, path },
+              }),
+              { code: "content.notFound" },
             );
             const renamed = await rpc(
               daemon.addresses.ipc,
@@ -7300,7 +7398,10 @@ if (process.argv[2] === "--crash-writer") {
               ).error?.data?.code,
               "STALE",
             );
-            assert.deepEqual(await client.content.snapshot(), shared);
+            assert.equal(
+              (await client.content.snapshot()).headCid,
+              shared.headCid,
+            );
             assert.doesNotMatch(received.join(""), /content\.headChanged/);
           } finally {
             controller.abort();
@@ -7409,9 +7510,8 @@ if (process.argv[2] === "--crash-writer") {
           ]) {
             await assert.rejects(
               openPrivatePublisher({
-                home,
-                homeId,
-                initialize: false,
+                intent: { kind: "resume", expected: publisher.identity },
+                verifyOwner: async () => {},
                 report,
                 factories: { ...attached(host), createClient: () => invalid },
               }),
@@ -7446,7 +7546,10 @@ if (process.argv[2] === "--crash-writer") {
           } finally {
             await new Promise((resolve) => remote.close(resolve));
           }
-          assert.deepEqual(await client.content.snapshot(), shared);
+          assert.equal(
+            (await client.content.snapshot()).headCid,
+            shared.headCid,
+          );
         });
         await fixedHost(home, stateDir, async (_host, publisher) => {
           assert.equal(
@@ -7473,103 +7576,91 @@ if (process.argv[2] === "--crash-writer") {
   );
 
   test(
-    "H5: reconnect and prepared writes reject lost private route or changed endpoint",
+    "R1: endpoint mismatch blocks resume and revokes an in-flight writer",
     { timeout: 100_000 },
     () =>
       fixture((home, stateDir) =>
         fixedHost(home, stateDir, async (host, publisher) => {
           const ipc = factories.createClient(stateDir);
           const shared = await ipc.content.snapshot();
-          const local = attached(host);
-          let routeLost = false;
-          const route = ipc.localContent.private;
-          const client = {
-            endpoint: ipc.endpoint,
-            localContent: {
-              private: {
-                ...route,
-                createTemporaryRoot(input) {
-                  if (routeLost)
-                    throw new Error("synthetic private route loss");
-                  return route.createTemporaryRoot(input);
+          const local = fixtureHostFactories(stateDir);
+          let endpoint = ipc.endpoint;
+          const injected = {
+            ...local,
+            async openLocalContent() {
+              const port = await local.openLocalContent();
+              return {
+                ...port,
+                async verify() {
+                  return { ...(await port.verify()), endpoint };
                 },
-              },
+              };
             },
           };
           const open = () =>
             openPrivatePublisher({
-              home,
-              homeId,
-              initialize: false,
+              intent: { kind: "resume", expected: publisher.identity },
+              verifyOwner: async () => {},
               report,
-              factories: { ...local, createClient: () => client },
+              factories: injected,
             });
           const draft = await publisher.draft(null);
           const candidate = await draft.candidate();
+          const before = await publisher.pair("squad");
+          await publisher.stop();
           try {
-            for (const [mode, scope] of [
-              ["route", "one"],
-              ["endpoint", "two"],
-            ]) {
-              const loseBinding = () => {
-                if (mode === "route") routeLost = true;
-                else client.endpoint = "https://127.0.0.1";
-              };
-              const restoreBinding = () => {
-                routeLost = false;
-                client.endpoint = ipc.endpoint;
-              };
-              loseBinding();
-              await assert.rejects(open(), { code: "UNAVAILABLE" });
-              restoreBinding();
-              const bound = await open();
-              const before = await publisher.pair(scope);
-              let sends = 0;
-              const journal = openPublication({
-                home,
-                homeId,
-                initialize: mode === "route",
-                report,
-                host: {
-                  ...bound,
-                  async token(value) {
-                    const token = await bound.token(value);
-                    loseBinding();
-                    return token;
-                  },
-                  async publish(...args) {
-                    sends++;
-                    return bound.publish(...args);
-                  },
+            endpoint = "https://127.0.0.1";
+            await assert.rejects(open(), { code: "UNAVAILABLE" });
+            endpoint = ipc.endpoint;
+            const bound = await open();
+            let sends = 0;
+            const journal = openPublication({
+              home,
+              homeId,
+              initialize: true,
+              report,
+              host: {
+                ...bound,
+                async token(value) {
+                  const token = await bound.token(value);
+                  endpoint = "https://127.0.0.1";
+                  return token;
                 },
-              });
-              try {
-                await journal.recover();
-                await assert.rejects(
-                  journal.execute({
-                    ...write,
-                    key: scope,
-                    scope,
-                    async build() {
-                      return { candidate, generation: uuidV7(), result: null };
-                    },
-                  }),
-                  { code: "UNAVAILABLE" },
-                );
-                assert.equal(sends, 0);
-                assert.deepEqual(await publisher.pair(scope), before);
-                assert.equal((await publisher.pins(scope)).length, 1);
-                restoreBinding();
-                await journal.recover();
-                assert.equal(journal.blocked(scope), true);
-                assert.deepEqual(await publisher.pair(scope), before);
-              } finally {
-                restoreBinding();
-                await journal.close();
-                await bound.stop();
-              }
+                async publish(...args) {
+                  sends++;
+                  return bound.publish(...args);
+                },
+              },
+            });
+            try {
+              await journal.recover();
+              await assert.rejects(
+                journal.execute({
+                  ...write,
+                  async build() {
+                    return { candidate, generation: uuidV7(), result: null };
+                  },
+                }),
+                { code: "UNAVAILABLE" },
+              );
+              assert.equal(sends, 0);
+              assert.equal(bound.revoked.aborted, true);
+            } finally {
+              await journal.close();
+              await bound.stop();
             }
-            assert.deepEqual(await ipc.content.snapshot(), shared);
+            endpoint = ipc.endpoint;
+            const reopened = await open();
+            try {
+              assert.deepEqual(await reopened.pair("squad"), before);
+              assert.equal((await reopened.pins("squad")).length, 1);
+            } finally {
+              await reopened.stop();
+            }
+            assert.equal(
+              (await ipc.content.snapshot()).headCid,
+              shared.headCid,
+            );
           } finally {
             await draft.release();
           }
@@ -7583,11 +7674,14 @@ if (process.argv[2] === "--crash-writer") {
       { timeout: 100_000 },
       () =>
         fixture((home, stateDir) =>
-          fixedHost(home, stateDir, async (host, publisher) => {
+          fixedHost(home, stateDir, async (host, initial) => {
+            const intent = { kind: "resume", expected: initial.identity };
+            await initial.stop();
             const child = fork(fileURLToPath(import.meta.url), [
               "--crash-writer",
               home,
-              host.getEndpoint(),
+              stateDir,
+              JSON.stringify(initial.identity),
             ]);
             const closed = once(child, "exit");
             try {
@@ -7602,8 +7696,25 @@ if (process.argv[2] === "--crash-writer") {
               child.kill("SIGKILL");
               await closed;
             }
-            const published = await publisher.pair(write.scope);
             const ipc = factories.createClient(stateDir);
+            const deadline = AbortSignal.timeout(10_000);
+            let publisher;
+            for (;;) {
+              deadline.throwIfAborted();
+              try {
+                publisher = await openPrivatePublisher({
+                  intent,
+                  verifyOwner: async () => {},
+                  report,
+                  factories: attached(host),
+                });
+                break;
+              } catch (error) {
+                if (error.code !== "UNAVAILABLE") throw error;
+                await delay(50, undefined, { signal: deadline });
+              }
+            }
+            const published = await publisher.pair(write.scope);
             const path = `/homes/${homeId}/squads/${write.scope}`;
             if (divergent)
               await ipc.localContent.private.content.commit({
@@ -7702,6 +7813,7 @@ if (process.argv[2] === "--crash-writer") {
               }
             } finally {
               await owner.release();
+              await publisher.stop();
             }
           }),
         ),

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -63,7 +63,18 @@ export async function openLightRuntime({
       startBusiness,
       workerHost,
     },
-    openHost,
+    async (intent) => {
+      const host = await openHost(intent);
+      const lifetime = new AbortController();
+      return {
+        ...host,
+        revoked: lifetime.signal,
+        async stop() {
+          lifetime.abort();
+          await host.stop();
+        },
+      };
+    },
   );
   const gateway = new Gateway({
     application: runtime.application,
@@ -140,7 +151,7 @@ export async function lightCase(
     };
     await operation({
       ...runtime,
-      home,
+      home: await realpath(home),
       root,
       host,
       reports,

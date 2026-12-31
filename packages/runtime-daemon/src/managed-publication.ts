@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { actions, uuidTime } from "@silvermoon-ai/runtime-protocol";
@@ -11,13 +11,15 @@ import {
   canonical,
   uuidV7,
 } from "./gateway.js";
+import { openPrivatePublisher, type RootClient } from "./private-publisher.js";
 import {
-  openPrivatePublisher,
+  validHomeId,
   type HostFactories,
-  type RootClient,
-} from "./private-publisher.js";
-import { openPublication } from "./publication.js";
-import type { FactWrite } from "./publication-store.js";
+  type OpenIntent,
+} from "./managed-host.js";
+import { publicationIntent } from "./publication-binding.js";
+import { openPublication, resumePairMatches } from "./publication.js";
+import { readFactStore, type FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
 import { parseJson } from "./input.js";
@@ -134,6 +136,7 @@ function terminatesDispatch(method: Call["request"]["method"]) {
 export type PublicationConfig = {
   homeId: string;
   initialize?: boolean;
+  recoverInitialization?: boolean;
   host: HostFactories;
   core?: CoreModule;
   runner?: boolean;
@@ -292,17 +295,14 @@ export function managedPublication(
   report: PublicationReport,
   runtime: ManagedRuntime,
 ) {
-  return assembleManagedPublication(home, config, report, runtime, async () => {
-    if (config.initialize)
-      await config.host.createStateDirectory(join(home, "publication-host"));
-    return openPrivatePublisher({
-      home,
-      homeId: config.homeId,
-      initialize: config.initialize === true,
+  return assembleManagedPublication(home, config, report, runtime, (intent) =>
+    openPrivatePublisher({
+      intent,
       factories: config.host,
+      verifyOwner: runtime.verifyOwner,
       report,
-    });
-  });
+    }),
+  );
 }
 
 export async function assembleManagedPublication(
@@ -318,7 +318,7 @@ export async function assembleManagedPublication(
     startBusiness,
     workerHost,
   }: ManagedRuntime,
-  openHost: () => Promise<ManagedHost>,
+  openHost: (intent: OpenIntent) => Promise<ManagedHost>,
 ) {
   await verifyOwner();
   if (config.runner && !config.core) throw new BusinessError("UNAVAILABLE");
@@ -338,43 +338,69 @@ export async function assembleManagedPublication(
     !Number.isSafeInteger(futureSkewMs) ||
     futureSkewMs < 0 ||
     futureSkewMs > 300_000 ||
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(config.homeId)
+    !validHomeId(config.homeId)
   )
     throw new BusinessError("UNAVAILABLE");
-  if (config.initialize) {
-    for (const name of ["runtime.sqlite", "publication-host"]) {
-      await lstat(join(home, name)).then(
-        () => {
-          throw new BusinessError("UNAVAILABLE");
-        },
-        (error: unknown) => {
-          if (!(
-            error instanceof Error &&
-            "code" in error &&
-            error.code === "ENOENT"
-          ))
-            throw error;
-        },
-      );
-    }
-  }
-  const host = await openHost();
+  const opening = await publicationIntent({ ...config, home }).catch(
+    (error: unknown) => {
+      report("DEPENDENCY_FAILURE");
+      if (
+        error instanceof Error &&
+        error.message === "PUBLICATION_BINDING_MIGRATION_REQUIRED"
+      )
+        throw error;
+      throw new BusinessError("UNAVAILABLE");
+    },
+  );
+  const host = await openHost(opening.intent);
   let publication: ReturnType<typeof openPublication> | undefined;
   try {
+    const encoded = canonical([config.homeId, host.identity]);
+    const head = await host.snapshot();
+    if (opening.saved) {
+      const { checkpoints, pending } = opening.saved;
+      const byScope = new Map(checkpoints.map((row) => [row.scope, row]));
+      const inFlight = new Map<string, (typeof pending)[number]>();
+      for (const entry of pending) {
+        if (inFlight.has(entry.scope)) throw new BusinessError("UNAVAILABLE");
+        inFlight.set(entry.scope, entry);
+        if (!byScope.has(entry.scope))
+          byScope.set(entry.scope, {
+            scope: entry.scope,
+            root: null,
+            fence: null,
+            generation: null,
+          });
+      }
+      for (const [scope, checkpoint] of byScope) {
+        const pair = await host.pair(scope, head);
+        if (!resumePairMatches(checkpoint, pair, inFlight.get(scope)))
+          throw new BusinessError("UNAVAILABLE");
+      }
+      if (
+        opening.saved.encoded !== encoded ||
+        !readFactStore(
+          home,
+          (_, current, fileId) =>
+            current === encoded && fileId === opening.saved?.fileId,
+        )
+      )
+        throw new BusinessError("UNAVAILABLE");
+    }
+    await verifyOwner();
+    if ((await host.snapshot()) !== head)
+      throw new BusinessError("UNAVAILABLE");
     const journal = openPublication({
       home,
-      homeId: canonical([config.homeId, host.identity]),
-      host: {
-        ...host,
-        async verify(probe) {
-          await verifyOwner();
-          await host.verify(probe);
-        },
-      },
-      initialize: config.initialize === true,
+      homeId: encoded,
+      host,
+      initialize: opening.intent.kind === "initialize",
       report,
     });
     publication = journal;
+    if (readFactStore(home, (_, current) => current) !== encoded)
+      throw new BusinessError("UNAVAILABLE");
+    await opening.clear();
     await journal.recover(async (blocked) => {
       await config.restore?.(blocked);
       await restoreIndexes({
@@ -2227,6 +2253,15 @@ export async function assembleManagedPublication(
       await Promise.all([...checks.values()].map(({ done }) => done));
       await Promise.all([...workers.values()].map(({ done }) => done));
     };
+    host.revoked.addEventListener(
+      "abort",
+      () => {
+        clearInterval(timer);
+        clearInterval(isolationTimer);
+        void stopRunner().catch(() => report("DEPENDENCY_FAILURE"));
+      },
+      { once: true },
+    );
     return {
       driver,
       application: app?.application,
@@ -2557,13 +2592,20 @@ export async function assembleManagedPublication(
         clearInterval(isolationTimer);
         await maintenance;
         await isolationMaintenance;
-        await journal.close();
-        await host.stop();
+        try {
+          await journal.close();
+        } finally {
+          await host.stop();
+        }
       },
     };
   } catch (error) {
-    await publication?.close();
-    await host.stop();
+    report("DEPENDENCY_FAILURE");
+    try {
+      await publication?.close();
+    } finally {
+      await host.stop().catch(() => report("DEPENDENCY_FAILURE"));
+    }
     throw error;
   }
 }

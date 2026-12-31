@@ -32,6 +32,15 @@ export { spawnSquad } from "./squad-process.js";
 export { SquadVersions } from "./versions.js";
 export { routeServices } from "./services.js";
 export type { PublicationConfig, Rollback } from "./managed-publication.js";
+export {
+  managedHostFactories,
+  type HostFactories,
+  type Identity,
+} from "./managed-host.js";
+export {
+  migratePublicationBinding,
+  type PublicationMigrationManifest,
+} from "./publication-migration.js";
 export type { CoreModule } from "./application-core.js";
 export type { ExecutionFact } from "./application.js";
 

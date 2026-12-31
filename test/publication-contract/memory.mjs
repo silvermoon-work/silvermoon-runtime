@@ -191,7 +191,7 @@ export function memoryRoot(clock, carFixtures = []) {
               !nodes.has(change.cid) &&
               !staged.has(change.cid)
             )
-              fail("content.incomplete");
+              fail("content.notFound");
             if (change.kind === "remove" && old === null) continue;
             next = update(
               next,
