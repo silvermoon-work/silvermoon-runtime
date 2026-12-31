@@ -280,15 +280,41 @@ if (process.argv[2] === "--resume-child") {
         await assert.rejects(start(legacy, ids[0]), {
           message: "PUBLICATION_BINDING_MIGRATION_REQUIRED",
         });
-        await assert.rejects(
-          migratePublicationBinding({
-            home: legacy,
-            host: factories,
-            manifest: { ...manifest, scopes: scopes.slice(1) },
-          }),
-          { message: "PUBLICATION_MIGRATION_MISMATCH" },
-        );
-        assert.deepEqual(await readFile(dbPath), before);
+        const [scope] = scopes;
+        const changedScope = (change) => [
+          { ...scope, ...change },
+          ...scopes.slice(1),
+        ];
+        for (const change of [
+          { oldDeviceId: "wrong-source" },
+          { scopes: scopes.slice(1) },
+          { scopes: [...scopes, { ...scope, scope: "extra-scope" }] },
+          { scopes: changedScope({ generation: "wrong-generation" }) },
+          { scopes: changedScope({ fence: "wrong-fence" }) },
+          {
+            pins: [
+              { scope: scope.scope, attempt: "missing", candidate: scope.root },
+            ],
+          },
+        ]) {
+          await assert.rejects(
+            migratePublicationBinding({
+              home: legacy,
+              host: factories,
+              manifest: { ...manifest, ...change },
+            }),
+            { message: "PUBLICATION_MIGRATION_MISMATCH" },
+          );
+          assert.deepEqual(await readFile(dbPath), before);
+          assert.equal(
+            (
+              await host
+                .getKernelClient()
+                .root.inspect({ rootId: identityA.rootId })
+            ).headCid,
+            headCid,
+          );
+        }
         assert.equal(
           await migratePublicationBinding({
             home: legacy,

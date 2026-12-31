@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,7 +12,7 @@ import {
 } from "../src/managed-host.js";
 import { managedPublication } from "../src/managed-publication.js";
 import { migratePublicationBinding } from "../src/publication-migration.js";
-import { openFactStore } from "../src/publication-store.js";
+import { openFactStore, switchFactBinding } from "../src/publication-store.js";
 import { makeTestHome } from "./fixtures/home.js";
 
 test("R1 rejects a foreign fact store before changing its journal mode", async () => {
@@ -182,6 +182,31 @@ test("R1 retries a lost initialization only with explicit recovery and the origi
   }
 });
 
+test("R1 rejects a missing fact store with leftover sidecars without connecting", async () => {
+  const home = await mkdtemp(join(tmpdir(), "sm-binding-sidecar-"));
+  const { host, calls } = fakeHost();
+  const sidecar = join(home, "runtime.sqlite-wal");
+  try {
+    await writeFile(sidecar, "unresolved", { mode: 0o600 });
+    for (const initialize of [false, true])
+      await expect(
+        managedPublication(
+          home,
+          { homeId: identity.homeId, host, initialize },
+          () => {},
+          async () => {},
+          "test",
+        ),
+      ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+    expect(await readdir(home)).toEqual(["runtime.sqlite-wal"]);
+    expect(await readFile(sidecar, "utf8")).toBe("unresolved");
+    expect(calls.initialize).toHaveLength(0);
+    expect(calls.resume).toBe(0);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 test("R1 revokes a binding on run drift and closes even a half-open connection", async () => {
   const { host, calls, flags, binding } = fakeHost();
   const input = {
@@ -271,6 +296,12 @@ test("R1 offline migration leaves a mismatched or unquiesced store unchanged", a
     ).rejects.toThrow("PUBLICATION_MIGRATION_MISMATCH");
     expect(saved()?.home_id).toBe(old);
     expect(calls.initialize).toHaveLength(0);
+    expect(() =>
+      switchFactBinding(home, old, "would-be-new", () => {
+        throw new Error("final verification failed");
+      }),
+    ).toThrow("final verification failed");
+    expect(saved()?.home_id).toBe(old);
     const journal = openFactStore(home, old, false);
     try {
       journal.claim({
