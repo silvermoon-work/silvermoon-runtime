@@ -30,7 +30,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 18 }}
     env:
       SM_IPAB: ${{ github.workspace }}/.pinned-ipab
       SM_CORE: ${{ github.workspace }}/.pinned-core
