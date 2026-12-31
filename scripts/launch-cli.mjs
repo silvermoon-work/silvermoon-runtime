@@ -7,7 +7,6 @@ import {
   limits,
   pathKey,
 } from "../packages/silvermoon-cli/dist/preset.js";
-import { emptyDirectoryCar } from "../packages/runtime-daemon/dist/private-publisher.js";
 
 const bin = fileURLToPath(
   new URL("../packages/silvermoon-cli/dist/bin.js", import.meta.url),
@@ -163,17 +162,17 @@ export function createCliLauncher({
           active &&
             active.files.every(({ data, used }) => data.length === used),
         );
-        const seed = await privateContent.uploadCar(emptyDirectoryCar());
         const lease = await privateContent.createTemporaryRoot({
-          cid: seed.cid,
+          cid: null,
           ttlMs: ttl,
         });
         leases.push(lease);
+        const { headCid: initialHead } = await lease.client.content.snapshot();
         let cid;
         if (active.kind === "wiki") {
           ({ cid } = await lease.client.uploadFile(active.files[0].data));
           await lease.client.content.commit({
-            expectedHead: seed.cid,
+            expectedHead: initialHead,
             changes: [
               {
                 path: "/document",
@@ -195,7 +194,7 @@ export function createCliLauncher({
             });
           }
           ({ headCid: cid } = await lease.client.content.commit({
-            expectedHead: seed.cid,
+            expectedHead: initialHead,
             changes,
           }));
         }

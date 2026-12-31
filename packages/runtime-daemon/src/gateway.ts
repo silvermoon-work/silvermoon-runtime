@@ -21,7 +21,7 @@ import {
   record,
   withinLimits,
 } from "./rpc.js";
-import type { openPublication } from "./publication.js";
+import type { openPublication, PublicationBuild } from "./publication.js";
 import type { Pair, Plan } from "./publication-store.js";
 
 type Dispatch = NonNullable<CallerContext["dispatch"]> & {
@@ -223,7 +223,7 @@ export type PublicationDriver = Pick<
     scope: string,
     base: Readonly<Pair & { generation: string | null }>,
     inputs: unknown,
-  ): Promise<Plan & { release?(): Promise<void> }>;
+  ): Promise<PublicationBuild>;
 };
 
 export interface Application {

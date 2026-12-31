@@ -11,7 +11,9 @@ import {
 import { publicationKernelOptions } from "../publication-kernel.mjs";
 import { makeFixture } from "./fixture.mjs";
 
-export async function realFactory() {
+export async function realFactory({
+  wrapPublisherContent = (port) => port,
+} = {}) {
   const ipab = process.env.SM_IPAB;
   assert.ok(ipab, "SM_IPAB must point to the workflow's built pinned checkout");
   const options = await publicationKernelOptions(ipab);
@@ -48,7 +50,13 @@ export async function realFactory() {
           intent: initialize
             ? { kind: "initialize", homeId: "contract", initId: randomUUID() }
             : { kind: "resume", expected: identity },
-          factories,
+          factories: {
+            ...factories,
+            async openLocalContent() {
+              const local = await factories.openLocalContent();
+              return { ...local, content: wrapPublisherContent(local.content) };
+            },
+          },
           verifyOwner: async () => {},
           report: (code) => process.stderr.write(`${code}\n`),
         });

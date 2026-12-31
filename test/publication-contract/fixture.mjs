@@ -8,6 +8,7 @@ export async function makeFixture(backend) {
   const home = await realpath(directory);
   const pending = new Map();
   const calls = new Map();
+  const commits = [];
   const pairReads = new Map();
   const leases = [];
   let connection;
@@ -16,6 +17,7 @@ export async function makeFixture(backend) {
     return async (...args) => {
       const count = (calls.get(op) ?? 0) + 1;
       calls.set(op, count);
+      if (op === "commit") commits.push(args[0]);
       if (op === "pair")
         pairReads.set(args[0], (pairReads.get(args[0]) ?? 0) + 1);
       const fault = pending.get(op);
@@ -99,6 +101,9 @@ export async function makeFixture(backend) {
     get peer() {
       return connection.peer();
     },
+    get publisher() {
+      return connection.publisher;
+    },
     get host() {
       const { publisher } = connection;
       return Object.fromEntries(
@@ -117,6 +122,7 @@ export async function makeFixture(backend) {
       );
     },
     calls: (op) => calls.get(op) ?? 0,
+    commitsSince: (offset) => commits.slice(offset),
     pairReads: (scope) => pairReads.get(scope) ?? 0,
     inject(op, phase, { nth = 1, effect } = {}) {
       assert.ok(!pending.has(op), `already armed: ${op}`);
