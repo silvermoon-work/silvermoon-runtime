@@ -1,0 +1,69 @@
+name: Prepare pinned publication dependencies
+description: Restore a verified dependency closure, or build it from exact source pins
+inputs:
+  cache-scope:
+    description: Separate PR smoke timing from branch and regression cache writes
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Identify dependency artifact
+      id: identity
+      shell: pwsh
+      run: |
+        node scripts/publication-deps.mjs key (Join-Path $env:RUNNER_TEMP pub-artifact)
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $pins = Get-Content scripts/publication-deps.json -Raw | ConvertFrom-Json
+        "build-node=$($pins.buildNode)" >> $env:GITHUB_OUTPUT
+    - name: Restore exact dependency artifact
+      id: restore
+      uses: actions/cache/restore@v5
+      with:
+        path: ${{ runner.temp }}/pub-artifact
+        key: ${{ inputs.cache-scope }}-${{ steps.identity.outputs.key }}
+    - uses: actions/setup-node@v6
+      if: steps.restore.outputs.cache-hit != 'true'
+      with:
+        node-version: ${{ steps.identity.outputs.build-node }}
+        package-manager-cache: false
+    - name: Record pinned upstream build toolchain
+      id: build-toolchain
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        $node = (Get-Command node).Source
+        $nodeDir = Split-Path $node
+        if ($IsWindows) {
+          $npm = Join-Path $nodeDir node_modules/npm/bin/npm-cli.js
+        } else {
+          $npm = Join-Path $nodeDir ../lib/node_modules/npm/bin/npm-cli.js
+        }
+        "node=$node" >> $env:GITHUB_OUTPUT
+        "npm=$npm" >> $env:GITHUB_OUTPUT
+    - uses: actions/setup-node@v6
+      with:
+        node-version-file: .node-version
+        package-manager-cache: false
+    - name: Build candidate Runtime and cold upstream artifacts
+      shell: pwsh
+      run: |
+        node scripts/publication-deps.mjs prepare (Join-Path $env:RUNNER_TEMP pub-artifact) (Join-Path $env:RUNNER_TEMP pub-sources)
+      env:
+        PUB_BUILD_NODE: ${{ steps.build-toolchain.outputs.node }}
+        SM_NPM_CLI: ${{ steps.build-toolchain.outputs.npm }}
+    - name: Validate and relocate dependency artifact
+      shell: pwsh
+      run: |
+        Write-Host "Exact dependency artifact hit: $env:PUB_CACHE_HIT"
+        $validation = [Diagnostics.Stopwatch]::StartNew()
+        node scripts/publication-deps.mjs consume (Join-Path $env:RUNNER_TEMP pub-artifact) (Join-Path $env:RUNNER_TEMP pub-consumer)
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "Dependency validation and relocation: $($validation.Elapsed.TotalSeconds)s"
+      env:
+        PUB_CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+    - name: Save verified dependency artifact
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v5
+      with:
+        path: ${{ runner.temp }}/pub-artifact
+        key: ${{ inputs.cache-scope }}-${{ steps.identity.outputs.key }}

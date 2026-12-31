@@ -52,7 +52,7 @@ if (process.argv[2] === "--resume-child") {
   test(
     "R1 shares one real H6 Host, rejects a swapped fact store and resumes after Host restart",
     { timeout: 120_000 },
-    async () => {
+    async (t) => {
       const sandbox = await mkdtemp(join(tmpdir(), "sm-r1-"));
       const stateDir = join(await realpath(sandbox), "ipab");
       const homeA = join(sandbox, "a");
@@ -395,35 +395,50 @@ if (process.argv[2] === "--resume-child") {
           { ...scope, ...change },
           ...scopes.slice(1),
         ];
-        for (const change of [
-          { oldDeviceId: "wrong-source" },
-          { scopes: scopes.slice(1) },
-          { scopes: [...scopes, { ...scope, scope: "extra-scope" }] },
-          { scopes: changedScope({ generation: "wrong-generation" }) },
-          { scopes: changedScope({ fence: "wrong-fence" }) },
-          {
-            pins: [
-              { scope: scope.scope, attempt: "missing", candidate: scope.root },
-            ],
-          },
+        for (const [field, change] of [
+          ["device", { oldDeviceId: "wrong-source" }],
+          ["missing scope", { scopes: scopes.slice(1) }],
+          [
+            "extra scope",
+            { scopes: [...scopes, { ...scope, scope: "extra-scope" }] },
+          ],
+          [
+            "generation",
+            { scopes: changedScope({ generation: "wrong-generation" }) },
+          ],
+          ["fence", { scopes: changedScope({ fence: "wrong-fence" }) }],
+          [
+            "pin",
+            {
+              pins: [
+                {
+                  scope: scope.scope,
+                  attempt: "missing",
+                  candidate: scope.root,
+                },
+              ],
+            },
+          ],
         ]) {
-          await assert.rejects(
-            migratePublicationBinding({
-              home: legacy,
-              host: factories,
-              manifest: { ...manifest, ...change },
-            }),
-            { message: "PUBLICATION_MIGRATION_MISMATCH" },
-          );
-          assert.deepEqual(await readFile(dbPath), before);
-          assert.equal(
-            (
-              await host
-                .getKernelClient()
-                .root.inspect({ rootId: identityA.rootId })
-            ).headCid,
-            headCid,
-          );
+          await t.test(`rejects migration with wrong ${field}`, async () => {
+            await assert.rejects(
+              migratePublicationBinding({
+                home: legacy,
+                host: factories,
+                manifest: { ...manifest, ...change },
+              }),
+              { message: "PUBLICATION_MIGRATION_MISMATCH" },
+            );
+            assert.deepEqual(await readFile(dbPath), before);
+            assert.equal(
+              (
+                await host
+                  .getKernelClient()
+                  .root.inspect({ rootId: identityA.rootId })
+              ).headCid,
+              headCid,
+            );
+          });
         }
         assert.equal(
           await migratePublicationBinding({

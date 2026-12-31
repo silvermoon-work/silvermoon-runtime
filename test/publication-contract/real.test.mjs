@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { openPublication } from "../../packages/runtime-daemon/dist/publication.js";
 import { compareVectors, runVectors } from "./vectors.mjs";
 
-test("publication contract transcripts detect code, pin and fence drift", () => {
+test("publication contract transcripts detect code, pin and fence drift", async (t) => {
   const entry = {
     id: "host",
     step: "conflict",
@@ -14,13 +14,15 @@ test("publication contract transcripts detect code, pin and fence drift", () => 
     ["pins", []],
     ["reusedFence", true],
   ]) {
-    assert.throws(
-      () =>
-        compareVectors(
-          [entry],
-          [{ ...entry, outcome: { ...entry.outcome, [field]: value } }],
-        ),
-      /host\/conflict/,
+    await t.test(`detects drift in ${field}`, () =>
+      assert.throws(
+        () =>
+          compareVectors(
+            [entry],
+            [{ ...entry, outcome: { ...entry.outcome, [field]: value } }],
+          ),
+        /host\/conflict/,
+      ),
     );
   }
 });
@@ -198,11 +200,15 @@ test(
       import("./real.mjs"),
       import("./memory.mjs"),
     ]);
-    const log = (side) => (step) => t.diagnostic(`${side}: ${step}`);
-    const memory = await runVectors(memoryFactory, { onResult: log("memory") });
-    const real = await runVectors(await realFactory(), {
-      onResult: log("real"),
-    });
-    compareVectors(memory, real);
+    const memory = await runVectors(memoryFactory);
+    const real = await runVectors(await realFactory());
+    assert.deepEqual(
+      real.map(({ id, step }) => [id, step]),
+      memory.map(({ id, step }) => [id, step]),
+    );
+    for (const [i, { id, step, outcome }] of real.entries())
+      await t.test(`${id}/${step}`, () =>
+        assert.deepEqual(outcome, memory[i].outcome),
+      );
   },
 );

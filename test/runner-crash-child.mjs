@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url";
 import { startDaemon } from "../packages/runtime-daemon/dist/index.js";
 import { fixtureHostFactories } from "./publication-managed-fixture.mjs";
 
-const [home, scope, boundary, stateDir] = process.argv.slice(2);
+const [home, scope, boundary, stateDir, homeId = "fixture"] =
+  process.argv.slice(2);
 const executionKind = boundary.startsWith("checker-") ? "check" : "worker";
 const executionBoundary = boundary.replace(/^checker-/, "");
 const load = (env, name) =>
@@ -71,7 +72,7 @@ DatabaseSync.prototype.exec = function (sql) {
 const daemon = await startDaemon({
   home,
   publication: {
-    homeId: "fixture",
+    homeId,
     initialize: false,
     runner: true,
     core: { SilvermoonCore, abiVersion },

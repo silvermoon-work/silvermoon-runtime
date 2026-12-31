@@ -291,9 +291,29 @@ async function check(home, host, expected, local = false) {
   }
 }
 
+function registerWriterCrash(point, outcome) {
+  test(`AC-08: kill writer at ${point}`, () =>
+    fixture(async (home, host) => {
+      await run(home, "write", point);
+      const { sends, swaps } = host.read();
+      await check(home, host, outcome);
+      assert.equal(host.read().swaps, swaps);
+      assert.equal(
+        sends,
+        ["send", "switch-before"].includes(point) || outcome === "committed"
+          ? 1
+          : 0,
+      );
+    }));
+}
+
+export function registerCrashSmoke() {
+  registerWriterCrash("switch-after", "committed");
+}
+
 if (process.argv[2] === "--fixture-child") {
   await child(...process.argv.slice(3));
-} else {
+} else if (import.meta.main) {
   const cases = {
     fresh: ["received-before", "received-after", "received-commit-before"],
     failed: [
@@ -323,20 +343,7 @@ if (process.argv[2] === "--fixture-child") {
     ],
   };
   for (const [outcome, points] of Object.entries(cases))
-    for (const point of points)
-      test(`AC-08: kill writer at ${point}`, () =>
-        fixture(async (home, host) => {
-          await run(home, "write", point);
-          const { sends, swaps } = host.read();
-          await check(home, host, outcome);
-          assert.equal(host.read().swaps, swaps);
-          assert.equal(
-            sends,
-            ["send", "switch-before"].includes(point) || outcome === "committed"
-              ? 1
-              : 0,
-          );
-        }));
+    for (const point of points) registerWriterCrash(point, outcome);
 
   for (const point of ["unknown-before", "unknown-after"])
     test(`AC-08: kill after lost P/F ACK at ${point}`, () =>

@@ -1,0 +1,96 @@
+name: Private publication regression
+on:
+  pull_request:
+  push:
+    branches: [main, "silvermoon/**"]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Exact Runtime commit SHA at the selected ref (does not publish)
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      required: ${{ steps.diff.outputs.required }}
+      sha: ${{ steps.diff.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          CANDIDATE: ${{ inputs.candidate }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: node scripts/publication-ci.mjs select "$EVENT" "$CANDIDATE" "$BASE" "$HEAD"
+  regression:
+    needs: select
+    if: needs.select.outputs.required == 'true'
+    name: regression (${{ matrix.os }}, ${{ matrix.family }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        family: [host-app, host-crash, host-runner, boundaries]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 18 }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          persist-credentials: false
+      - name: Verify selected commit
+        shell: pwsh
+        env:
+          SELECTED: ${{ needs.select.outputs.sha }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:SELECTED) { throw "Wrong regression candidate" }
+      - uses: ./.github/actions/publication-deps
+        with:
+          cache-scope: regression
+      - name: Run and audit complete native scenarios
+        shell: pwsh
+        env:
+          FAMILY: ${{ matrix.family }}
+        run: |
+          $report = Join-Path $env:RUNNER_TEMP publication-regression.tap
+          $files = @(if ($env:FAMILY -ne 'boundaries') {
+            $env:SM_PUBLICATION_HOST_FAMILY = $env:FAMILY
+            @('test/publication-host.mjs')
+          } else {
+            @('test/publication-managed.mjs', 'test/guarded-execution.mjs', 'test/publication-crash.mjs', 'test/publication-contract/real.test.mjs')
+          })
+          node --test --test-reporter=tap @files | Tee-Object -FilePath $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/publication-coverage.mjs $env:FAMILY $report
+  publication-regression-gate:
+    if: always()
+    needs: [select, regression]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Require all selected regression jobs
+        env:
+          SELECTED: ${{ needs.select.outputs.required }}
+          SELECTION_RESULT: ${{ needs.select.result }}
+          REGRESSION_RESULT: ${{ needs.regression.result }}
+          TESTED_SHA: ${{ needs.select.outputs.sha }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: node scripts/publication-ci.mjs gate "$SELECTED" "$SELECTION_RESULT" "$REGRESSION_RESULT" "$TESTED_SHA" "$CANDIDATE"
