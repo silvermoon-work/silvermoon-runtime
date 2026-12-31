@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { uuidV7 } from "../packages/runtime-daemon/dist/gateway.js";
 import { startDaemon } from "../packages/runtime-daemon/dist/index.js";
 import { openPrivatePublisher } from "../packages/runtime-daemon/dist/private-publisher.js";
+import { openPublication } from "../packages/runtime-daemon/dist/publication.js";
 import { createCliLauncher } from "../scripts/launch-cli.mjs";
 import { registerGuardedSmoke } from "./guarded-execution.mjs";
 import { registerCrashSmoke } from "./publication-crash.mjs";
@@ -30,6 +32,11 @@ import {
 const core = await import(
   pathToFileURL(
     join(process.env.SM_CORE, "packages", "core", "dist", "index.js"),
+  ).href
+);
+const { createGatewayRequestHandler } = await import(
+  pathToFileURL(
+    join(process.env.SM_IPAB, "packages", "gateway", "dist", "index.js"),
   ).href
 );
 const report = (code) => process.stderr.write(`${code}\n`);
@@ -114,6 +121,41 @@ async function start(home, factories, initialize, authorizeSource) {
 async function stop(daemon) {
   await daemon.stop();
   daemons.delete(daemon);
+}
+
+async function assertRemoteDenied() {
+  const server = createServer(
+    createGatewayRequestHandler({
+      hostApi: host.getHostApi(),
+      connections: {
+        beginRequest: async () => ({
+          principal: { deviceId: "fixture" },
+          tracked: { controller: new AbortController() },
+          release() {},
+        }),
+      },
+    }),
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const reply = await fetch(
+      `http://127.0.0.1:${server.address().port}/v1/local/private/content/commit`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+        signal: AbortSignal.timeout(5_000),
+      },
+    );
+    assert.equal(reply.status, 403);
+    assert.match(await reply.text(), /PRIVATE_LOCAL_ONLY/);
+  } finally {
+    const closed = once(server, "close");
+    server.close();
+    server.closeAllConnections();
+    await closed;
+  }
 }
 
 const token = (daemon, squadIds, methods, principalId = randomUUID()) =>
@@ -470,20 +512,13 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
     await t.test(
       "P-03 simultaneous real P/F compare-and-swap has exactly one winner",
       async () => {
-        const resume = (host = base) =>
-          openPrivatePublisher({
-            factories: host,
-            intent: { kind: "resume", expected: identityA },
-            verifyOwner: async () => {},
-            report,
-          });
         // Use a dedicated Home: competing writers must not bypass the live daemon's ownership lock.
         const isolated = await home("race");
         await start(isolated, base, true).then(stop);
         const identity = factIdentity(isolated.path);
-        const open = () =>
+        const open = (factories = base) =>
           openPrivatePublisher({
-            factories: base,
+            factories,
             intent: { kind: "resume", expected: identity },
             verifyOwner: async () => {},
             report,
@@ -533,27 +568,89 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
           assert.deepEqual([...outcomes].sort(), [false, true]);
           const winner = next[outcomes.indexOf(true)];
           assert.deepEqual(await publisher.pair(scope), winner.pair);
+          assert.ok((await inspect(winner.pair.root, "/marker")).cid);
           assert.deepEqual(await publisher.pins(scope), []);
           assert.equal(
             requests(isolated, next[outcomes.indexOf(false)].pair.root).length,
             0,
           );
-          const invalid = {
+          await assertRemoteDenied();
+          await publisher.stop();
+          running.delete(publisher);
+          let endpoint = "https://127.0.0.1";
+          const observed = {
             ...base,
             async openLocalContent() {
               const route = await base.openLocalContent();
               return {
                 ...route,
                 async verify() {
-                  return {
-                    ...(await route.verify()),
-                    endpoint: "https://127.0.0.1",
-                  };
+                  return { ...(await route.verify()), endpoint };
                 },
               };
             },
           };
-          await assert.rejects(resume(invalid), { code: "UNAVAILABLE" });
+          await assert.rejects(open(observed), { code: "UNAVAILABLE" });
+          endpoint = ipc.endpoint;
+          const bound = await open(observed);
+          running.add(bound);
+          let sends = 0;
+          const journal = openPublication({
+            home: isolated.path,
+            homeId: storedHomeId(isolated),
+            report,
+            host: {
+              ...bound,
+              async token(value) {
+                const token = await bound.token(value);
+                endpoint = "https://127.0.0.1";
+                return token;
+              },
+              async publish(...args) {
+                sends++;
+                return bound.publish(...args);
+              },
+            },
+          });
+          const fresh = randomUUID();
+          try {
+            await journal.recover();
+            await assert.rejects(
+              journal.execute({
+                key: "revoked-write",
+                scope: fresh,
+                fingerprint: "smoke-request",
+                timestamp: 100,
+                retainUntil: 200,
+                authorize() {},
+                async build() {
+                  return {
+                    candidate: winner.pair.root,
+                    generation: uuidV7(),
+                    result: null,
+                  };
+                },
+              }),
+              { code: "UNAVAILABLE" },
+            );
+            assert.equal(sends, 0);
+            assert.equal(bound.revoked.aborted, true);
+          } finally {
+            await journal.close();
+            await bound.stop();
+            running.delete(bound);
+          }
+          endpoint = ipc.endpoint;
+          const reopened = await open();
+          try {
+            assert.deepEqual(await reopened.pair(fresh), {
+              root: null,
+              fence: null,
+            });
+            assert.deepEqual(await reopened.pair(scope), winner.pair);
+          } finally {
+            await reopened.stop();
+          }
         } finally {
           await Promise.all(next.map(({ draft }) => draft.release()));
           await publisher.stop();
@@ -633,6 +730,13 @@ function readState(home) {
     readOnly: true,
   });
   return db.prepare("SELECT * FROM squad_state ORDER BY scope").all();
+}
+
+function storedHomeId(home) {
+  using db = new DatabaseSync(join(home.path, "runtime.sqlite"), {
+    readOnly: true,
+  });
+  return db.prepare("SELECT home_id FROM home_meta").get().home_id;
 }
 
 registerNativeHostSmoke(() => ({ host, stateDir }));

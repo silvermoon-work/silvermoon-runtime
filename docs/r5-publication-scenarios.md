@@ -21,7 +21,7 @@
 | H34b             | P-06：`application denies Worker MCP resolveAndon and waits for verified isolation`，真实 MCP 拒绝 Worker；未证实隔离时，Assistant 也不能进入 Core。后续业务竞争、恢复和重启留 N。            |
 | H35b             | P-05：真实 CLI IPC 与私源 FD，上传及读取 Wiki，检查内容和源租约回收；H35c 全部进口、出口、附件、回滚、junction/symlink 留 N。                                                                 |
 | H36–H38、H42     | H36 仅 N 注册父例，H37/H42 的真实恢复交 P-04，H38 的真实 P/F 竞争交 P-03；旧故障注入、端点切换与重放子例仍全部执行 N。                                                                        |
-| H39–H41          | P-01 核验独占与双私根隔离、共享 main 不变；P-02 观察草稿 pin 后交接；P-03 校验真实原子竞争与端点拒绝。完整分页、回滚、远端拒绝、路由撤销细节留 N。                                            |
+| H39–H41          | P-01 核验独占与双私根隔离、共享 main 不变；P-02 观察草稿 pin 后交接；P-03 校验真实原子竞争、远端拒绝、错误端点拒绝重开与在途写入撤销。完整分页、回滚、端点切换组合留 N。                      |
 | H43              | N 保留真实根分歧与跨重启隔离；不以 P-04 的无分歧正常恢复抵扣。                                                                                                                                |
 | G01–G03          | P-06 重用 `guarded-execution.mjs` 的原术语及步骤：回收与自然退出、WASM verdict/trap、ACP 缺 append 无权限且不发 prompt。                                                                      |
 | G04              | 原 guarded ACP 无业务回执用例留 N；L 仅保留应用契约。                                                                                                                                         |

@@ -55,7 +55,10 @@ runs:
       shell: pwsh
       run: |
         Write-Host "Exact dependency artifact hit: $env:PUB_CACHE_HIT"
+        $validation = [Diagnostics.Stopwatch]::StartNew()
         node scripts/publication-deps.mjs consume (Join-Path $env:RUNNER_TEMP pub-artifact) (Join-Path $env:RUNNER_TEMP pub-consumer)
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "Dependency validation and relocation: $($validation.Elapsed.TotalSeconds)s"
       env:
         PUB_CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
     - name: Save verified dependency artifact

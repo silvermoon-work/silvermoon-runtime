@@ -156,7 +156,9 @@ if (
     ],
   }[suite];
   assert.ok(expected, `Unknown coverage tier: ${suite}`);
-  const report = readFileSync(file, "utf8")
+  const bytes = readFileSync(file);
+  const report = bytes
+    .toString(bytes[0] === 255 && bytes[1] === 254 ? "utf16le" : "utf8")
     .replace(/^\uFEFF/, "")
     .replace(/\r\n/g, "\n");
   audit(report, expected);

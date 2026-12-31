@@ -68,11 +68,11 @@ jobs:
           FAMILY: ${{ matrix.family }}
         run: |
           $report = Join-Path $env:RUNNER_TEMP publication-regression.tap
-          $files = if ($env:FAMILY -eq 'host') {
+          $files = @(if ($env:FAMILY -eq 'host') {
             @('test/publication-host.mjs')
           } else {
             @('test/publication-managed.mjs', 'test/guarded-execution.mjs', 'test/publication-crash.mjs', 'test/publication-contract/real.test.mjs')
-          }
+          })
           node --test --test-reporter=tap @files | Tee-Object -FilePath $report
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/publication-coverage.mjs $env:FAMILY $report
