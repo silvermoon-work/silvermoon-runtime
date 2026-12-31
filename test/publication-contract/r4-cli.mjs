@@ -162,7 +162,7 @@ export async function presetFault(kind, machine) {
             : (
                 await draft.client.content.commit({
                   changes,
-                  expectedHead: seed,
+                  expectedHead: (await draft.client.content.snapshot()).headCid,
                 })
               ).headCid;
         cidByLease.set(cid, grant);
