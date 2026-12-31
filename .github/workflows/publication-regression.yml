@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Exact Runtime commit SHA to qualify (does not publish)
+        description: Exact Runtime commit SHA at the selected ref (does not publish)
         required: true
         type: string
   workflow_call:
@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.candidate || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: diff
@@ -84,10 +84,13 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require all selected regression jobs
         env:
           SELECTED: ${{ needs.select.outputs.required }}
           SELECTION_RESULT: ${{ needs.select.result }}
           REGRESSION_RESULT: ${{ needs.regression.result }}
-        run: node scripts/publication-ci.mjs gate "$SELECTED" "$SELECTION_RESULT" "$REGRESSION_RESULT"
+          TESTED_SHA: ${{ needs.select.outputs.sha }}
+          CANDIDATE: ${{ inputs.candidate }}
+        run: node scripts/publication-ci.mjs gate "$SELECTED" "$SELECTION_RESULT" "$REGRESSION_RESULT" "$TESTED_SHA" "$CANDIDATE"

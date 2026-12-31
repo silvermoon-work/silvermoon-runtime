@@ -33,7 +33,7 @@ jobs:
         run: git rev-parse HEAD
       - uses: ./.github/actions/publication-deps
         with:
-          cache-scope: ${{ github.event_name == 'pull_request' && 'smoke-pr-r5-audit2' || 'smoke-branch' }}
+          cache-scope: ${{ github.event_name == 'pull_request' && 'smoke-pr-r5-audit3' || 'smoke-branch' }}
       - name: Run and audit a single smoke registration
         shell: pwsh
         run: |

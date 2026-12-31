@@ -22,6 +22,7 @@ import {
   versionEvents,
 } from "./publication-host.mjs";
 import { publicationKernelOptions } from "./publication-kernel.mjs";
+import { overlappingCommits } from "./publication-race.mjs";
 import {
   factIdentity,
   fixtureHostFactories,
@@ -205,10 +206,13 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
           const result = await binding.commit(input);
           if (
             recordDrafts &&
-            input.changes.some(({ path }) => path.includes("/pins/"))
+            input.changes.some(
+              ({ path, kind }) => kind === "bind" && path.includes("/pins/"),
+            )
           )
             handoff.push("pin");
           if (business) {
+            if (recordDrafts) handoff.push("switch");
             published.push(business.cid);
             if (fault) {
               fault = false;
@@ -263,21 +267,26 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
       ...privateContent,
       async createTemporaryRoot(input) {
         const draft = await privateContent.createTemporaryRoot(input);
-        cliLeases++;
+        cliLeases.push("created");
         return {
           ...draft,
           async release() {
             await draft.release();
-            cliLeases--;
+            cliLeases.push("released");
           },
         };
       },
     },
   });
-  let cliLeases = 0;
-  const authorize = (call, source, frozen) =>
-    launcher.authorizeSource(call, source, frozen) ||
-    (source.kind === "cid" && source.cid === stashed);
+  const cliLeases = [];
+  const authorizedCliSources = [];
+  const authorize = (call, source, frozen) => {
+    if (launcher.authorizeSource(call, source, frozen)) {
+      authorizedCliSources.push(source.cid);
+      return true;
+    }
+    return source.kind === "cid" && source.cid === stashed;
+  };
   let first = await start(a, factories, true, authorize);
   const second = await start(b, base, true);
   const create = async (daemon, name) => {
@@ -344,51 +353,56 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
   try {
     await t.test(
       "P-01 same Host: Home exclusivity, cross-root rejection and unchanged main",
-      async () => {
-        const lock = await start(a, base, false).then(
-          async (duplicate) => {
-            await stop(duplicate);
-            assert.fail("Accepted second Home writer");
-          },
-          (error) => error,
-        );
-        assert.match(lock.code ?? lock.message, /HOME|BUSY|LOCK|UNAVAILABLE/i);
-        [alpha, beta] = await Promise.all([
-          create(first, "Alpha"),
-          create(second, "Beta"),
-        ]);
-        unloaded = await create(first, "Unloaded");
-        assert.notEqual(identityA.rootId, identityB.rootId);
-        assert.equal(identityA.deviceId, identityB.deviceId);
-        assert.notEqual(alpha.value.id, beta.value.id);
-        bHead = (await kernel.root.inspect({ rootId: identityB.rootId }))
-          .headCid;
-        bState = readState(b);
-        alphaHead = readState(a).find(
-          ({ scope }) => scope === alpha.value.id,
-        ).root;
-        assert.equal(
-          (await at(identityA, `/homes/${a.id}/squads/${alpha.value.id}`)).cid,
-          alphaHead,
-        );
-        assert.equal(
-          (await at(identityB, `/homes/${b.id}/squads/${beta.value.id}`)).cid,
-          bState.find(({ scope }) => scope === beta.value.id).root,
-        );
-        const cross = await call("squad.get", { squadId: beta.value.id });
-        assert.ok(
-          ["NOT_FOUND", "FORBIDDEN", "UNAVAILABLE"].includes(
-            cross.error?.data?.code,
-          ),
-          JSON.stringify(cross),
-        );
-        await verifyIsolation();
-      },
+      async (t) =>
+        t.test("exclusive Home and cross-root isolation", async () => {
+          const lock = await start(a, base, false).then(
+            async (duplicate) => {
+              await stop(duplicate);
+              assert.fail("Accepted second Home writer");
+            },
+            (error) => error,
+          );
+          assert.match(
+            lock.code ?? lock.message,
+            /HOME|BUSY|LOCK|UNAVAILABLE/i,
+          );
+          [alpha, beta] = await Promise.all([
+            create(first, "Alpha"),
+            create(second, "Beta"),
+          ]);
+          unloaded = await create(first, "Unloaded");
+          assert.notEqual(identityA.rootId, identityB.rootId);
+          assert.equal(identityA.deviceId, identityB.deviceId);
+          assert.notEqual(alpha.value.id, beta.value.id);
+          bHead = (await kernel.root.inspect({ rootId: identityB.rootId }))
+            .headCid;
+          bState = readState(b);
+          alphaHead = readState(a).find(
+            ({ scope }) => scope === alpha.value.id,
+          ).root;
+          assert.equal(
+            (await at(identityA, `/homes/${a.id}/squads/${alpha.value.id}`))
+              .cid,
+            alphaHead,
+          );
+          assert.equal(
+            (await at(identityB, `/homes/${b.id}/squads/${beta.value.id}`)).cid,
+            bState.find(({ scope }) => scope === beta.value.id).root,
+          );
+          const cross = await call("squad.get", { squadId: beta.value.id });
+          assert.ok(
+            ["NOT_FOUND", "FORBIDDEN", "UNAVAILABLE"].includes(
+              cross.error?.data?.code,
+            ),
+            JSON.stringify(cross),
+          );
+          await verifyIsolation();
+        }),
     );
 
     await t.test(
       "P-02/P-05 Core draft, durable handoff, IPC subscription and CLI private source",
-      async () => {
+      async (t) => {
         const stream = await channel(
           first.addresses.ipc,
           issue(),
@@ -399,22 +413,24 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
         );
         const events = versionEvents(stream);
         try {
-          assert.deepEqual((await events.next()).value, {
-            event: "bundle",
-            data: { cid: alphaHead },
+          await t.test("IPC subscription and unloaded Squad", async () => {
+            assert.deepEqual((await events.next()).value, {
+              event: "bundle",
+              data: { cid: alphaHead },
+            });
+            assert.equal((await events.next()).value.event, "runtime");
+            const listing = await rpc(
+              first.addresses.ipc,
+              issue(),
+              "squad.list",
+              { page },
+            );
+            assert.equal(
+              listing.result.items.find(({ id }) => id === unloaded.value.id)
+                .runtimeStatus,
+              "unloaded",
+            );
           });
-          assert.equal((await events.next()).value.event, "runtime");
-          const listing = await rpc(
-            first.addresses.ipc,
-            issue(),
-            "squad.list",
-            { page },
-          );
-          assert.equal(
-            listing.result.items.find(({ id }) => id === unloaded.value.id)
-              .runtimeStatus,
-            "unloaded",
-          );
           const cli = async (argv, body = "") => {
             const principal = randomUUID();
             const { child, finished } = launcher.launch({
@@ -465,41 +481,61 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
             "R5 real CLI private source",
           );
           recordDrafts = false;
-          assert.equal(cliLeases, 0);
-          assert.equal(handoff[0], "draft");
-          assert.ok(handoff.indexOf("pin") < handoff.indexOf("release"));
-          assert.ok(handoff.indexOf("pin") >= 0);
-          assert.ok(handoff.indexOf("release") >= 0);
           const bundle = published.at(-1);
-          assert.deepEqual((await events.next()).value, {
-            event: "bundle",
-            data: { cid: bundle },
-          });
-          cid = (await inspect(bundle, "/wiki/smoke.md")).cid;
-          assert.equal(requests(a, bundle)[0].state, "committed");
-          const got = await cli([
-            "wiki",
-            "get",
-            "--path",
-            "smoke.md",
-            "--bundle-cid",
-            bundle,
-          ]);
-          assert.equal(
-            Buffer.from(got.data.content, "base64").toString(),
-            "R5 real CLI private source",
+          await t.test(
+            "durable pin and publication survive Core draft release",
+            async () => {
+              assert.equal(handoff[0], "draft");
+              assert.ok(handoff.indexOf("pin") > 0);
+              assert.ok(handoff.indexOf("release") > handoff.indexOf("pin"));
+              assert.ok(handoff.indexOf("switch") > handoff.indexOf("release"));
+              assert.equal(
+                handoff.filter((item) => item === "draft").length,
+                handoff.filter((item) => item === "release").length,
+              );
+              assert.deepEqual((await events.next()).value, {
+                event: "bundle",
+                data: { cid: bundle },
+              });
+              cid = (await inspect(bundle, "/wiki/smoke.md")).cid;
+              assert.equal(requests(a, bundle)[0].state, "committed");
+            },
           );
-          const moved = await call("wiki.move", {
-            generation: alpha.generation,
-            fromPath: "smoke.md",
-            toPath: "moved.md",
-            expectedRef: put.data.value,
-          });
-          assert.ok(moved.result, JSON.stringify(moved));
-          assert.equal((await inspect(bundle, "/wiki/smoke.md")).cid, cid);
-          assert.equal(
-            (await inspect(moved.result.bundleCid, "/wiki/moved.md")).cid,
-            cid,
+          await t.test(
+            "CLI IPC round trip creates and releases the private source lease",
+            async () => {
+              assert.deepEqual(cliLeases, ["created", "released"]);
+              assert.ok(authorizedCliSources.includes(cid));
+              const got = await cli([
+                "wiki",
+                "get",
+                "--path",
+                "smoke.md",
+                "--bundle-cid",
+                bundle,
+              ]);
+              assert.equal(
+                Buffer.from(got.data.content, "base64").toString(),
+                "R5 real CLI private source",
+              );
+            },
+          );
+          await t.test(
+            "both Wiki roots remain readable after move",
+            async () => {
+              const moved = await call("wiki.move", {
+                generation: alpha.generation,
+                fromPath: "smoke.md",
+                toPath: "moved.md",
+                expectedRef: put.data.value,
+              });
+              assert.ok(moved.result, JSON.stringify(moved));
+              assert.equal((await inspect(bundle, "/wiki/smoke.md")).cid, cid);
+              assert.equal(
+                (await inspect(moved.result.bundleCid, "/wiki/moved.md")).cid,
+                cid,
+              );
+            },
           );
         } finally {
           stream.destroy();
@@ -511,7 +547,7 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
 
     await t.test(
       "P-03 simultaneous real P/F compare-and-swap has exactly one winner",
-      async () => {
+      async (t) => {
         // Use a dedicated Home: competing writers must not bypass the live daemon's ownership lock.
         const isolated = await home("race");
         await start(isolated, base, true).then(stop);
@@ -523,136 +559,333 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
             verifyOwner: async () => {},
             report,
           });
+        const scope = randomUUID();
+        const observedCommits = new Map();
         const publisher = await open();
         running.add(publisher);
-        const scope = randomUUID();
-        const before = await publisher.pair(scope);
-        const ready = Promise.withResolvers();
-        let count = 0;
-        const next = await Promise.all(
-          [0, 1].map(async (index) => {
-            const draft = await publisher.draft(null);
-            try {
-              const { cid } = await draft.client.uploadFile(
-                Buffer.from(`candidate ${index}`),
+        const drafts = [];
+        const build = async (writer, value) => {
+          const draft = await writer.draft(null);
+          drafts.push(draft);
+          const { cid } = await draft.client.uploadFile(Buffer.from(value));
+          await draft.client.content.commit({
+            expectedHead: await draft.candidate(),
+            changes: [
+              {
+                path: "/marker",
+                kind: "bind",
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          return { draft, root: await draft.candidate(), cid };
+        };
+        let winner;
+        try {
+          await t.test(
+            "overlapping P/F submissions and journal outcome",
+            async () => {
+              const direct = await build(publisher, "direct contender");
+              const directKey = randomUUID();
+              const directFence = await publisher.token(directKey);
+              const key = randomUUID();
+              const generation = uuidV7();
+              const before = await publisher.pair(scope);
+              assert.deepEqual(before, { root: null, fence: null });
+              let plan, directWon;
+              const journal = openPublication({
+                home: isolated.path,
+                homeId: storedHomeId(isolated),
+                report,
+                host: {
+                  ...publisher,
+                  async publish(scope, expected, next) {
+                    assert.deepEqual(
+                      { root: expected.root, fence: expected.fence },
+                      before,
+                    );
+                    // This competing write uses the same native root without
+                    // acquiring a second managed Home writer lease.
+                    const sendDirect = async () => {
+                      const { headCid } = await kernel.root.inspect({
+                        rootId: identity.rootId,
+                      });
+                      await kernel.content.commit({
+                        rootId: identity.rootId,
+                        expectedHead: headCid,
+                        changes: [
+                          {
+                            path: `/homes/${identity.homeId}/squads/${scope}`,
+                            kind: "bind",
+                            cid: direct.root,
+                            expect: { kind: "absent" },
+                          },
+                          {
+                            path: `/homes/${identity.homeId}/control/${scope}/fence`,
+                            kind: "bind",
+                            cid: directFence,
+                            expect: { kind: "absent" },
+                          },
+                        ],
+                      });
+                    };
+                    const [won, opponent] = await Promise.all([
+                      publisher.publish(scope, expected, next),
+                      Promise.allSettled([sendDirect()]).then(
+                        ([result]) => result,
+                      ),
+                    ]);
+                    directWon = opponent.status === "fulfilled";
+                    if (!directWon)
+                      assert.match(
+                        opponent.reason.code,
+                        /^content\.(headConflict|pathConflict)$/,
+                      );
+                    assert.notEqual(won, directWon);
+                    return won;
+                  },
+                },
+              });
+              let outcome;
+              const nativeCommit = kernel.content.commit;
+              try {
+                await journal.recover();
+                [outcome] = await overlappingCommits(async (commit) => {
+                  kernel.content.commit = function (input, ...options) {
+                    if (
+                      input.rootId !== identity.rootId ||
+                      !input.changes.some(
+                        ({ path }) =>
+                          path === `/homes/${identity.homeId}/squads/${scope}`,
+                      )
+                    )
+                      return nativeCommit.call(this, input, ...options);
+                    const root = input.changes[0].cid;
+                    assert.ok(
+                      !observedCommits.has(root),
+                      "Duplicate P/F submission",
+                    );
+                    const observation = { input, outcome: "pending" };
+                    observedCommits.set(root, observation);
+                    return commit(input, async (input) => {
+                      try {
+                        const result = await nativeCommit.call(
+                          this,
+                          input,
+                          ...options,
+                        );
+                        observation.outcome = "committed";
+                        return result;
+                      } catch (error) {
+                        observation.outcome = error.code;
+                        throw error;
+                      }
+                    });
+                  };
+                  return Promise.allSettled([
+                    journal.execute({
+                      key,
+                      scope,
+                      fingerprint: key,
+                      timestamp: 100,
+                      retainUntil: 200,
+                      authorize() {},
+                      async build() {
+                        plan = await build(publisher, "journal contender");
+                        return {
+                          candidate: plan.root,
+                          generation,
+                          result: key,
+                          facts: [
+                            {
+                              table: "notes",
+                              key,
+                              version: 1,
+                              value: "published",
+                            },
+                          ],
+                          release: plan.draft.release,
+                          handoff: plan.draft.handoff,
+                        };
+                      },
+                    }),
+                  ]);
+                });
+              } finally {
+                kernel.content.commit = nativeCommit;
+                await journal.close();
+              }
+              assert.notEqual(plan.root, direct.root);
+              const left = observedCommits.get(plan.root);
+              const right = observedCommits.get(direct.root);
+              assert.equal(observedCommits.size, 2);
+              assert.ok(left.input.expectedHead);
+              assert.equal(left.input.expectedHead, right.input.expectedHead);
+              for (const { input } of [left, right]) {
+                assert.deepEqual(
+                  input.changes.map(({ path, expect }) => ({ path, expect })),
+                  [
+                    {
+                      path: `/homes/${identity.homeId}/squads/${scope}`,
+                      expect: { kind: "absent" },
+                    },
+                    {
+                      path: `/homes/${identity.homeId}/control/${scope}/fence`,
+                      expect: { kind: "absent" },
+                    },
+                  ],
+                );
+              }
+              const [won, lost] = directWon ? [right, left] : [left, right];
+              assert.equal(won.outcome, "committed");
+              assert.match(
+                lost.outcome,
+                /^content\.(headConflict|pathConflict)$/,
               );
-              await draft.client.content.commit({
-                expectedHead: await draft.candidate(),
-                changes: [
+              const [business, fence] = won.input.changes;
+              winner = { root: business.cid, fence: fence.cid };
+              assert.deepEqual(await publisher.pair(scope), winner);
+              assert.equal(
+                (await inspect(winner.root, "/marker")).cid,
+                (directWon ? direct : plan).cid,
+              );
+              assert.deepEqual(await publisher.pins(scope), []);
+              if (directWon) {
+                assert.equal(outcome.status, "rejected");
+                assert.equal(outcome.reason.code, "STALE");
+              } else {
+                assert.deepEqual(outcome, { status: "fulfilled", value: key });
+              }
+              using db = new DatabaseSync(
+                join(isolated.path, "runtime.sqlite"),
+                { readOnly: true },
+              );
+              const rows = (sql) =>
+                db
+                  .prepare(sql)
+                  .all(scope)
+                  .map((row) => ({ ...row }));
+              assert.deepEqual(
+                rows(
+                  "SELECT key, state, candidate, fence, cleanup, error_code FROM requests WHERE scope=?",
+                ),
+                [
                   {
-                    path: "/marker",
-                    kind: "bind",
-                    cid,
-                    expect: { kind: "absent" },
+                    key,
+                    state: directWon ? "failed" : "committed",
+                    candidate: plan.root,
+                    fence: left.input.changes[1].cid,
+                    cleanup: 0,
+                    error_code: directWon ? "STALE" : null,
                   },
                 ],
-              });
-              const root = await draft.candidate();
-              const id = randomUUID();
-              const fence = await publisher.token(id);
-              return { draft, pair: { root, fence } };
-            } catch (error) {
-              await draft.release();
-              throw error;
-            }
-          }),
-        );
-        try {
-          const outcomes = await Promise.all(
-            next.map(async (entry) => {
-              if (++count === 2) ready.resolve();
-              await ready.promise;
-              return publisher.publish(scope, before, entry.pair);
-            }),
-          );
-          assert.deepEqual([...outcomes].sort(), [false, true]);
-          const winner = next[outcomes.indexOf(true)];
-          assert.deepEqual(await publisher.pair(scope), winner.pair);
-          assert.ok((await inspect(winner.pair.root, "/marker")).cid);
-          assert.deepEqual(await publisher.pins(scope), []);
-          assert.equal(
-            requests(isolated, next[outcomes.indexOf(false)].pair.root).length,
-            0,
-          );
-          await assertRemoteDenied();
-          await publisher.stop();
-          running.delete(publisher);
-          let endpoint = "https://127.0.0.1";
-          const observed = {
-            ...base,
-            async openLocalContent() {
-              const route = await base.openLocalContent();
-              return {
-                ...route,
-                async verify() {
-                  return { ...(await route.verify()), endpoint };
-                },
-              };
+              );
+              assert.deepEqual(
+                rows("SELECT key FROM notes WHERE scope=?"),
+                directWon ? [] : [{ key }],
+              );
+              assert.deepEqual(
+                rows("SELECT root FROM published_roots WHERE scope=?"),
+                directWon ? [] : [{ root: winner.root }],
+              );
+              assert.deepEqual(
+                rows(
+                  "SELECT generation, root, fence, quarantine FROM squad_state WHERE scope=?",
+                ),
+                [
+                  directWon
+                    ? {
+                        ...before,
+                        generation: null,
+                        quarantine: "unexpected-pair",
+                      }
+                    : { ...winner, generation, quarantine: null },
+                ],
+              );
             },
-          };
-          await assert.rejects(open(observed), { code: "UNAVAILABLE" });
-          endpoint = ipc.endpoint;
-          const bound = await open(observed);
-          running.add(bound);
-          let sends = 0;
-          const journal = openPublication({
-            home: isolated.path,
-            homeId: storedHomeId(isolated),
-            report,
-            host: {
-              ...bound,
-              async token(value) {
-                const token = await bound.token(value);
-                endpoint = "https://127.0.0.1";
-                return token;
+          );
+          await t.test("reject remote and revoked routes", async () => {
+            await assertRemoteDenied();
+            await publisher.stop();
+            running.delete(publisher);
+            let endpoint = "https://127.0.0.1";
+            const observed = {
+              ...base,
+              async openLocalContent() {
+                const route = await base.openLocalContent();
+                return {
+                  ...route,
+                  async verify() {
+                    return { ...(await route.verify()), endpoint };
+                  },
+                };
               },
-              async publish(...args) {
-                sends++;
-                return bound.publish(...args);
-              },
-            },
-          });
-          const fresh = randomUUID();
-          try {
-            await journal.recover();
-            await assert.rejects(
-              journal.execute({
-                key: "revoked-write",
-                scope: fresh,
-                fingerprint: "smoke-request",
-                timestamp: 100,
-                retainUntil: 200,
-                authorize() {},
-                async build() {
-                  return {
-                    candidate: winner.pair.root,
-                    generation: uuidV7(),
-                    result: null,
-                  };
+            };
+            await assert.rejects(open(observed), { code: "UNAVAILABLE" });
+            endpoint = ipc.endpoint;
+            const bound = await open(observed);
+            running.add(bound);
+            let sends = 0;
+            const journal = openPublication({
+              home: isolated.path,
+              homeId: storedHomeId(isolated),
+              report,
+              host: {
+                ...bound,
+                async token(value) {
+                  const token = await bound.token(value);
+                  endpoint = "https://127.0.0.1";
+                  return token;
                 },
-              }),
-              { code: "UNAVAILABLE" },
-            );
-            assert.equal(sends, 0);
-            assert.equal(bound.revoked.aborted, true);
-          } finally {
-            await journal.close();
-            await bound.stop();
-            running.delete(bound);
-          }
-          endpoint = ipc.endpoint;
-          const reopened = await open();
-          try {
-            assert.deepEqual(await reopened.pair(fresh), {
-              root: null,
-              fence: null,
+                async publish(...args) {
+                  sends++;
+                  return bound.publish(...args);
+                },
+              },
             });
-            assert.deepEqual(await reopened.pair(scope), winner.pair);
-          } finally {
-            await reopened.stop();
-          }
+            const fresh = randomUUID();
+            try {
+              await journal.recover();
+              await assert.rejects(
+                journal.execute({
+                  key: "revoked-write",
+                  scope: fresh,
+                  fingerprint: "smoke-request",
+                  timestamp: 100,
+                  retainUntil: 200,
+                  authorize() {},
+                  async build() {
+                    return {
+                      candidate: winner.root,
+                      generation: uuidV7(),
+                      result: null,
+                    };
+                  },
+                }),
+                { code: "UNAVAILABLE" },
+              );
+              assert.equal(sends, 0);
+              assert.equal(bound.revoked.aborted, true);
+            } finally {
+              await journal.close();
+              await bound.stop();
+              running.delete(bound);
+            }
+            endpoint = ipc.endpoint;
+            const reopened = await open();
+            try {
+              assert.deepEqual(await reopened.pair(fresh), {
+                root: null,
+                fence: null,
+              });
+              assert.deepEqual(await reopened.pair(scope), winner);
+            } finally {
+              await reopened.stop();
+            }
+          });
         } finally {
-          await Promise.all(next.map(({ draft }) => draft.release()));
+          await Promise.all(drafts.map((draft) => draft.release()));
           await publisher.stop();
           running.delete(publisher);
         }
@@ -662,7 +895,7 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
 
     await t.test(
       "P-04 real switch loses ACK, then reconciles durable receipt without re-publishing",
-      async () => {
+      async (t) => {
         stashed = cid;
         const request = uuidV7();
         const params = {
@@ -672,50 +905,56 @@ test("P-01–P-05 managed publication smoke", { timeout: 65_000 }, async (t) => 
           expectedRef: null,
         };
         const count = published.length;
-        fault = true;
-        const lost = await call("wiki.put", params, request);
-        assert.equal(
-          lost.error?.data?.code,
-          "COMMIT_UNKNOWN",
-          JSON.stringify(lost),
-        );
-        assert.equal(published.length, count + 1);
-        const switched = published.at(-1);
-        assert.equal(
-          (await at(identityA, `/homes/${a.id}/squads/${alpha.value.id}`)).cid,
-          switched,
-        );
-        const active = requests(a, switched);
-        assert.equal(active.length, 1);
-        assert.ok(["unknown", "prepared"].includes(active[0].state));
-        assert.equal(active[0].cleanup, 1);
-        const pinPath = `/homes/${a.id}/control/${alpha.value.id}/pins/${active[0].attempt}`;
-        assert.equal((await at(identityA, pinPath)).cid, switched);
-        assert.equal((await inspect(switched, "/wiki/ack.md")).cid, cid);
-        const oldBoot = first.addresses.bootId;
-        await stop(first);
-        first = await start(a, factories, false, authorize);
-        assert.notEqual(first.addresses.bootId, oldBoot);
-        const replay = await call("wiki.put", params, request);
-        assert.equal(
-          replay.result?.bundleCid,
-          switched,
-          JSON.stringify(replay),
-        );
-        assert.deepEqual(await call("wiki.put", params, request), replay);
-        assert.deepEqual(requests(a, switched), [
-          { ...active[0], state: "committed", cleanup: 0 },
-        ]);
-        const checkpoint = readState(a).find(
-          ({ scope }) => scope === alpha.value.id,
-        );
-        assert.equal(checkpoint.root, switched);
-        assert.equal(checkpoint.fence, active[0].fence);
-        await assert.rejects(at(identityA, pinPath), {
-          code: "content.notFound",
+        let switched, active, pinPath;
+        await t.test("lost ACK has a persisted switch and pin", async () => {
+          fault = true;
+          const lost = await call("wiki.put", params, request);
+          assert.equal(
+            lost.error?.data?.code,
+            "COMMIT_UNKNOWN",
+            JSON.stringify(lost),
+          );
+          assert.equal(published.length, count + 1);
+          switched = published.at(-1);
+          assert.equal(
+            (await at(identityA, `/homes/${a.id}/squads/${alpha.value.id}`))
+              .cid,
+            switched,
+          );
+          active = requests(a, switched);
+          assert.equal(active.length, 1);
+          assert.ok(["unknown", "prepared"].includes(active[0].state));
+          assert.equal(active[0].cleanup, 1);
+          pinPath = `/homes/${a.id}/control/${alpha.value.id}/pins/${active[0].attempt}`;
+          assert.equal((await at(identityA, pinPath)).cid, switched);
+          assert.equal((await inspect(switched, "/wiki/ack.md")).cid, cid);
         });
-        assert.equal(published.length, count + 1);
-        assert.equal((await inspect(switched, "/wiki/ack.md")).cid, cid);
+        await t.test("resume restores the receipt without replay", async () => {
+          const oldBoot = first.addresses.bootId;
+          await stop(first);
+          first = await start(a, factories, false, authorize);
+          assert.notEqual(first.addresses.bootId, oldBoot);
+          const replay = await call("wiki.put", params, request);
+          assert.equal(
+            replay.result?.bundleCid,
+            switched,
+            JSON.stringify(replay),
+          );
+          assert.deepEqual(await call("wiki.put", params, request), replay);
+          assert.deepEqual(requests(a, switched), [
+            { ...active[0], state: "committed", cleanup: 0 },
+          ]);
+          const checkpoint = readState(a).find(
+            ({ scope }) => scope === alpha.value.id,
+          );
+          assert.equal(checkpoint.root, switched);
+          assert.equal(checkpoint.fence, active[0].fence);
+          await assert.rejects(at(identityA, pinPath), {
+            code: "content.notFound",
+          });
+          assert.equal(published.length, count + 1);
+          assert.equal((await inspect(switched, "/wiki/ack.md")).cid, cid);
+        });
         await verifyIsolation();
       },
     );

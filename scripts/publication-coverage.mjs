@@ -104,11 +104,35 @@ const C = [
   ),
 ];
 
-const smoke = [
+const managed = "P-01–P-05 managed publication smoke";
+const managedSmoke = [
   "P-01 same Host: Home exclusivity, cross-root rejection and unchanged main",
   "P-02/P-05 Core draft, durable handoff, IPC subscription and CLI private source",
   "P-03 simultaneous real P/F compare-and-swap has exactly one winner",
   "P-04 real switch loses ACK, then reconciles durable receipt without re-publishing",
+];
+const smoke = [
+  managed,
+  ...managedSmoke.flatMap((name, i) => [
+    [managed, name],
+    ...[
+      ["exclusive Home and cross-root isolation"],
+      [
+        "IPC subscription and unloaded Squad",
+        "durable pin and publication survive Core draft release",
+        "CLI IPC round trip creates and releases the private source lease",
+        "both Wiki roots remain readable after move",
+      ],
+      [
+        "overlapping P/F submissions and journal outcome",
+        "reject remote and revoked routes",
+      ],
+      [
+        "lost ACK has a persisted switch and pin",
+        "resume restores the receipt without replay",
+      ],
+    ][i].map((child) => [managed, name, child]),
+  ]),
   H[5],
   H[32],
   H[33],
@@ -116,24 +140,70 @@ const smoke = [
   C[14],
 ];
 
+const lease =
+  "publisher hands a real lease to the durable pin or aborts on renewal failure";
+const managedRegression =
+  "R1 shares one real H6 Host, rejects a swapped fact store and resumes after Host restart";
+const drift =
+  "publication contract transcripts detect code, pin and fence drift";
+const vectors = "same publication vectors on memory and pinned real IPC";
+const vectorCases = [
+  "root/snapshot-pagination-transfer",
+  "root/core-bundle-car",
+  "root/atomic-cas",
+  "root/root-reconnect",
+  "immutable-node/directory-first",
+  "immutable-node/file-first",
+  "host/publish-cancel-pins",
+  "lease/draft-life",
+  ...[
+    "published",
+    "cleanup-retry",
+    "unsent",
+    "cancel-before",
+    "cancel-ack",
+    "cancel-pair",
+    "root-only",
+    "unpinned",
+    "incomplete",
+    "continuity",
+    "unhealthy",
+  ].map((mode) => `recovery/${mode}`),
+];
+
+const encode = (name) => JSON.stringify([name].flat());
+
 export function audit(report, expected) {
+  const keys = expected.map(encode);
   assert.ok(
-    expected.length && new Set(expected).size === expected.length,
+    keys.length && new Set(keys).size === keys.length,
     "Empty or duplicate coverage contract",
   );
   assert.match(report, /^TAP version 13$/m);
   const counts = new Map();
-  for (const [, failed, status] of report.matchAll(
-    /^\s*(not )?ok \d+ - (.+)$/gm,
+  const parents = [];
+  for (const [, indent, heading, failed, status] of report.matchAll(
+    /^( *)(?:# Subtest: (.+)|(not )?ok \d+ - (.+))$/gm,
   )) {
+    const depth = indent.length / 4;
+    assert.ok(
+      Number.isInteger(depth) && depth <= parents.length,
+      "Invalid TAP nesting",
+    );
+    parents.length = depth;
+    if (heading) {
+      parents.push(heading);
+      continue;
+    }
     assert.ok(!failed, `Failed test: ${status}`);
     assert.doesNotMatch(status, / # (SKIP|TODO)\b/i, `Skipped test: ${status}`);
-    counts.set(status, (counts.get(status) ?? 0) + 1);
+    const key = encode([...parents, status]);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  for (const name of expected) {
-    const observed = counts.get(name);
-    assert.ok(observed, `Missing test: ${name}`);
-    assert.equal(observed, 1, `Duplicate test: ${name}`);
+  for (const key of keys) {
+    const observed = counts.get(key);
+    assert.ok(observed, `Missing test: ${key}`);
+    assert.equal(observed, 1, `Duplicate test: ${key}`);
   }
 }
 
@@ -145,16 +215,40 @@ if (
   assert.deepEqual([H.length, G.length, C.length], [43, 4, 38]);
   const expected = {
     smoke,
-    "host-app": [...H.slice(0, 4), ...H.slice(32)],
+    "host-app": [
+      ...H.slice(0, 4),
+      ...H.slice(32, 36),
+      [H[35], H[36]],
+      [H[35], H[37]],
+      ...H.slice(38),
+    ],
     "host-crash": H.slice(5, 16),
     "host-runner": [H[4], ...H.slice(16, 32)],
     boundaries: [
       ...G,
       ...C,
-      "R1 shares one real H6 Host, rejects a swapped fact store and resumes after Host restart",
-      "publication contract transcripts detect code, pin and fence drift",
-      "publisher hands a real lease to the durable pin or aborts on renewal failure",
-      "same publication vectors on memory and pinned real IPC",
+      managedRegression,
+      ...[
+        "device",
+        "missing scope",
+        "extra scope",
+        "generation",
+        "fence",
+        "pin",
+      ].map((field) => [
+        managedRegression,
+        `rejects migration with wrong ${field}`,
+      ]),
+      drift,
+      ...["code", "pins", "reusedFence"].map((field) => [
+        drift,
+        `detects drift in ${field}`,
+      ]),
+      lease,
+      [lease, "content survives lease release"],
+      [lease, "renewal fails during pin confirmation"],
+      vectors,
+      ...vectorCases.map((step) => [vectors, step]),
     ],
   }[suite];
   assert.ok(expected, `Unknown coverage tier: ${suite}`);

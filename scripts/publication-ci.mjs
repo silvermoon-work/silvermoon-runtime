@@ -40,14 +40,12 @@ const git = (...args) =>
 
 function select(event, candidate, base, head) {
   const actual = git("rev-parse", "HEAD");
-  if (
-    ["schedule", "workflow_dispatch", "workflow_call"].includes(event) ||
-    candidate
-  ) {
-    if (event !== "schedule" && (!sha.test(candidate) || actual !== candidate))
-      throw new Error("Release check requires an exact candidate checkout SHA");
+  verifyRunSha(actual);
+  if (candidate || ["workflow_dispatch", "workflow_call"].includes(event)) {
+    verifyRunSha(candidate);
     return true;
   }
+  if (event === "schedule") return true;
   if (
     !["pull_request", "push"].includes(event) ||
     !sha.test(base) ||
@@ -68,6 +66,13 @@ function select(event, candidate, base, head) {
   }
 }
 
+function verifyRunSha(actual) {
+  if (!sha.test(actual ?? "") || actual !== process.env.GITHUB_SHA)
+    throw new Error(
+      "Publication regression requires checkout and candidate to match the run SHA",
+    );
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
@@ -83,6 +88,13 @@ if (
   } else if (command === "gate") {
     if (!["true", "false"].includes(args[0]))
       throw new Error("Missing regression selection");
+    verifyRunSha(git("rev-parse", "HEAD"));
+    verifyRunSha(args[3]);
+    if (args[4]) {
+      verifyRunSha(args[4]);
+      if (args[0] !== "true")
+        throw new Error("Release regression was not selected");
+    }
     gate(args[0] === "true", args[1], args[2]);
   } else throw new Error(`Unknown publication CI command: ${command}`);
 }
