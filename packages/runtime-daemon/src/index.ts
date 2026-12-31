@@ -167,20 +167,18 @@ export async function startDaemon(options: Options) {
           },
         },
         options.report,
+        owner.verify,
+        owner.bootId,
+        (id) => executions.cancel(id),
+        revokeExecution,
+        (id) => squads.loaded(id),
+        startBusinessExecution,
         {
-          verifyOwner: owner.verify,
-          runtimeId: owner.bootId,
-          cancelExecution: (id) => executions.cancel(id),
-          revokeExecution,
-          isLoaded: (id) => squads.loaded(id),
-          startBusiness: startBusinessExecution,
-          workerHost: {
-            grants,
-            endpoint: () => mcpEndpoint,
-            hasExecutionLease: (id) => resources.hasExecution(id),
-            confirmIsolation: (id, leaseId) =>
-              executions.confirmIsolation(id, leaseId),
-          },
+          grants,
+          endpoint: () => mcpEndpoint,
+          hasExecutionLease: (id) => resources.hasExecution(id),
+          confirmIsolation: (id, leaseId) =>
+            executions.confirmIsolation(id, leaseId),
         },
       );
     } else await options.recover(owner.home, owner.bootId);

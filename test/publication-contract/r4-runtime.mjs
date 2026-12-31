@@ -89,6 +89,7 @@ export async function openLightRuntime({
     gateway,
     startRunner: runtime.startRunner,
     recordExecution: runtime.recordExecution,
+    rollback: runtime.rollback,
     call(grant, method, params, id = uuidV7(clock.now())) {
       return handleRpc(
         { jsonrpc: "2.0", id, method, params },

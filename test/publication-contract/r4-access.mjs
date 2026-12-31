@@ -97,7 +97,10 @@ export class TaskCore extends FixtureCore {
           assert.equal(actor.kind, "runner");
           assert.equal(item.action.expectedTaskRev, tasks[taskId].rev);
           assert.equal(typeof item.action.reason, "string");
-          tasks[taskId].andon = { atRev: tasks[taskId].rev + 1 };
+          tasks[taskId].andon = {
+            atRev: tasks[taskId].rev + 1,
+            reason: item.action.reason,
+          };
           break;
         default:
           assert.fail(`unexpected Core action: ${type}`);

@@ -293,15 +293,34 @@ export function managedPublication(
   home: string,
   config: PublicationConfig,
   report: PublicationReport,
-  runtime: ManagedRuntime,
+  verifyOwner: ManagedRuntime["verifyOwner"],
+  runtimeId: ManagedRuntime["runtimeId"],
+  cancelExecution?: ManagedRuntime["cancelExecution"],
+  revokeExecution?: ManagedRuntime["revokeExecution"],
+  isLoaded?: ManagedRuntime["isLoaded"],
+  startBusiness?: ManagedRuntime["startBusiness"],
+  workerHost?: ManagedRuntime["workerHost"],
 ) {
-  return assembleManagedPublication(home, config, report, runtime, (intent) =>
-    openPrivatePublisher({
-      intent,
-      factories: config.host,
-      verifyOwner: runtime.verifyOwner,
-      report,
-    }),
+  return assembleManagedPublication(
+    home,
+    config,
+    report,
+    {
+      verifyOwner,
+      runtimeId,
+      ...(cancelExecution === undefined ? {} : { cancelExecution }),
+      ...(revokeExecution === undefined ? {} : { revokeExecution }),
+      ...(isLoaded === undefined ? {} : { isLoaded }),
+      ...(startBusiness === undefined ? {} : { startBusiness }),
+      ...(workerHost === undefined ? {} : { workerHost }),
+    },
+    (intent) =>
+      openPrivatePublisher({
+        intent,
+        factories: config.host,
+        verifyOwner,
+        report,
+      }),
   );
 }
 

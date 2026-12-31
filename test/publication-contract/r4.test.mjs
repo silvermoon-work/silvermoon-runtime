@@ -3,7 +3,7 @@ import { withLightGuard } from "./guard.mjs";
 
 test("R4: publication business contracts", { timeout: 15_000 }, async (t) => {
   const counts = await withLightGuard(async () => {
-    const { positionalBatch } = await import("./r4-batch.mjs");
+    const { positionalBatch, versionRollback } = await import("./r4-batch.mjs");
     await t.test("H01: positional results and atomic failure", positionalBatch);
     const { diagnosticsScope, frozenAssets, workerCannotResolveAndon } =
       await import("./r4-access.mjs");
@@ -19,11 +19,23 @@ test("R4: publication business contracts", { timeout: 15_000 }, async (t) => {
       workerCannotResolveAndon,
     );
     const { publicationRecovery } = await import("./r4-recovery.mjs");
+    const { recoverDetached } = await import("./r4-detached.mjs");
+    for (const [id, mode] of [
+      ["H06", "claim"],
+      ["H09", "published"],
+      ["H11", "cancel-deactivate"],
+      ["H12", "cancel-reject"],
+    ])
+      await t.test(`${id}: ${mode}`, () => recoverDetached(mode));
     for (const [id, fault] of [
       ["H37", "ack"],
       ["H38", "cas"],
     ])
       await t.test(`${id}: ${fault}`, () => publicationRecovery(fault));
+    await t.test(
+      "H39: private rollback and unaffected local policy",
+      versionRollback,
+    );
     const { presetFault } = await import("./r4-cli.mjs");
     for (const kind of ["reject", "batch-ack", "create-ack"])
       for (const machine of [true, false])

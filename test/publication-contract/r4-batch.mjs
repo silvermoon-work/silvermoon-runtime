@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkRequest } from "@silvermoon-ai/runtime-protocol";
 import { uuidV7 } from "../../packages/runtime-daemon/dist/gateway.js";
+import { sendEvents } from "../../packages/runtime-daemon/dist/streams.js";
 import { memoryRoot } from "./memory.mjs";
 import { managedMemoryPublisher } from "./r4-memory.mjs";
-import { FixtureCore, openLightRuntime } from "./r4-runtime.mjs";
+import { FixtureCore, lightCase, openLightRuntime } from "./r4-runtime.mjs";
 
 class BatchCore extends FixtureCore {
   async query(query) {
@@ -99,6 +100,103 @@ class BatchCore extends FixtureCore {
     });
     return { answers };
   }
+}
+
+export async function versionRollback() {
+  let allowed = false;
+  let drafts = 0;
+  await lightCase(
+    {
+      config: {
+        authorizeRollback: () => allowed,
+        core: { abiVersion: "0.2.0", SilvermoonCore: BatchCore },
+      },
+      wrapHost: (host) => ({
+        ...host,
+        draft(base) {
+          drafts++;
+          return host.draft(base);
+        },
+      }),
+    },
+    async ({ call, clock, create, host, issue, rollback }) => {
+      const { squadId, generation } = await create("before");
+      const initial = await host.pair(squadId);
+      const grant = issue(
+        [squadId],
+        ["squad.get", "squad.setName", "policy.put", "policy.get"],
+      );
+      const request = (method, params) =>
+        call(grant, method, { squadId, ...params });
+      assert.deepEqual(
+        (await request("squad.setName", { generation, name: "after" })).result,
+        { generation, rev: 1 },
+      );
+      const renamed = await host.pair(squadId);
+      const beforeLocal = drafts;
+      assert.deepEqual((await request("squad.get")).result, {
+        id: squadId,
+        generation,
+        rev: 1,
+        name: "after",
+        description: "",
+      });
+      const policy = {
+        concurrency: 2,
+        defaultBinding: null,
+        roleBindings: {},
+      };
+      assert.deepEqual(
+        (await request("policy.put", { expectedVersion: 0, ...policy })).result,
+        { version: 1, ...policy },
+      );
+      assert.deepEqual((await request("policy.get")).result, {
+        version: 1,
+        ...policy,
+      });
+      assert.deepEqual(await host.pair(squadId), renamed);
+      assert.equal(drafts, beforeLocal);
+
+      const intent = {
+        id: uuidV7(clock.now()),
+        scope: squadId,
+        generation,
+        target: initial.root,
+      };
+      let isolated = 0;
+      const isolate = async (scope) => {
+        assert.equal(scope, squadId);
+        isolated++;
+      };
+      await assert.rejects(rollback(intent, isolate), { code: "FORBIDDEN" });
+      assert.equal(isolated, 0);
+      assert.deepEqual(await host.pair(squadId), renamed);
+      allowed = true;
+      const result = await rollback(intent, isolate);
+      assert.equal(isolated, 1);
+      assert.notEqual(result.generation, generation);
+      assert.equal((await host.pair(squadId)).root, result.bundleCid);
+      assert.deepEqual((await request("squad.get")).result, {
+        id: squadId,
+        generation: result.generation,
+        rev: 0,
+        name: "before",
+        description: "",
+      });
+      const nextWrite = await request("squad.setName", {
+        generation: result.generation,
+        name: "after rollback",
+      });
+      assert.deepEqual(nextWrite.result, {
+        generation: result.generation,
+        rev: 1,
+      });
+      assert.deepEqual((await request("policy.get")).result, {
+        version: 1,
+        ...policy,
+      });
+    },
+  );
 }
 
 export async function positionalBatch() {
@@ -313,6 +411,89 @@ export async function positionalBatch() {
       ]);
     } finally {
       stop();
+    }
+    const observer = runtime.grants.issue({
+      actor: "Observer",
+      principalId: "subscription-observer",
+      squadIds: [squadId],
+      methods: ["runtime.subscribe", "runtime.status"],
+      expiresAt: timestamp + 60_000,
+    }).grant;
+    const source = await runtime.gateway.watch(
+      checked.value,
+      observer,
+      observer.signal,
+    );
+    const initial = await source.current();
+    const unrelated = [];
+    const stopUnrelated = source.listen((event) => unrelated.push(event));
+    try {
+      const other = await runtime.call(
+        issue([], ["squad.create"]),
+        "squad.create",
+        { name: "unrelated", description: "" },
+      );
+      assert.ok(other.result, JSON.stringify(other));
+      assert.deepEqual(await source.current(), initial);
+      assert.deepEqual(unrelated, []);
+    } finally {
+      stopUnrelated();
+    }
+
+    const ready = Promise.withResolvers();
+    const frames = [];
+    let status;
+    let detached = false;
+    const sent = sendEvents(
+      {
+        writeHead(code) {
+          status = code;
+        },
+        flushHeaders() {},
+        write(frame) {
+          frames.push(frame);
+          if (frames.length === 2) ready.resolve();
+          return true;
+        },
+      },
+      checked.value,
+      {
+        current: () => source.current(),
+        listen(notify) {
+          const off = source.listen(notify);
+          return () => {
+            detached = true;
+            off();
+          };
+        },
+      },
+      observer.signal,
+    );
+    const closed = assert.rejects(
+      sent,
+      (error) => observer.signal.aborted && error === observer.signal.reason,
+    );
+    try {
+      await Promise.race([ready.promise, sent]);
+      assert.equal(status, 200);
+      assert.deepEqual(
+        frames,
+        initial.map(
+          ({ event, data }) =>
+            `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`,
+        ),
+      );
+      runtime.grants.revoke(observer.id);
+      assert.ok(
+        (await request("squad.setName", { generation, name: "after revoke" }))
+          .result,
+      );
+      await closed;
+      assert.equal(detached, true);
+      assert.equal(frames.length, 2);
+    } finally {
+      if (!observer.signal.aborted) runtime.grants.revoke(observer.id);
+      await closed;
     }
     assert.deepEqual(reports, []);
   } finally {
