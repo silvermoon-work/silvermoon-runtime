@@ -11,9 +11,11 @@
 
 ## 正式存储与恢复
 
-以单独 Home 配置 `publication.homeId`（持久不变），首次显式设置 `initialize: true`，随后关闭初始化选项。宿主提供固定版本的 IPAB `L1Host`、`L1IpcClient` 和 `ensureSecureDirectory` 构造函数；状态目录只允许位于受信 Home 的 `publication-host`，不接受外部地址、共享根或缺少私有临时根的客户端。CI 使用 IPAB `5143ac18b616317c30915dd26ae83c6dd8e73d3e` 和 Core `69280b0aa8e378baddf9fafe8e0b5a7129323e16`（ABI `0.2.0`），不编译 Silvermoon 主仓。
+每个 Home 配置唯一且不变的 `publication.homeId`。宿主用固定源码构建的 IPAB 公开入口组装 `publication.host`：`managedHostFactories(await import("@ipab/host/managed-service"), await import("@ipab/host-client"))`。Runtime 通过本机唯一受管 Host 获取 Home 写权，不随 Runtime 启停 Host，也不从 Home 推导服务位置。私根、默认私根和 `main` 共享块库，但各自提交；裸 CID 可跨根读取，仍需按来源授权。CI 固定 IPAB `a80ebf7062e349ebab7e83f00b4ecc4d69657da1`（内核 ABI `2.0.0`）与 Core `69280b0aa8e378baddf9fafe8e0b5a7129323e16`（ABI `0.2.0`），不编译 Silvermoon 主仓。
 
-Linux 与 Windows 嵌入宿主构造 `L1Host` 时须展开 `publicationKernel(absoluteKernelPath)` 返回的选项，其中路径是受信 IPAB 解析器给出的内核二进制。启动器将两个内核绑定到 Runtime 进程的生命周期，避免 Daemon 崩溃后私有内核仍占有状态目录；不删除锁、不按 PID 回收已有外部进程。
+全新 Home 首次显式设置 `initialize: true`，其余启动省略该选项。默认启动只接受现存事实库的 `canonical([homeId,{owner,homeId,deviceId,rootId}])` 和对应的持久绑定；根或映射缺失、错配或端点换轮均不创建替代库。初始化结果不明时保留 `publication-init.json`；仅在尚无事实库且人工核对后用 `initialize: true, recoverInitialization: true` 重试同一 `initId`。有库则只按已有绑定重连；残缺库保留现场核对，不手工删意图或重新初始化。
+
+**旧事实库切换**：先停止旧 Runtime 写入，对账全部未决请求和清理，备份一致 SQLite、旧 Host 状态和旧二进制。由旧工具导出完整 CAR，在固定 H6 的共享块库中离线导入并准备目标持久 Home 根，核对源与目标整根 HEAD 相同。用独立交接清单调用 `migratePublicationBinding({ home, host, manifest })`：清单含 `homeId`、旧 `oldDeviceId`、`expectedIdentity`、`sourceHead`、`targetHead`、`scopes`（scope、generation、root、fence）和 `pins`（scope、attempt、candidate）。维护入口只重连目标、核对清单与历史，再原子更新身份一行；不自动导入、修复、删旧目录或强制迁移。失败保留旧库，结果不明先只读核对绑定。新库开放写入前可整体还原一致备份及旧运行环境；开放写入后须停写并对账增量或前滚，不得只改回身份。
 
 - 正式私有树 `/homes/<homeId>/squads/<squadId>` 保存 `squad.json`、Core `tasks/` 及扩展资产、标签；只有此绑定的 CID 是 `bundleCid`。控制目录分开保存写入栅栏和候选 DAG 引用，不含业务回执。`runtime.sqlite` 以 WAL/FULL 保存 Home 绑定、请求、执行、策略、会话和笔记；备份须包含尚未 checkpoint 的 WAL，不能从业务树补造本机事实。`derived.sqlite` 可丢弃，启动时按各分区来源 CID 和校验摘要重建。
 - SQLite 先持久写 `received`，固定请求身份、指纹和来源。候选闭包完整且保护引用确认后写 `prepared`；正式路径 `P` 和令牌 `F` 在同一次 Host 条件提交中更新。回执、事实 delta 与 SQLite 核对点同事务落盘后才成功应答。无变更及纯本机写不换根。

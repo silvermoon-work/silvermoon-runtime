@@ -20,6 +20,7 @@ on:
       - test/publication-crash.mjs
       - test/publication-contract/**
       - test/publication-kernel.mjs
+      - test/publication-managed*.mjs
       - test/runner-crash-child.mjs
 permissions:
   contents: read
@@ -43,7 +44,7 @@ jobs:
             name: publication contracts (ubuntu-latest)
             contracts: true
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 18
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 18 }}
     env:
       SM_IPAB: ${{ github.workspace }}/.pinned-ipab
       SM_CORE: ${{ github.workspace }}/.pinned-core
@@ -53,7 +54,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: silvermoon-work/ipab
-          ref: 5143ac18b616317c30915dd26ae83c6dd8e73d3e
+          ref: a80ebf7062e349ebab7e83f00b4ecc4d69657da1
           path: .pinned-ipab
           persist-credentials: false
       - uses: actions/checkout@v6
@@ -79,7 +80,9 @@ jobs:
         shell: pwsh
         working-directory: .pinned-ipab
         run: |
-          if ((git rev-parse HEAD) -ne '5143ac18b616317c30915dd26ae83c6dd8e73d3e') { exit 1 }
+          if ((git rev-parse HEAD) -ne 'a80ebf7062e349ebab7e83f00b4ecc4d69657da1') { exit 1 }
+          node --version
+          pnpm --version
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec turbo run build --filter=@ipab/host
@@ -107,6 +110,8 @@ jobs:
       - run: node --test test/guarded-execution.mjs
         if: ${{ !matrix.contracts }}
       - run: node --test test/publication-crash.mjs
+        if: ${{ !matrix.contracts }}
+      - run: node --test test/publication-managed.mjs
         if: ${{ !matrix.contracts }}
       - run: node --test --test-skip-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
         if: ${{ !matrix.contracts }}

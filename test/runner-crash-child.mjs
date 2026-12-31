@@ -3,9 +3,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { startDaemon } from "../packages/runtime-daemon/dist/index.js";
-import { publicationKernelOptions } from "./publication-kernel.mjs";
+import { fixtureHostFactories } from "./publication-managed-fixture.mjs";
 
-const [home, scope, boundary] = process.argv.slice(2);
+const [home, scope, boundary, stateDir] = process.argv.slice(2);
 const executionKind = boundary.startsWith("checker-") ? "check" : "worker";
 const executionBoundary = boundary.replace(/^checker-/, "");
 const load = (env, name) =>
@@ -13,13 +13,7 @@ const load = (env, name) =>
     pathToFileURL(join(process.env[env], "packages", name, "dist", "index.js"))
       .href
   );
-const { L1Host } = await load("SM_IPAB", "host");
-const { L1IpcClient, ensureSecureDirectory } = await load(
-  "SM_IPAB",
-  "host-client",
-);
 const { SilvermoonCore, abiVersion } = await load("SM_CORE", "core");
-const kernelOptions = await publicationKernelOptions(process.env.SM_IPAB);
 
 function cut(point) {
   writeSync(1, `${point}\n`);
@@ -81,22 +75,16 @@ const daemon = await startDaemon({
     initialize: false,
     runner: true,
     core: { SilvermoonCore, abiVersion },
-    host: {
-      createStateDirectory: ensureSecureDirectory,
-      createHost: (stateDir) =>
-        new L1Host({
-          stateDir,
-          initTrust: true,
-          maintenanceIntervalMs: 0,
-          ...kernelOptions,
-        }),
-      createClient(stateDir) {
-        const client = new L1IpcClient({ stateDir });
-        if (boundary === "published" || boundary === "late-proof") {
-          const route = client.localContent.private;
-          const commit = route.content.commit;
-          route.content.commit = async (input) => {
-            const result = await commit(input);
+    host: fixtureHostFactories(stateDir, (client) => ({
+      close: () => client.close(),
+      async resume(expected) {
+        const binding = await client.resume(expected);
+        if (boundary !== "published" && boundary !== "late-proof")
+          return binding;
+        return {
+          ...binding,
+          async commit(input) {
+            const result = await binding.commit(input);
             if (
               input.changes.some(
                 ({ path }) => path === `/homes/fixture/squads/${scope}`,
@@ -104,11 +92,10 @@ const daemon = await startDaemon({
             )
               cut(boundary);
             return result;
-          };
-        }
-        return client;
+          },
+        };
       },
-    },
+    })),
   },
   admitWorker: () => true,
   recover: async () => {},

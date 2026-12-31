@@ -65,7 +65,12 @@ export async function makeFixture(backend) {
   }
 
   async function connect(initialize) {
-    connection = await backend.connect({ home, initialize, wrapRoot: root });
+    connection = await backend.connect({
+      home,
+      initialize,
+      wrapRoot: root,
+      wrapCommit: (commit) => wrap("commit", commit),
+    });
   }
 
   const fixture = {
@@ -144,6 +149,7 @@ export async function makeFixture(backend) {
       for (const cleanup of [
         ...leases.reverse(),
         () => connection?.publisher.stop(),
+        () => backend.stop?.(),
         () => rm(directory, { recursive: true, force: true, maxRetries: 10 }),
       ]) {
         try {

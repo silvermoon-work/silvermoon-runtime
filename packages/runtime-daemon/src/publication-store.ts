@@ -1,6 +1,7 @@
-import { closeSync, existsSync, lstatSync, openSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { businessCodes, type ErrorCode } from "@silvermoon-ai/runtime-protocol";
 import { BusinessError, record, type StaleDetails } from "./rpc.js";
 
@@ -209,23 +210,98 @@ function assertFile(path: string) {
       (stat.uid !== process.geteuid?.() || (stat.mode & 0o077) !== 0))
   )
     throw new Error("FACT_FILE_UNTRUSTED");
+  return stat;
+}
+
+function optionalFile(path: string) {
+  try {
+    return assertFile(path);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT")
+      return;
+    throw error;
+  }
+}
+
+function factFiles(path: string) {
+  const file = assertFile(path);
+  const wal = optionalFile(path + "-wal");
+  const shm = optionalFile(path + "-shm");
+  const journal = optionalFile(path + "-journal");
+  return { file, wal, shm, journal };
+}
+
+function readBinding(db: DatabaseSync) {
+  const rows = db.prepare("SELECT singleton, home_id FROM home_meta").all();
+  if (
+    rows.length !== 1 ||
+    rows[0]?.["singleton"] !== 1 ||
+    typeof rows[0]["home_id"] !== "string"
+  )
+    throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
+  return rows[0]["home_id"];
+}
+
+function binding(db: DatabaseSync) {
+  if (
+    db.prepare("PRAGMA user_version").get()?.["user_version"] !== 1 ||
+    db.prepare("PRAGMA quick_check").get()?.["quick_check"] !== "ok"
+  )
+    throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
+  db.prepare("SELECT quarantine FROM squad_state LIMIT 0");
+  return readBinding(db);
+}
+
+export function readFactStore<T>(
+  home: string,
+  read: (db: DatabaseSync, encoded: string, fileId: string) => T,
+) {
+  const path = join(home, "runtime.sqlite");
+  const { file, wal, shm, journal } = factFiles(path);
+  if (journal || (wal?.size && !shm)) throw new Error("FACT_RECOVERY_REQUIRED");
+  const uri = pathToFileURL(path);
+  if (!wal?.size) uri.searchParams.set("immutable", "1");
+  using db = new DatabaseSync(uri, { readOnly: true, timeout: 0 });
+  db.exec("PRAGMA trusted_schema=OFF");
+  const encoded = binding(db);
+  const current = factFiles(path).file;
+  if (current.dev !== file.dev || current.ino !== file.ino)
+    throw new Error("FACT_FILE_REPLACED");
+  return read(db, encoded, `${file.dev}:${file.ino}`);
+}
+
+export function bindingEvidence(db: DatabaseSync) {
+  return {
+    checkpoints: db
+      .prepare(
+        "SELECT scope,root,fence,generation FROM squad_state ORDER BY scope",
+      )
+      .all()
+      .map((row) => ({ scope: text(row.scope), ...decodeCheckpoint(row) })),
+    pending: db
+      .prepare(
+        "SELECT * FROM requests WHERE state IN ('received','prepared','unknown') ORDER BY t,key",
+      )
+      .all()
+      .map(decodeEntry),
+  };
 }
 
 export function openFactStore(
   home: string,
   homeId: string,
   initialize: boolean,
+  assertActive?: () => void,
 ) {
   if (!statSync(home).isDirectory() || !homeId)
     throw new Error("FACT_HOME_INVALID");
   const path = join(home, "runtime.sqlite");
   if (initialize) closeSync(openSync(path, "wx", 0o600));
-  assertFile(path);
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    const sidecar = path + suffix;
-    if (existsSync(sidecar)) assertFile(sidecar);
-  }
+  factFiles(path);
+  if (!initialize && readFactStore(home, (_, encoded) => encoded) !== homeId)
+    throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
   const db = new DatabaseSync(path, { timeout: 0 });
+  let bound = false;
   try {
     if (db.prepare("PRAGMA journal_mode=WAL").get()?.["journal_mode"] !== "wal")
       throw new Error("FACT_WAL_UNAVAILABLE");
@@ -244,15 +320,9 @@ export function openFactStore(
           homeId,
         );
       });
-    if (
-      db.prepare("PRAGMA user_version").get()?.["user_version"] !== 1 ||
-      db.prepare("PRAGMA quick_check").get()?.["quick_check"] !== "ok" ||
-      db.prepare("SELECT home_id FROM home_meta WHERE singleton=1").get()?.[
-        "home_id"
-      ] !== homeId
-    )
+    if (binding(db) !== homeId)
       throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
-    db.prepare("SELECT quarantine FROM squad_state LIMIT 0");
+    bound = true;
   } catch (error) {
     db.close();
     throw error;
@@ -261,6 +331,9 @@ export function openFactStore(
   function transaction<T>(operation: () => T): T {
     db.exec("BEGIN IMMEDIATE");
     try {
+      assertActive?.();
+      if (bound && readBinding(db) !== homeId)
+        throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
       const result = operation();
       db.exec("COMMIT");
       return result;
@@ -393,16 +466,20 @@ export function openFactStore(
         .get(scope);
     },
     quarantine(scope: string, reason: Quarantine) {
-      const store = db
-        .prepare("SELECT generation,root,fence FROM squad_state WHERE scope=?")
-        .get(scope);
-      checkPoint(
-        scope,
-        store
-          ? decodeCheckpoint(store)
-          : { root: null, fence: null, generation: null },
-        reason,
-      );
+      transaction(() => {
+        const store = db
+          .prepare(
+            "SELECT generation,root,fence FROM squad_state WHERE scope=?",
+          )
+          .get(scope);
+        checkPoint(
+          scope,
+          store
+            ? decodeCheckpoint(store)
+            : { root: null, fence: null, generation: null },
+          reason,
+        );
+      });
     },
     pending() {
       return db
@@ -504,22 +581,26 @@ export function openFactStore(
       });
     },
     unknown(key: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET state='unknown' WHERE key=? AND state IN ('prepared','unknown')",
-          )
-          .run(key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              "UPDATE requests SET state='unknown' WHERE key=? AND state IN ('prepared','unknown')",
+            )
+            .run(key),
+        );
+      });
     },
     cancel(key: string, token: string, value: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET cancel=?,cancel_value=? WHERE key=? AND state IN ('prepared','unknown') AND cancel IS NULL",
-          )
-          .run(token, value, key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              "UPDATE requests SET cancel=?,cancel_value=? WHERE key=? AND state IN ('prepared','unknown') AND cancel IS NULL",
+            )
+            .run(token, value, key),
+        );
+      });
     },
     finish(
       current: Entry,
@@ -579,15 +660,80 @@ export function openFactStore(
       });
     },
     cleaned(key: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET cleanup=0 WHERE key=? AND state IN ('committed','failed')",
-          )
-          .run(key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              "UPDATE requests SET cleanup=0 WHERE key=? AND state IN ('committed','failed')",
+            )
+            .run(key),
+        );
+      });
     },
   };
+}
+
+export function migrationFacts(db: DatabaseSync) {
+  if (
+    db
+      .prepare(
+        `
+    SELECT 1 FROM squad_state WHERE quarantine IS NOT NULL
+    UNION ALL SELECT 1 FROM requests WHERE state IN ('received','prepared','unknown') OR cleanup=1
+    UNION ALL SELECT 1 FROM protection_gc WHERE terminal=0
+    UNION ALL SELECT 1 FROM sqlite_schema WHERE type='trigger'
+    LIMIT 1
+  `,
+      )
+      .get()
+  )
+    throw new Error("PUBLICATION_MIGRATION_NOT_QUIESCENT");
+  return {
+    scopes: db
+      .prepare(
+        "SELECT scope,generation,root,fence FROM squad_state ORDER BY scope",
+      )
+      .all(),
+    pins: db
+      .prepare(
+        "SELECT scope,attempt,candidate FROM protection_gc ORDER BY scope,attempt",
+      )
+      .all(),
+    roots: db
+      .prepare("SELECT scope,root FROM published_roots ORDER BY scope,root")
+      .all(),
+  };
+}
+
+export function switchFactBinding(
+  home: string,
+  before: string,
+  after: string,
+  verify: (db: DatabaseSync) => void,
+) {
+  const path = join(home, "runtime.sqlite");
+  factFiles(path);
+  using db = new DatabaseSync(path, { timeout: 0 });
+  db.exec("PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (binding(db) !== before)
+      throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
+    verify(db);
+    change(
+      db
+        .prepare(
+          "UPDATE home_meta SET home_id=? WHERE singleton=1 AND home_id=?",
+        )
+        .run(after, before),
+    );
+    if (readBinding(db) !== after)
+      throw new Error("FACT_SCHEMA_OR_BINDING_INVALID");
+    db.exec("COMMIT");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 function change(result: { changes: number | bigint }) {
