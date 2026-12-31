@@ -11,6 +11,7 @@ import {
   type Identity,
 } from "../src/managed-host.js";
 import { managedPublication } from "../src/managed-publication.js";
+import { publicationIntent } from "../src/publication-binding.js";
 import { migratePublicationBinding } from "../src/publication-migration.js";
 import { openFactStore, switchFactBinding } from "../src/publication-store.js";
 import { makeTestHome } from "./fixtures/home.js";
@@ -43,6 +44,99 @@ const identity = Object.freeze({
 } satisfies Identity);
 const unavailable = () => Promise.reject(new Error("unexpected content call"));
 
+test("R1 rejects every fact mutation after a live database rebind", async () => {
+  const home = await mkdtemp(join(tmpdir(), "sm-live-rebind-"));
+  const encoded = canonical([identity.homeId, identity]);
+  const store = openFactStore(home, encoded, true);
+  try {
+    const base = { root: null, fence: null, generation: null };
+    const plan = {
+      candidate: "candidate",
+      generation: "generation",
+      result: null,
+    };
+    for (const key of ["prepared", "terminal"]) {
+      store.claim({
+        key,
+        scope: key,
+        timestamp: 100,
+        retainUntil: 200,
+        fingerprint: key,
+        attempt: key,
+        inputs: null,
+      });
+      store.protect(key, base, plan.candidate);
+      store.prepare(key, "fence", plan);
+      const current = store.entry(key);
+      if (!current) throw new Error("Missing seeded request");
+      if (key === "terminal")
+        store.finish(
+          current,
+          { root: plan.candidate, fence: "fence", generation: plan.generation },
+          plan,
+        );
+    }
+    using db = new DatabaseSync(join(home, "runtime.sqlite"));
+    db.prepare("UPDATE home_meta SET home_id=?").run(
+      canonical([identity.homeId, { ...identity, rootId: "another-root" }]),
+    );
+    const facts = () =>
+      ["home_meta", "squad_state", "requests", "protection_gc"].map((table) =>
+        db.prepare(`SELECT * FROM ${table}`).all(),
+      );
+    const before = facts();
+    const errors: unknown[] = [];
+    for (const write of [
+      () => store.quarantine("prepared", "checkpoint-mismatch"),
+      () => store.unknown("prepared"),
+      () => store.cancel("prepared", "cancel", "value"),
+      () => store.cleaned("terminal"),
+    ]) {
+      try {
+        write();
+        errors.push(null);
+      } catch (error) {
+        errors.push((error as Error).message);
+      }
+    }
+    expect({ facts: facts(), errors }).toEqual({
+      facts: before,
+      errors: Array.from({ length: 4 }, () => "FACT_SCHEMA_OR_BINDING_INVALID"),
+    });
+  } finally {
+    store.close();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { initialize: "false" },
+  { initialize: 1 },
+  { initialize: null },
+  { initialize: true, recoverInitialization: "false" },
+  { initialize: true, recoverInitialization: 0 },
+  { initialize: true, recoverInitialization: null },
+  { recoverInitialization: true },
+  { initialize: false, recoverInitialization: true },
+])(
+  "R1 rejects invalid initialization options before intent: %j",
+  async (options) => {
+    const home = await mkdtemp(join(tmpdir(), "sm-invalid-init-"));
+    try {
+      await expect(
+        publicationIntent({
+          home,
+          homeId: identity.homeId,
+          ...(options as Parameters<typeof publicationIntent>[0]),
+        }),
+      ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+      expect(await readdir(home)).toEqual([]);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
 test("R1 accepts only the configured Home's exact canonical persistent identity", () => {
   const valid = canonical([identity.homeId, identity]);
   expect(decodeBinding(valid, identity.homeId)).toEqual(identity);
@@ -61,8 +155,15 @@ test("R1 accepts only the configured Home's exact canonical persistent identity"
   }
 });
 function fakeHost() {
-  const calls = { initialize: [] as string[], resume: 0, release: 0, close: 0 };
+  const calls = {
+    initialize: [] as string[],
+    resume: 0,
+    release: 0,
+    close: 0,
+    drafts: 0,
+  };
   const flags = { dropped: false, workbenchRunId: "boot", headCid: "head" };
+  const paths = new Map<string, string>();
   const binding = {
     identity,
     snapshot: async () => ({
@@ -97,35 +198,46 @@ function fakeHost() {
       return {
         content: {
           content: {
-            inspect: async () => {
+            inspect: async ({ target }) => {
+              const cid = paths.get(target.path);
+              if (cid && "root" in target && target.root)
+                return {
+                  cid,
+                  rootCid: target.root,
+                  shape: "directory",
+                  size: null,
+                };
               throw Object.assign(new Error("missing"), {
                 code: "content.notFound",
               });
             },
             list: unavailable,
-            probe: unavailable,
+            probe: async () => ({ states: ["complete"] }),
           },
           downloadCar: unavailable,
           downloadFile: unavailable,
           uploadFile: unavailable,
           uploadCar: unavailable,
-          createTemporaryRoot: async () => ({
-            client: {
-              content: {
-                snapshot: unavailable,
-                inspect: unavailable,
-                list: unavailable,
-                probe: unavailable,
-                commit: unavailable,
+          createTemporaryRoot: async () => {
+            calls.drafts++;
+            return {
+              client: {
+                content: {
+                  snapshot: unavailable,
+                  inspect: unavailable,
+                  list: unavailable,
+                  probe: unavailable,
+                  commit: unavailable,
+                },
+                downloadCar: unavailable,
+                downloadFile: unavailable,
+                uploadFile: unavailable,
+                uploadCar: unavailable,
               },
-              downloadCar: unavailable,
-              downloadFile: unavailable,
-              uploadFile: unavailable,
-              uploadCar: unavailable,
-            },
-            release: async () => {},
-            renew: unavailable,
-          }),
+              release: async () => {},
+              renew: unavailable,
+            };
+          },
         },
         verify: async () => ({
           endpoint:
@@ -146,8 +258,105 @@ function fakeHost() {
       };
     },
   };
-  return { host, calls, flags, binding };
+  return { host, calls, flags, binding, paths };
 }
+
+test.each(["missing", "foreign-fence", "published"] as const)(
+  "R1 resume checks each scope at a fixed HEAD before opening writes (%s)",
+  async (kind) => {
+    const home = await mkdtemp(join(tmpdir(), "sm-resume-pair-"));
+    const file = join(home, "runtime.sqlite");
+    const { host, calls, paths } = fakeHost();
+    const store = openFactStore(
+      home,
+      canonical([identity.homeId, identity]),
+      true,
+    );
+    function setPair(scope: string, root: string | null, fence: string) {
+      if (root) paths.set(`/homes/home/squads/${scope}`, root);
+      paths.set(`/homes/home/control/${scope}/fence`, fence);
+    }
+    try {
+      for (const scope of ["stable", "checked"]) {
+        const base = {
+          root: `${scope}-root`,
+          fence: `${scope}-fence`,
+          generation: "gen",
+        };
+        const plan = {
+          candidate: base.root,
+          generation: base.generation,
+          result: null,
+        };
+        store.claim({
+          key: scope,
+          scope,
+          timestamp: 100,
+          retainUntil: 200,
+          fingerprint: scope,
+          attempt: scope,
+          inputs: null,
+        });
+        const entry = store.entry(scope);
+        if (!entry) throw new Error("Missing seeded request");
+        store.finish(entry, base, plan);
+      }
+      setPair("stable", "stable-root", "stable-fence");
+      if (kind === "foreign-fence") setPair("checked", null, "foreign");
+      if (kind === "published") {
+        store.claim({
+          key: "pending",
+          scope: "checked",
+          timestamp: 101,
+          retainUntil: 200,
+          fingerprint: "pending",
+          attempt: "attempt",
+          inputs: null,
+        });
+        store.protect("pending", store.checkpoint("checked"), "next-root");
+        store.prepare("pending", "next-fence", {
+          candidate: "next-root",
+          generation: "next-gen",
+          result: null,
+        });
+        setPair("checked", "next-root", "next-fence");
+        paths.set("/homes/home/control/checked/pins/attempt", "next-root");
+      }
+    } finally {
+      store.close();
+    }
+    const before = await readFile(file);
+    const names = await readdir(home);
+    const start = () =>
+      managedPublication(
+        home,
+        { homeId: identity.homeId, host },
+        () => {},
+        async () => {},
+        "test",
+      );
+    try {
+      if (kind === "published") {
+        await (await start()).close();
+        using db = new DatabaseSync(file, { readOnly: true });
+        expect(
+          db.prepare("SELECT state FROM requests WHERE key='pending'").get()
+            ?.state,
+        ).toBe("committed");
+      } else {
+        await expect(
+          start().then(async (runtime) => runtime.close()),
+        ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+        expect(calls.drafts).toBe(0);
+        expect(await readdir(home)).toEqual(names);
+        expect(await readFile(file)).toEqual(before);
+      }
+      expect(calls.initialize).toHaveLength(0);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
 
 test("R1 retries a lost initialization only with explicit recovery and the original intent", async () => {
   const home = await mkdtemp(join(tmpdir(), "sm-binding-init-"));
