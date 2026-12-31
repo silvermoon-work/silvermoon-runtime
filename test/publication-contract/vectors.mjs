@@ -4,7 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { openPublication } from "../../packages/runtime-daemon/dist/publication.js";
-import { coreBundle, editedHeads } from "./samples.mjs";
+import { coreBundle, editedHeads, fileCids } from "./samples.mjs";
 
 const blank = { root: null, fence: null };
 const any = { kind: "any" };
@@ -41,6 +41,83 @@ async function bytes(stream) {
 
 function assertCid(cid) {
   assert.match(cid, /^(b[a-z2-7]+|Qm[1-9A-HJ-NP-Za-km-z]{44})$/);
+}
+
+async function immutableNodeVector({ root }, record) {
+  const cases = [
+    { step: "directory-first", text: "contract-file", fileFirst: false },
+    { step: "file-first", text: "second", fileFirst: true },
+  ];
+  const read = async (client, path, cid) =>
+    bytes((await client.downloadFile({ target: target(path, cid) })).stream);
+
+  for (const { step, text, fileFirst } of cases) {
+    const leaf = await upload(root, text);
+    assert.equal(leaf, fileCids.get(text));
+    const payload = JSON.stringify([["z", leaf]]);
+    const base = await seed(root);
+    const builder = await root.createTemporaryRoot({
+      cid: base,
+      ttlMs: 300_000,
+    });
+    const state = await builder.client.content.snapshot();
+    let file;
+    if (fileFirst) {
+      file = await upload(root, payload);
+      assert.equal((await read(root, "/", file)).toString(), payload);
+    }
+
+    const { headCid: directory } = await commit(
+      builder.client,
+      [bind("/z", leaf, absent)],
+      state.headCid,
+    );
+    const observer = await root.createTemporaryRoot({
+      cid: directory,
+      ttlMs: 300_000,
+    });
+    const check = async () => {
+      const item = await inspect(builder.client, "/", directory);
+      assert.equal(item.node.kind, "directory", `${step}: immutable node kind`);
+      assert.deepEqual(
+        await observer.client.content.list({
+          target: target("/", directory),
+          after: null,
+          limit: 1,
+        }),
+        {
+          rootCid: directory,
+          cid: directory,
+          entries: [{ name: "z", cid: leaf, kind: "file" }],
+          next: null,
+        },
+      );
+      assert.equal((await inspect(builder.client, "/z", directory)).cid, leaf);
+      assert.equal(
+        (await read(observer.client, "/z", directory)).toString(),
+        text,
+      );
+      return item.node.kind;
+    };
+    const before = await check();
+    const next = await commit(
+      builder.client,
+      [bind("/later", leaf, absent)],
+      directory,
+    );
+    if (!fileFirst) file = await upload(root, payload);
+    const after = await check();
+    assert.notEqual(file, directory);
+    assert.equal((await inspect(root, "/", file)).node.kind, "file");
+    const contents = (await read(root, "/", file)).toString();
+    assert.equal(contents, payload);
+    assert.deepEqual(await builder.client.content.snapshot(), {
+      headCid: next.headCid,
+      cursor: next.cursor,
+    });
+    assert.equal((await observer.client.content.snapshot()).headCid, directory);
+    record(step, { before, after, leaf, contents });
+  }
 }
 
 async function rootVector(f, record) {
@@ -660,6 +737,7 @@ export async function runVectors(
   const result = [];
   for (const [id, execute] of [
     ["root", rootVector],
+    ["immutable-node", immutableNodeVector],
     ["host", hostVector],
     ["lease", leaseVector],
     ["recovery", recoveryVector],
