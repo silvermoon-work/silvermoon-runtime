@@ -18,6 +18,7 @@ on:
       - test/guarded-execution.mjs
       - test/publication-host.mjs
       - test/publication-crash.mjs
+      - test/publication-contract/**
       - test/publication-kernel.mjs
       - test/publication-managed*.mjs
       - test/runner-crash-child.mjs
@@ -25,10 +26,23 @@ permissions:
   contents: read
 jobs:
   host:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        include:
+          - os: windows-latest
+            name: host (windows-latest)
+            contracts: false
+          - os: ubuntu-latest
+            name: host (ubuntu-latest)
+            contracts: false
+          - os: windows-latest
+            name: publication contracts (windows-latest)
+            contracts: true
+          - os: ubuntu-latest
+            name: publication contracts (ubuntu-latest)
+            contracts: true
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 18 }}
     env:
@@ -87,12 +101,19 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Verify the CLI against the real publication Host
+        if: ${{ !matrix.contracts }}
         shell: pwsh
         run: |
           npm exec --no -- vitest run packages/silvermoon-cli/test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test --test-name-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
       - run: node --test test/guarded-execution.mjs
+        if: ${{ !matrix.contracts }}
       - run: node --test test/publication-crash.mjs
+        if: ${{ !matrix.contracts }}
       - run: node --test test/publication-managed.mjs
+        if: ${{ !matrix.contracts }}
       - run: node --test --test-skip-pattern "silvermoon-cli uses real IPC|application denies Worker MCP resolveAndon" test/publication-host.mjs
+        if: ${{ !matrix.contracts }}
+      - run: node --test test/publication-contract/real.test.mjs
+        if: ${{ matrix.contracts }}
