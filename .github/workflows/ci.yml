@@ -22,3 +22,4 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: node --test test/publication-contract/light.test.mjs
+      - run: node --test test/publication-contract/r4.test.mjs

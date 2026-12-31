@@ -36,6 +36,7 @@ type Ports = {
     | typeof connect
     | ((home: string | undefined, env: NodeJS.ProcessEnv) => Transport);
   read: typeof readInput;
+  openSource?: typeof openSource;
 };
 const globals = { json: { kind: "flag" }, home: { kind: "short" } } as const;
 const uuid7 =
@@ -427,6 +428,7 @@ export async function run(
   signal: AbortSignal,
   ports: Ports = { connect, read: readInput },
 ) {
+  const connectSource = ports.openSource ?? openSource;
   const machine = argv.some(
     (arg) => arg === "--json" || arg.startsWith("--json="),
   );
@@ -565,7 +567,7 @@ export async function run(
     const client = createClient({ transport, maxRequestBytes: requestBytes });
     let data: unknown;
     if (spec.mode === "import") {
-      source = openSource(env, signal);
+      source = connectSource(env, signal);
       const target =
         squadId !== null
           ? {
@@ -593,7 +595,7 @@ export async function run(
         squadId,
         selection,
         values.text("out"),
-        () => (source ??= openSource(env, signal)),
+        () => (source ??= connectSource(env, signal)),
         signal,
       );
     } else if (spec.mode === "wait" && req?.method === "runtime.status") {
@@ -635,7 +637,7 @@ export async function run(
           );
       }
       if (req.method === "wiki.put" && values.has("body")) {
-        source = openSource(env, signal);
+        source = connectSource(env, signal);
         req = {
           ...req,
           params: {

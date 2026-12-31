@@ -12,7 +12,11 @@ import {
   uuidV7,
 } from "./gateway.js";
 import { openPrivatePublisher, type RootClient } from "./private-publisher.js";
-import { validHomeId, type HostFactories } from "./managed-host.js";
+import {
+  validHomeId,
+  type HostFactories,
+  type OpenIntent,
+} from "./managed-host.js";
 import { publicationIntent } from "./publication-binding.js";
 import { openPublication, resumePairMatches } from "./publication.js";
 import { readFactStore, type FactWrite } from "./publication-store.js";
@@ -260,28 +264,87 @@ function frozen(value: unknown): Frozen[] {
   });
 }
 
-export async function managedPublication(
-  home: string,
-  config: PublicationConfig,
-  report: (code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN") => void,
-  verifyOwner: () => Promise<void>,
-  runtimeId: string,
-  cancelExecution?: (id: string) => Promise<void>,
-  revokeExecution?: (id: string) => void,
-  isLoaded: (id: string) => boolean = () => false,
+type PublicationReport = (
+  code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN",
+) => void;
+type ManagedHost = Awaited<ReturnType<typeof openPrivatePublisher>>;
+type ManagedRuntime = {
+  verifyOwner: () => Promise<void>;
+  runtimeId: string;
+  cancelExecution?: (id: string) => Promise<void>;
+  revokeExecution?: (id: string) => void;
+  isLoaded?: (id: string) => boolean;
+  readExecutionEvidence?: (
+    location: Parameters<typeof readTreeEvidence>[0],
+    execution: { id: string; launch: ExecutionLaunch },
+  ) => Promise<boolean>;
   startBusiness?: (
     scope: string,
     generation: string,
     id: string,
     keys: readonly string[],
     spec: BusinessSpec,
-  ) => ReturnType<Executions["startBusiness"]>,
+  ) => ReturnType<Executions["startBusiness"]>;
   workerHost?: {
     grants: Grants;
     endpoint(): string | undefined;
     hasExecutionLease(id: string): boolean;
     confirmIsolation(id: string, leaseId: string): void;
-  },
+  };
+};
+
+export function managedPublication(
+  home: string,
+  config: PublicationConfig,
+  report: PublicationReport,
+  verifyOwner: ManagedRuntime["verifyOwner"],
+  runtimeId: ManagedRuntime["runtimeId"],
+  cancelExecution?: ManagedRuntime["cancelExecution"],
+  revokeExecution?: ManagedRuntime["revokeExecution"],
+  isLoaded?: ManagedRuntime["isLoaded"],
+  startBusiness?: ManagedRuntime["startBusiness"],
+  workerHost?: ManagedRuntime["workerHost"],
+) {
+  return assembleManagedPublication(
+    home,
+    config,
+    report,
+    {
+      verifyOwner,
+      runtimeId,
+      ...(cancelExecution === undefined ? {} : { cancelExecution }),
+      ...(revokeExecution === undefined ? {} : { revokeExecution }),
+      ...(isLoaded === undefined ? {} : { isLoaded }),
+      ...(startBusiness === undefined ? {} : { startBusiness }),
+      ...(workerHost === undefined ? {} : { workerHost }),
+    },
+    (intent) =>
+      openPrivatePublisher({
+        intent,
+        factories: config.host,
+        verifyOwner,
+        report,
+      }),
+  );
+}
+
+export async function assembleManagedPublication(
+  home: string,
+  config: Omit<PublicationConfig, "host">,
+  report: PublicationReport,
+  {
+    verifyOwner,
+    runtimeId,
+    cancelExecution,
+    revokeExecution,
+    isLoaded = () => false,
+    readExecutionEvidence = async (location, { launch }) =>
+      launch.identity !== undefined &&
+      (await readTreeEvidence(location, launch.identity)) === "empty",
+    startBusiness,
+    workerHost,
+  }: ManagedRuntime,
+  openHost: (intent: OpenIntent) => Promise<ManagedHost>,
 ) {
   await verifyOwner();
   if (config.runner && !config.core) throw new BusinessError("UNAVAILABLE");
@@ -315,12 +378,7 @@ export async function managedPublication(
       throw new BusinessError("UNAVAILABLE");
     },
   );
-  const host = await openPrivatePublisher({
-    intent: opening.intent,
-    factories: config.host,
-    verifyOwner,
-    report,
-  });
+  const host = await openHost(opening.intent);
   let publication: ReturnType<typeof openPublication> | undefined;
   try {
     const encoded = canonical([config.homeId, host.identity]);
@@ -775,14 +833,13 @@ export async function managedPublication(
     const treeEmpty = async ({ id, launch }: StoredExecution) => {
       if (!launch) return true;
       if (
-        !launch.identity ||
-        (await readTreeEvidence(
+        !(await readExecutionEvidence(
           { directory: launchDirectory, id: launch.monitorId },
-          launch.identity,
+          { id, launch },
         ).catch(() => {
           report("DEPENDENCY_FAILURE");
-          return "unknown";
-        })) !== "empty"
+          return false;
+        }))
       )
         return false;
       workerHost?.confirmIsolation(id, launch.leaseId);
