@@ -3,6 +3,8 @@ import { withLightGuard } from "./guard.mjs";
 
 test("R4: publication business contracts", { timeout: 15_000 }, async (t) => {
   const counts = await withLightGuard(async () => {
+    const { positionalBatch } = await import("./r4-batch.mjs");
+    await t.test("H01: positional results and atomic failure", positionalBatch);
     const { publicationRecovery } = await import("./r4-recovery.mjs");
     for (const [id, fault] of [
       ["H37", "ack"],

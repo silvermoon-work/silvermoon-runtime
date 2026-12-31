@@ -7,7 +7,7 @@ import {
 } from "../../packages/runtime-daemon/dist/gateway.js";
 import { assembleManagedPublication } from "../../packages/runtime-daemon/dist/managed-publication.js";
 
-class FixtureCore {
+export class FixtureCore {
   constructor({ root }) {
     this.root = root;
   }

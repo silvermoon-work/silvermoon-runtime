@@ -72,7 +72,8 @@ async function smallPreset(home) {
 
 export async function presetFault(kind, machine) {
   const home = await mkdtemp(join(tmpdir(), "sm-r4-cli-"));
-  const clock = { now: () => Date.now() };
+  const timestamp = Date.now();
+  const clock = { now: () => timestamp };
   const root = memoryRoot(clock);
   const host = managedMemoryPublisher(root);
   const reports = [];

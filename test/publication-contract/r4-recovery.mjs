@@ -190,9 +190,12 @@ export async function publicationRecovery(fault) {
     try {
       proceed.resolve();
       await pending;
-      await close();
     } finally {
-      await rm(home, { recursive: true, force: true });
+      try {
+        await close();
+      } finally {
+        await rm(home, { recursive: true, force: true });
+      }
     }
   }
 }
