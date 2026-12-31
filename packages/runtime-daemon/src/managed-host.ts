@@ -254,10 +254,12 @@ export async function connectPublicationHome(input: {
         assertActive();
         return head;
       } catch {
-        inactive = true;
-        revoked.abort();
-        client?.close();
-        report("DEPENDENCY_FAILURE");
+        if (!inactive) {
+          inactive = true;
+          revoked.abort();
+          client?.close();
+          report("DEPENDENCY_FAILURE");
+        }
         throw new BusinessError("UNAVAILABLE");
       }
     }

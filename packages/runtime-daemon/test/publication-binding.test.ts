@@ -6,12 +6,14 @@ import { expect, test } from "vitest";
 import { canonical } from "../src/gateway.js";
 import {
   connectPublicationHome,
+  decodeBinding,
   type HostFactories,
   type Identity,
 } from "../src/managed-host.js";
 import { managedPublication } from "../src/managed-publication.js";
 import { migratePublicationBinding } from "../src/publication-migration.js";
 import { openFactStore } from "../src/publication-store.js";
+import { makeTestHome } from "./fixtures/home.js";
 
 test("R1 rejects a foreign fact store before changing its journal mode", async () => {
   const home = await mkdtemp(join(tmpdir(), "sm-foreign-facts-"));
@@ -40,6 +42,24 @@ const identity = Object.freeze({
   rootId: "root",
 } satisfies Identity);
 const unavailable = () => Promise.reject(new Error("unexpected content call"));
+
+test("R1 accepts only the configured Home's exact canonical persistent identity", () => {
+  const valid = canonical([identity.homeId, identity]);
+  expect(decodeBinding(valid, identity.homeId)).toEqual(identity);
+  for (const encoded of [
+    canonical(["other", identity]),
+    canonical([identity.homeId, { ...identity, homeId: "other" }]),
+    canonical([identity.homeId, { ...identity, owner: "local" }]),
+    canonical([identity.homeId, { ...identity, rootId: "main" }]),
+    canonical([identity.homeId, { ...identity, deviceId: "" }]),
+    canonical([identity.homeId, { ...identity, instanceId: "old" }]),
+    valid + "\n",
+  ]) {
+    expect(() => decodeBinding(encoded, identity.homeId)).toThrow(
+      "UNAVAILABLE",
+    );
+  }
+});
 function fakeHost() {
   const calls = { initialize: [] as string[], resume: 0, release: 0, close: 0 };
   const flags = { dropped: false, workbenchRunId: "boot", headCid: "head" };
@@ -189,8 +209,37 @@ test("R1 revokes a binding on run drift and closes even a half-open connection",
   expect(calls.release).toBe(1);
 });
 
+test("R1 normal shutdown lets release finish if an authoritative read is still pending", async () => {
+  const { host, calls, binding } = fakeHost();
+  const connection = await connectPublicationHome({
+    intent: { kind: "resume", expected: identity },
+    factories: host,
+    verifyOwner: async () => {},
+    report: () => {},
+  });
+  const original = binding.snapshot;
+  const readStarted = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  binding.snapshot = async () => {
+    readStarted.resolve();
+    await releaseRead.promise;
+    return original();
+  };
+  binding.release = () => released.promise;
+  const result = connection.head();
+  await readStarted.promise;
+  const closing = connection.stop();
+  releaseRead.resolve();
+  await expect(result).rejects.toMatchObject({ code: "UNAVAILABLE" });
+  expect(calls.close).toBe(0);
+  released.resolve();
+  await closing;
+  expect(calls.close).toBe(1);
+});
+
 test("R1 offline migration leaves a mismatched or unquiesced store unchanged", async () => {
-  const home = await mkdtemp(join(tmpdir(), "sm-binding-migrate-"));
+  const home = await makeTestHome("sm-binding-migrate-");
   const path = join(home, "runtime.sqlite");
   const { host, calls } = fakeHost();
   const manifest = {
@@ -222,6 +271,28 @@ test("R1 offline migration leaves a mismatched or unquiesced store unchanged", a
     ).rejects.toThrow("PUBLICATION_MIGRATION_MISMATCH");
     expect(saved()?.home_id).toBe(old);
     expect(calls.initialize).toHaveLength(0);
+    const journal = openFactStore(home, old, false);
+    try {
+      journal.claim({
+        key: "pending",
+        scope: "scope",
+        fingerprint: "request",
+        timestamp: 100,
+        retainUntil: 200,
+        attempt: "attempt",
+        inputs: null,
+      });
+    } finally {
+      journal.close();
+    }
+    await expect(
+      migratePublicationBinding({ home, host, manifest }),
+    ).rejects.toThrow("PUBLICATION_MIGRATION_NOT_QUIESCENT");
+    expect(saved()?.home_id).toBe(old);
+    {
+      using db = new DatabaseSync(path);
+      db.exec("DELETE FROM requests WHERE key='pending'");
+    }
     expect(await migratePublicationBinding({ home, host, manifest })).toBe(
       "migrated",
     );

@@ -112,7 +112,10 @@ if (process.argv[2] === "--resume-child") {
       }
       try {
         await Promise.all(
-          [homeA, homeB, foreign].map((path) => mkdir(path, { mode: 0o700 })),
+          [homeA, homeB, foreign].map(async (path) => {
+            await hostClient.ensureSecureDirectory(path);
+            await hostClient.ensureSecureDirectory(join(path, "run"));
+          }),
         );
         await hostClient.ensureSecureDirectory(stateDir);
         const status = await startHost();
@@ -241,7 +244,8 @@ if (process.argv[2] === "--resume-child") {
         assert.ok(!(await readdir(homeA)).includes("publication-host"));
         await stop(aAfter);
         const legacy = join(sandbox, "legacy");
-        await mkdir(legacy, { mode: 0o700 });
+        await hostClient.ensureSecureDirectory(legacy);
+        await hostClient.ensureSecureDirectory(join(legacy, "run"));
         await mkdir(join(legacy, "publication-host"), { mode: 0o700 });
         const sentinel = join(legacy, "publication-host", "preserve");
         await writeFile(sentinel, "old store");

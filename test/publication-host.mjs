@@ -3283,7 +3283,7 @@ for (const [mode, diagnostic, expectedCalls] of [
         const trace = join(home, "agent-trace.jsonl");
         const bound = mode !== null;
         const rework = mode === "runtime-rework";
-        const control = join(home, "rework-control");
+        const control = join(stateDir, "..", "rework-control");
         const skill = "skills/required/SKILL.md";
         if (rework) await writeFile(control, "wait");
         let failSkillRead = false;
@@ -7108,9 +7108,11 @@ if (process.argv[2] === "--crash-writer") {
               target: { path, root: null },
             });
             assert.notEqual(initial.cid, initial.rootCid);
-            assert.notEqual(
-              (await client.content.probe({ cids: [initial.cid] })).states[0],
-              "complete",
+            await assert.rejects(
+              client.content.inspect({
+                target: { root: null, path },
+              }),
+              { code: "content.notFound" },
             );
             const renamed = await rpc(
               daemon.addresses.ipc,
