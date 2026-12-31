@@ -2,14 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkRequest } from "@silvermoon-ai/runtime-protocol";
-import {
-  Gateway,
-  Grants,
-  uuidV7,
-} from "../../packages/runtime-daemon/dist/gateway.js";
-import { managedPublication } from "../../packages/runtime-daemon/dist/managed-publication.js";
-import { memoryPublisher, memoryRoot } from "./memory.mjs";
+import { uuidV7 } from "../../packages/runtime-daemon/dist/gateway.js";
+import { managedMemoryPublisher } from "./r4-memory.mjs";
+import { memoryRoot } from "./memory.mjs";
+import { openLightRuntime } from "./r4-runtime.mjs";
 
 const sourcePath = "/fixture-source";
 const bind = (path, cid, prior = null) => ({
@@ -21,41 +17,22 @@ const bind = (path, cid, prior = null) => ({
 const inspect = (root, path, cid = null) =>
   root.content.inspect({ target: { root: cid, path } });
 
-class FixtureCore {
-  constructor({ root }) {
-    this.root = root;
-  }
-
-  async query(query) {
-    assert.deepEqual(query, { type: "squad.get" });
-    const { stream } = await this.root.downloadFile({
-      target: { path: "/squad.json", root: null },
-    });
-    return JSON.parse(Buffer.concat(await stream.toArray()).toString());
-  }
-
-  async batch(batch) {
-    assert.fail(`unexpected Core batch: ${JSON.stringify(batch)}`);
-  }
-}
-
 export async function publicationRecovery(fault) {
   const home = await mkdtemp(join(tmpdir(), "sm-r4-"));
   const now = Date.now();
   const clock = { now: () => now };
   const root = memoryRoot(clock);
-  const host = memoryPublisher(root);
+  const host = managedMemoryPublisher(root);
   const entered = Promise.withResolvers();
   const proceed = Promise.withResolvers();
   const reports = [];
   let runtime;
-  let gateway;
-  let grants;
   let squadId;
   let armed = false;
   let publications = 0;
   let sourceResolutions = 0;
   let competingFence;
+  let pending;
   const openHost = async () => ({
     ...host,
     async publish(scope, before, after) {
@@ -85,53 +62,30 @@ export async function publicationRecovery(fault) {
   });
   const report = (code) => reports.push(code);
   async function open(initialize) {
-    const boot = uuidV7(now);
-    runtime = await managedPublication(
+    runtime = await openLightRuntime({
       home,
-      {
-        homeId: "contract",
+      clock,
+      openHost,
+      report,
+      config: {
         initialize,
-        core: { abiVersion: "0.2.0", SilvermoonCore: FixtureCore },
         authorizeSource(_call, source, fixed) {
           if (!fixed) sourceResolutions++;
           return source.kind === "ipab" && source.path === sourcePath;
         },
       },
-      report,
-      async () => {},
-      boot,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      openHost,
-    );
-    grants = new Grants(clock.now);
-    gateway = new Gateway({
-      application: runtime.application,
-      publication: runtime.driver,
-      grants,
-      now: clock.now,
-      report,
     });
-    return boot;
+    return runtime.bootId;
   }
 
   function issue(squadIds) {
-    return grants.issue({
+    return runtime.grants.issue({
       actor: "Assistant",
       principalId: "application-recovery",
       squadIds,
       methods: ["squad.create", "wiki.put", "wiki.list", "runtime.status"],
       expiresAt: now + 120_000,
     }).grant;
-  }
-
-  function call(grant, method, params, id = uuidV7(now)) {
-    const checked = checkRequest({ jsonrpc: "2.0", id, method, params });
-    assert.ok(checked.ok, JSON.stringify(checked));
-    return gateway.call(checked.value, grant, grant.signal);
   }
 
   async function source(bytes, prior) {
@@ -144,7 +98,6 @@ export async function publicationRecovery(fault) {
   }
 
   async function close() {
-    grants?.close();
     const current = runtime;
     runtime = undefined;
     await current?.close();
@@ -152,7 +105,7 @@ export async function publicationRecovery(fault) {
 
   try {
     const oldBoot = await open(true);
-    const created = await call(issue([]), "squad.create", {
+    const created = await runtime.call(issue([]), "squad.create", {
       name: "publication recovery",
       description: "",
     });
@@ -170,13 +123,13 @@ export async function publicationRecovery(fault) {
       source: { kind: "ipab", path: sourcePath },
     };
     const write = (requestId = id, payload = params) =>
-      call(grant, "wiki.put", payload, requestId);
+      runtime.call(grant, "wiki.put", payload, requestId);
     assert.equal(
       (await write(uuidV7(now + 120_000))).error?.data.code,
       "INVALID_ARGUMENT",
     );
     armed = true;
-    const pending = write();
+    pending = write();
     if (fault === "ack") {
       try {
         assert.equal(
@@ -235,6 +188,8 @@ export async function publicationRecovery(fault) {
     assert.ok(reports.includes("COMMIT_UNKNOWN"));
   } finally {
     try {
+      proceed.resolve();
+      await pending;
       await close();
     } finally {
       await rm(home, { recursive: true, force: true });

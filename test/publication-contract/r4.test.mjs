@@ -9,6 +9,12 @@ test("R4: publication business contracts", { timeout: 15_000 }, async (t) => {
       ["H38", "cas"],
     ])
       await t.test(`${id}: ${fault}`, () => publicationRecovery(fault));
+    const { presetFault } = await import("./r4-cli.mjs");
+    for (const kind of ["reject", "batch-ack", "create-ack"])
+      for (const machine of [true, false])
+        await t.test(`H35: ${kind}/${machine ? "json" : "text"}`, () =>
+          presetFault(kind, machine),
+        );
   });
   t.diagnostic(JSON.stringify(counts));
 });

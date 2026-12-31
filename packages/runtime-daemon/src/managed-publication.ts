@@ -261,28 +261,64 @@ function frozen(value: unknown): Frozen[] {
   });
 }
 
-export async function managedPublication(
-  home: string,
-  config: PublicationConfig,
-  report: (code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN") => void,
-  verifyOwner: () => Promise<void>,
-  runtimeId: string,
-  cancelExecution?: (id: string) => Promise<void>,
-  revokeExecution?: (id: string) => void,
-  isLoaded: (id: string) => boolean = () => false,
+type PublicationReport = (
+  code: "DEPENDENCY_FAILURE" | "COMMIT_UNKNOWN",
+) => void;
+type ManagedHost = Awaited<ReturnType<typeof openPrivatePublisher>>;
+type ManagedRuntime = {
+  verifyOwner: () => Promise<void>;
+  runtimeId: string;
+  cancelExecution?: (id: string) => Promise<void>;
+  revokeExecution?: (id: string) => void;
+  isLoaded?: (id: string) => boolean;
   startBusiness?: (
     scope: string,
     generation: string,
     id: string,
     keys: readonly string[],
     spec: BusinessSpec,
-  ) => ReturnType<Executions["startBusiness"]>,
+  ) => ReturnType<Executions["startBusiness"]>;
   workerHost?: {
     grants: Grants;
     endpoint(): string | undefined;
     hasExecutionLease(id: string): boolean;
     confirmIsolation(id: string, leaseId: string): void;
-  },
+  };
+};
+
+export function managedPublication(
+  home: string,
+  config: PublicationConfig,
+  report: PublicationReport,
+  runtime: ManagedRuntime,
+) {
+  return assembleManagedPublication(home, config, report, runtime, async () => {
+    if (config.initialize)
+      await config.host.createStateDirectory(join(home, "publication-host"));
+    return openPrivatePublisher({
+      home,
+      homeId: config.homeId,
+      initialize: config.initialize === true,
+      factories: config.host,
+      report,
+    });
+  });
+}
+
+export async function assembleManagedPublication(
+  home: string,
+  config: Omit<PublicationConfig, "host">,
+  report: PublicationReport,
+  {
+    verifyOwner,
+    runtimeId,
+    cancelExecution,
+    revokeExecution,
+    isLoaded = () => false,
+    startBusiness,
+    workerHost,
+  }: ManagedRuntime,
+  openHost: () => Promise<ManagedHost>,
 ) {
   await verifyOwner();
   if (config.runner && !config.core) throw new BusinessError("UNAVAILABLE");
@@ -321,15 +357,8 @@ export async function managedPublication(
         },
       );
     }
-    await config.host.createStateDirectory(join(home, "publication-host"));
   }
-  const host = await openPrivatePublisher({
-    home,
-    homeId: config.homeId,
-    initialize: config.initialize === true,
-    factories: config.host,
-    report,
-  });
+  const host = await openHost();
   let publication: ReturnType<typeof openPublication> | undefined;
   try {
     const journal = openPublication({
