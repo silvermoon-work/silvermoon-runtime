@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   openFactStore,
+  type Checkpoint,
   type Entry,
   type Pair,
   type Plan,
@@ -52,6 +53,41 @@ type Options = {
 
 const same = (left: Pair, right: Pair) =>
   left.root === right.root && left.fence === right.fence;
+const sameCheckpoint = (left: Checkpoint, right: Checkpoint) =>
+  same(left, right) && left.generation === right.generation;
+
+function preparedPublication(entry: Entry) {
+  const { base, candidate, fence, cancel, cancelValue, plan } = entry;
+  if (
+    !base ||
+    !candidate ||
+    !fence ||
+    !plan ||
+    base.root === candidate ||
+    base.fence === fence ||
+    plan.candidate !== candidate ||
+    (cancel !== null &&
+      (!cancelValue || cancel === base.fence || cancel === fence))
+  )
+    return null;
+  return { base, candidate, fence, plan, cancel, cancelValue };
+}
+
+export function resumePairMatches(
+  checkpoint: Checkpoint,
+  actual: Pair,
+  pending?: Entry,
+) {
+  if (pending?.base && !sameCheckpoint(checkpoint, pending.base)) return false;
+  if (same(checkpoint, actual)) return true;
+  const prepared = pending && preparedPublication(pending);
+  if (!prepared) return false;
+  const { base, candidate, fence, cancel } = prepared;
+  return (
+    same(actual, { root: candidate, fence }) ||
+    (cancel !== null && same(actual, { root: base.root, fence: cancel }))
+  );
+}
 
 export function openPublication(options: Options) {
   const { host, report } = options;
@@ -71,7 +107,6 @@ export function openPublication(options: Options) {
 
   function persist<T>(write: () => T): T {
     try {
-      host.assertActive?.();
       return write();
     } catch (error) {
       if (!(error instanceof BusinessError)) {
@@ -325,7 +360,7 @@ export function openPublication(options: Options) {
   }
 
   async function reconcile(current: Entry) {
-    const { key, scope, base, candidate, fence, plan } = current;
+    const { key, scope } = current;
     if (store.quarantined(scope)) return;
     if (current.state === "committed" || current.state === "failed")
       return cleanup(current);
@@ -339,15 +374,10 @@ export function openPublication(options: Options) {
       );
       return cleanup(current);
     }
-    if (
-      !base ||
-      !candidate ||
-      !fence ||
-      !plan ||
-      base.root === candidate ||
-      plan.candidate !== candidate
-    )
+    const prepared = preparedPublication(current);
+    if (!prepared || !sameCheckpoint(store.checkpoint(scope), prepared.base))
       return quarantine(scope, "invalid-prepared");
+    const { base, candidate, fence, plan, cancelValue } = prepared;
     await verify();
     let pair = await host.pair(scope);
     let cancel = current.cancel;
@@ -361,13 +391,7 @@ export function openPublication(options: Options) {
       !(await host.complete(candidate))
     )
       return quarantine(scope, "candidate-unverified");
-    if (
-      cancel &&
-      (!current.cancelValue ||
-        cancel === base.fence ||
-        cancel === fence ||
-        (await host.token(current.cancelValue)) !== cancel)
-    )
+    if (cancel && (!cancelValue || (await host.token(cancelValue)) !== cancel))
       return quarantine(scope, "invalid-prepared");
     if (same(pair, base)) {
       if (!cancel) {

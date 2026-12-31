@@ -191,14 +191,20 @@ export async function connectPublicationHome(input: {
   let binding: Binding | undefined;
   const revoked = new AbortController();
   let inactive = false;
+  let clientClosed = false;
   let closing: Promise<void> | undefined;
+  function closeClient() {
+    if (clientClosed) return;
+    clientClosed = true;
+    client?.close();
+  }
   function stop() {
     inactive = true;
     return (closing ??= (async () => {
       try {
         await binding?.release();
       } finally {
-        client?.close();
+        closeClient();
       }
     })());
   }
@@ -257,7 +263,7 @@ export async function connectPublicationHome(input: {
         if (!inactive) {
           inactive = true;
           revoked.abort();
-          client?.close();
+          closeClient();
           report("DEPENDENCY_FAILURE");
         }
         throw new BusinessError("UNAVAILABLE");

@@ -41,9 +41,14 @@ export async function publicationIntent(input: {
   recoverInitialization?: boolean;
 }) {
   const { home, homeId, initialize, recoverInitialization } = input;
-  if (recoverInitialization && !initialize)
+  if (
+    (initialize !== undefined && typeof initialize !== "boolean") ||
+    (recoverInitialization !== undefined &&
+      typeof recoverInitialization !== "boolean") ||
+    (recoverInitialization === true && initialize !== true)
+  )
     throw new BusinessError("UNAVAILABLE");
-  if (!initialize) {
+  if (initialize !== true) {
     const saved = readFactStore(home, (db, encoded, fileId) => ({
       encoded,
       fileId,
@@ -71,13 +76,13 @@ export async function publicationIntent(input: {
       (name) =>
         name !== "run" &&
         name !== "adapters.json" &&
-        !(recoverInitialization && name === intentName),
+        !(recoverInitialization === true && name === intentName),
     )
   )
     throw new BusinessError("UNAVAILABLE");
   const path = join(home, intentName);
   let initId: string;
-  if (recoverInitialization) {
+  if (recoverInitialization === true) {
     initId = await readIntent(home, homeId);
   } else {
     initId = randomUUID();

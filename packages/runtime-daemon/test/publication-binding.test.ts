@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { constants, DatabaseSync } from "node:sqlite";
 import { expect, test } from "vitest";
 import { canonical } from "../src/gateway.js";
 import {
@@ -96,7 +96,7 @@ test("R1 rejects every fact mutation after a live database rebind", async () => 
         write();
         errors.push(null);
       } catch (error) {
-        errors.push((error as Error).message);
+        errors.push(error instanceof Error ? error.message : error);
       }
     }
     expect({ facts: facts(), errors }).toEqual({
@@ -127,7 +127,10 @@ test.each([
         publicationIntent({
           home,
           homeId: identity.homeId,
-          ...(options as Parameters<typeof publicationIntent>[0]),
+          ...(options as Pick<
+            Parameters<typeof publicationIntent>[0],
+            "initialize" | "recoverInitialization"
+          >),
         }),
       ).rejects.toMatchObject({ code: "UNAVAILABLE" });
       expect(await readdir(home)).toEqual([]);
@@ -161,18 +164,30 @@ function fakeHost() {
     release: 0,
     close: 0,
     drafts: 0,
+    commits: 0,
   };
-  const flags = { dropped: false, workbenchRunId: "boot", headCid: "head" };
+  const flags = {
+    dropped: false,
+    workbenchRunId: "boot",
+    headCid: "head",
+    deviceId: identity.deviceId,
+    expiresAt: null as string | null,
+    resumeError: null as string | null,
+    probe: (cid: string) => (cid ? "complete" : "missing"),
+  };
   const paths = new Map<string, string>();
   const binding = {
     identity,
     snapshot: async () => ({
       rootId: identity.rootId,
-      expiresAt: null,
+      expiresAt: flags.expiresAt,
       headCid: flags.headCid,
       cursor: "kernel:1",
     }),
-    commit: unavailable,
+    async commit() {
+      calls.commits++;
+      return unavailable();
+    },
     async release() {
       calls.release++;
     },
@@ -187,6 +202,10 @@ function fakeHost() {
         },
         async resume() {
           calls.resume++;
+          if (flags.resumeError)
+            throw Object.assign(new Error("resume rejected"), {
+              code: flags.resumeError,
+            });
           return binding;
         },
         close() {
@@ -204,15 +223,14 @@ function fakeHost() {
                 return {
                   cid,
                   rootCid: target.root,
-                  shape: "directory",
-                  size: null,
+                  node: { kind: "directory" },
                 };
               throw Object.assign(new Error("missing"), {
                 code: "content.notFound",
               });
             },
             list: unavailable,
-            probe: async () => ({ states: ["complete"] }),
+            probe: async ({ cids }) => ({ states: cids.map(flags.probe) }),
           },
           downloadCar: unavailable,
           downloadFile: unavailable,
@@ -247,11 +265,11 @@ function fakeHost() {
           stateDir: tmpdir(),
           stateHash: "state",
           workbenchRunId: flags.workbenchRunId,
-          deviceId: identity.deviceId,
+          deviceId: flags.deviceId,
           shutdownFence: false,
           kernel: {
             abiVersion: "2.0.0",
-            deviceId: identity.deviceId,
+            deviceId: flags.deviceId,
             cursor: "kernel:0",
           },
         }),
@@ -261,7 +279,55 @@ function fakeHost() {
   return { host, calls, flags, binding, paths };
 }
 
-test.each(["missing", "foreign-fence", "published"] as const)(
+test.each([
+  "missing mapping",
+  "missing root",
+  "temporary",
+  "wrong device",
+] as const)(
+  "R1 resume fails closed on %s without initializing or writing",
+  async (kind) => {
+    const home = await mkdtemp(join(tmpdir(), "sm-resume-refuse-"));
+    const { host, calls, flags } = fakeHost();
+    const file = join(home, "runtime.sqlite");
+    try {
+      openFactStore(home, canonical([identity.homeId, identity]), true).close();
+      const before = await readFile(file);
+      if (kind === "missing mapping") flags.resumeError = "HOME_NOT_FOUND";
+      if (kind === "missing root") flags.resumeError = "HOME_IDENTITY_MISMATCH";
+      if (kind === "temporary") flags.expiresAt = "2026-12-31T12:00:00Z";
+      if (kind === "wrong device") flags.deviceId = "wrong-device";
+      await expect(
+        managedPublication(
+          home,
+          { homeId: identity.homeId, host },
+          () => {},
+          async () => {},
+          "test",
+        ),
+      ).rejects.toMatchObject({ code: "UNAVAILABLE" });
+      expect(calls).toMatchObject({
+        initialize: [],
+        drafts: 0,
+        commits: 0,
+        close: 1,
+        resume: kind === "wrong device" ? 0 : 1,
+      });
+      expect(await readdir(home)).toEqual(["runtime.sqlite"]);
+      expect(await readFile(file)).toEqual(before);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
+test.each([
+  "missing",
+  "foreign-fence",
+  "torn-pending",
+  "published",
+  "canceled",
+] as const)(
   "R1 resume checks each scope at a fixed HEAD before opening writes (%s)",
   async (kind) => {
     const home = await mkdtemp(join(tmpdir(), "sm-resume-pair-"));
@@ -303,7 +369,11 @@ test.each(["missing", "foreign-fence", "published"] as const)(
       }
       setPair("stable", "stable-root", "stable-fence");
       if (kind === "foreign-fence") setPair("checked", null, "foreign");
-      if (kind === "published") {
+      if (
+        kind === "published" ||
+        kind === "canceled" ||
+        kind === "torn-pending"
+      ) {
         store.claim({
           key: "pending",
           scope: "checked",
@@ -319,7 +389,29 @@ test.each(["missing", "foreign-fence", "published"] as const)(
           generation: "next-gen",
           result: null,
         });
-        setPair("checked", "next-root", "next-fence");
+        if (kind === "canceled") {
+          store.cancel("pending", "cancel-fence", "cancel-value");
+          setPair("checked", "checked-root", "cancel-fence");
+          const open = host.openLocalContent;
+          host.openLocalContent = async () => {
+            const port = await open();
+            return {
+              ...port,
+              content: {
+                ...port.content,
+                uploadFile: async () => ({
+                  cid: "cancel-fence",
+                  protectedUntil: "2026-12-31T12:00:00Z",
+                }),
+              },
+            };
+          };
+        } else
+          setPair(
+            "checked",
+            "next-root",
+            kind === "published" ? "next-fence" : "checked-fence",
+          );
         paths.set("/homes/home/control/checked/pins/attempt", "next-root");
       }
     } finally {
@@ -336,13 +428,13 @@ test.each(["missing", "foreign-fence", "published"] as const)(
         "test",
       );
     try {
-      if (kind === "published") {
+      if (kind === "published" || kind === "canceled") {
         await (await start()).close();
         using db = new DatabaseSync(file, { readOnly: true });
         expect(
           db.prepare("SELECT state FROM requests WHERE key='pending'").get()
             ?.state,
-        ).toBe("committed");
+        ).toBe(kind === "published" ? "committed" : "failed");
       } else {
         await expect(
           start().then(async (runtime) => runtime.close()),
@@ -505,12 +597,25 @@ test("R1 offline migration leaves a mismatched or unquiesced store unchanged", a
     ).rejects.toThrow("PUBLICATION_MIGRATION_MISMATCH");
     expect(saved()?.home_id).toBe(old);
     expect(calls.initialize).toHaveLength(0);
+    const beforeCommit = await readFile(path);
+    let deniedCommit = false;
     expect(() =>
-      switchFactBinding(home, old, "would-be-new", () => {
-        throw new Error("final verification failed");
+      switchFactBinding(home, old, "would-be-new", (db) => {
+        db.setAuthorizer((action, operation) => {
+          if (
+            action === constants.SQLITE_TRANSACTION &&
+            operation === "COMMIT"
+          ) {
+            deniedCommit = true;
+            return constants.SQLITE_DENY;
+          }
+          return constants.SQLITE_OK;
+        });
       }),
-    ).toThrow("final verification failed");
+    ).toThrow(/not authorized/i);
+    expect(deniedCommit).toBe(true);
     expect(saved()?.home_id).toBe(old);
+    expect(await readFile(path)).toEqual(beforeCommit);
     const journal = openFactStore(home, old, false);
     try {
       journal.claim({
@@ -547,3 +652,63 @@ test("R1 offline migration leaves a mismatched or unquiesced store unchanged", a
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test.each([
+  "incomplete history",
+  "final HEAD drift",
+  "cleanup pending",
+] as const)(
+  "R1 refuses offline migration with %s and preserves facts",
+  async (kind) => {
+    const home = await makeTestHome("sm-binding-migrate-refuse-");
+    const file = join(home, "runtime.sqlite");
+    const old = canonical([identity.homeId, "legacy"]);
+    const { host, calls, flags } = fakeHost();
+    try {
+      openFactStore(home, old, true).close();
+      {
+        using db = new DatabaseSync(file);
+        db.prepare("INSERT INTO published_roots VALUES (?,?)").run(
+          "scope",
+          "historical-cid",
+        );
+        if (kind === "cleanup pending")
+          db.exec(`INSERT INTO requests(key,scope,fingerprint,t,retain_until,attempt,inputs,state,cleanup)
+            VALUES('terminal','scope','terminal',100,200,'attempt','null','committed',1)`);
+      }
+      const before = await readFile(file);
+      const probed: string[] = [];
+      flags.probe = (cid) => {
+        probed.push(cid);
+        if (kind === "final HEAD drift") flags.headCid = "different-head";
+        return kind === "incomplete history" ? "missing" : "complete";
+      };
+      await expect(
+        migratePublicationBinding({
+          home,
+          host,
+          manifest: {
+            homeId: identity.homeId,
+            oldDeviceId: "legacy",
+            expectedIdentity: identity,
+            sourceHead: "head",
+            targetHead: "head",
+            scopes: [],
+            pins: [],
+          },
+        }),
+      ).rejects.toThrow(
+        kind === "cleanup pending"
+          ? "PUBLICATION_MIGRATION_NOT_QUIESCENT"
+          : "PUBLICATION_MIGRATION_MISMATCH",
+      );
+      expect(probed).toEqual(
+        kind === "cleanup pending" ? [] : ["historical-cid"],
+      );
+      expect(calls).toMatchObject({ initialize: [], drafts: 0, commits: 0 });
+      expect(await readFile(file)).toEqual(before);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);

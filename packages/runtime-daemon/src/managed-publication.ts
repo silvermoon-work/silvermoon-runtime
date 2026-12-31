@@ -14,7 +14,7 @@ import {
 import { openPrivatePublisher, type RootClient } from "./private-publisher.js";
 import { validHomeId, type HostFactories } from "./managed-host.js";
 import { publicationIntent } from "./publication-binding.js";
-import { openPublication } from "./publication.js";
+import { openPublication, resumePairMatches } from "./publication.js";
 import { readFactStore, type FactWrite } from "./publication-store.js";
 import { BusinessError, record } from "./rpc.js";
 import { restoreIndexes } from "./derived-index.js";
@@ -328,32 +328,24 @@ export async function managedPublication(
     if (opening.saved) {
       const { checkpoints, pending } = opening.saved;
       const byScope = new Map(checkpoints.map((row) => [row.scope, row]));
+      const inFlight = new Map<string, (typeof pending)[number]>();
       for (const entry of pending) {
+        if (inFlight.has(entry.scope)) throw new BusinessError("UNAVAILABLE");
+        inFlight.set(entry.scope, entry);
         if (!byScope.has(entry.scope))
           byScope.set(entry.scope, {
             scope: entry.scope,
             root: null,
             fence: null,
-            quarantine: null,
+            generation: null,
           });
       }
-      let history = false;
-      let evidence = false;
-      for (const [scope, row] of byScope) {
-        if (typeof scope !== "string") throw new BusinessError("UNAVAILABLE");
+      for (const [scope, checkpoint] of byScope) {
         const pair = await host.pair(scope, head);
-        const inFlight = pending.filter((entry) => entry.scope === scope);
-        history ||=
-          row.root !== null ||
-          row.fence !== null ||
-          inFlight.some(
-            ({ base }) =>
-              base !== null && (base.root !== null || base.fence !== null),
-          );
-        evidence ||= pair.root !== null || pair.fence !== null;
+        if (!resumePairMatches(checkpoint, pair, inFlight.get(scope)))
+          throw new BusinessError("UNAVAILABLE");
       }
       if (
-        (history && !evidence) ||
         opening.saved.encoded !== encoded ||
         !readFactStore(
           home,

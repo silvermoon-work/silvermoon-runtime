@@ -63,16 +63,21 @@ if (process.argv[2] === "--resume-child") {
       const options = await publicationKernelOptions(process.env.SM_IPAB);
       let host;
       const counts = { initialize: 0, resume: 0 };
+      const bindings = new Map();
       const factories = fixtureHostFactories(stateDir, (client) => ({
         ...client,
         close: () => client.close(),
         async initialize(...args) {
           counts.initialize++;
-          return client.initialize(...args);
+          const binding = await client.initialize(...args);
+          bindings.set(binding.identity.homeId, binding);
+          return binding;
         },
         async resume(...args) {
           counts.resume++;
-          return client.resume(...args);
+          const binding = await client.resume(...args);
+          bindings.set(binding.identity.homeId, binding);
+          return binding;
         },
       }));
       async function start(home, homeId, initialize = false) {
@@ -140,9 +145,75 @@ if (process.argv[2] === "--resume-child") {
           write(b, homeB, "Beta"),
         ]);
         assert.notEqual(first.value.id, second.value.id);
+        const sameScope = "same-scope";
+        const isolated = await Promise.all(
+          [
+            [identityA, first, identityB],
+            [identityB, second, identityA],
+          ].map(async ([identity, own, other]) => {
+            const binding = bindings.get(identity.homeId);
+            const paths = (homeId, scope) => [
+              `/homes/${homeId}/squads/${scope}`,
+              `/homes/${homeId}/control/${scope}/fence`,
+            ];
+            const ownPaths = paths(identity.homeId, sameScope);
+            const sentinels = await Promise.all(
+              paths(identity.homeId, own.value.id).map(
+                async (path) => (await binding.inspect(path)).cid,
+              ),
+            );
+            await binding.commit({
+              expectedHead: (await binding.snapshot()).headCid,
+              changes: ownPaths.map((path, i) => ({
+                kind: "bind",
+                path,
+                cid: sentinels[i],
+                expect: { kind: "absent" },
+              })),
+            });
+            const kernel = host.getKernelClient();
+            const at = (path) =>
+              kernel.content.inspect({
+                target: { rootId: identity.rootId, path },
+              });
+            for (const [i, path] of ownPaths.entries())
+              assert.equal((await at(path)).cid, sentinels[i]);
+            for (const path of [
+              `/homes/${other.homeId}`,
+              ...paths(other.homeId, sameScope),
+            ])
+              await assert.rejects(at(path), { code: "content.notFound" });
+            const fenceDir = `/homes/${identity.homeId}/control/${sameScope}`;
+            return {
+              binding,
+              sentinels,
+              cleanup: [
+                [ownPaths[0], sentinels[0]],
+                [fenceDir, (await at(fenceDir)).cid],
+              ],
+            };
+          }),
+        );
+        for (const index of [0, 1])
+          assert.notEqual(
+            isolated[0].sentinels[index],
+            isolated[1].sentinels[index],
+          );
+        await Promise.all(
+          isolated.map(async ({ binding, cleanup }) =>
+            binding.commit({
+              expectedHead: (await binding.snapshot()).headCid,
+              changes: cleanup.map(([path, cid]) => ({
+                kind: "remove",
+                path,
+                expect: { kind: "equal", cid },
+              })),
+            }),
+          ),
+        );
         for (const [identity, own, other] of [
-          [identityA, first, second],
-          [identityB, second, first],
+          [identityA, first, identityB],
+          [identityB, second, identityA],
         ]) {
           const kernel = host.getKernelClient();
           const prefix = `/homes/${identity.homeId}`;
@@ -159,11 +230,19 @@ if (process.argv[2] === "--resume-child") {
               0,
             true,
           );
-          await assert.rejects(at(`${prefix}/squads/${other.value.id}`), {
+          await assert.rejects(at(`/homes/${other.homeId}`), {
             code: "content.notFound",
           });
         }
         await stop(a);
+        const disconnected =
+          await fixtureHostFactories(stateDir).connectManagedHome();
+        let old;
+        try {
+          old = await disconnected.resume(identityA);
+        } finally {
+          disconnected.close();
+        }
         assert.equal(
           (await ipc.hostStatus()).workbenchRunId,
           status.workbenchRunId,
@@ -210,8 +289,39 @@ if (process.argv[2] === "--resume-child") {
         assert.equal(afterExit.workbenchRunId, observed.workbenchRunId);
         assert.equal(afterExit.watchdog.pid, observed.watchdog.pid);
         const resumed = await start(homeA, ids[0]);
+        const fresh = bindings.get(identityA.homeId);
+        const resumedHead = (await fresh.snapshot()).headCid;
+        const staleWrite = {
+          expectedHead: resumedHead,
+          changes: [
+            {
+              kind: "bind",
+              path: `/homes/${identityA.homeId}/squads/stale`,
+              cid: isolated[0].sentinels[0],
+              expect: { kind: "absent" },
+            },
+          ],
+        };
+        await assert.rejects(old.commit(staleWrite), { code: "LEASE_REVOKED" });
+        assert.equal((await fresh.snapshot()).headCid, resumedHead);
         await write(resumed, homeA, "Alpha Again");
         await stop(resumed);
+        const client =
+          await fixtureHostFactories(stateDir).connectManagedHome();
+        try {
+          const released = await client.resume(identityA);
+          await released.release();
+          const reacquired = await client.resume(identityA);
+          const head = (await reacquired.snapshot()).headCid;
+          await assert.rejects(
+            released.commit({ ...staleWrite, expectedHead: head }),
+            { code: "LEASE_REVOKED" },
+          );
+          assert.equal((await reacquired.snapshot()).headCid, head);
+          await reacquired.release();
+        } finally {
+          client.close();
+        }
         await stop(b);
 
         await host.stop();

@@ -274,9 +274,10 @@ export function bindingEvidence(db: DatabaseSync) {
   return {
     checkpoints: db
       .prepare(
-        "SELECT scope,root,fence,quarantine FROM squad_state ORDER BY scope",
+        "SELECT scope,root,fence,generation FROM squad_state ORDER BY scope",
       )
-      .all(),
+      .all()
+      .map((row) => ({ scope: text(row.scope), ...decodeCheckpoint(row) })),
     pending: db
       .prepare(
         "SELECT * FROM requests WHERE state IN ('prepared','unknown') ORDER BY t,key",
@@ -465,16 +466,20 @@ export function openFactStore(
         .get(scope);
     },
     quarantine(scope: string, reason: Quarantine) {
-      const store = db
-        .prepare("SELECT generation,root,fence FROM squad_state WHERE scope=?")
-        .get(scope);
-      checkPoint(
-        scope,
-        store
-          ? decodeCheckpoint(store)
-          : { root: null, fence: null, generation: null },
-        reason,
-      );
+      transaction(() => {
+        const store = db
+          .prepare(
+            "SELECT generation,root,fence FROM squad_state WHERE scope=?",
+          )
+          .get(scope);
+        checkPoint(
+          scope,
+          store
+            ? decodeCheckpoint(store)
+            : { root: null, fence: null, generation: null },
+          reason,
+        );
+      });
     },
     pending() {
       return db
@@ -576,22 +581,26 @@ export function openFactStore(
       });
     },
     unknown(key: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET state='unknown' WHERE key=? AND state IN ('prepared','unknown')",
-          )
-          .run(key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              "UPDATE requests SET state='unknown' WHERE key=? AND state IN ('prepared','unknown')",
+            )
+            .run(key),
+        );
+      });
     },
     cancel(key: string, token: string, value: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET cancel=?,cancel_value=? WHERE key=? AND state IN ('prepared','unknown') AND cancel IS NULL",
-          )
-          .run(token, value, key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              "UPDATE requests SET cancel=?,cancel_value=? WHERE key=? AND state IN ('prepared','unknown') AND cancel IS NULL",
+            )
+            .run(token, value, key),
+        );
+      });
     },
     finish(
       current: Entry,
@@ -651,13 +660,15 @@ export function openFactStore(
       });
     },
     cleaned(key: string) {
-      change(
-        db
-          .prepare(
-            "UPDATE requests SET cleanup=0 WHERE key=? AND state IN ('committed','failed')",
-          )
-          .run(key),
-      );
+      transaction(() => {
+        change(
+          db
+            .prepare(
+              "UPDATE requests SET cleanup=0 WHERE key=? AND state IN ('committed','failed')",
+            )
+            .run(key),
+        );
+      });
     },
   };
 }
