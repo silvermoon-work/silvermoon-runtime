@@ -856,6 +856,7 @@ export async function managedPublication(
           generation,
           result: null,
           release: draft.release,
+          handoff: draft.handoff,
           facts: [
             writeExecution(scope, { ...next, andonRev }),
             ...stopSiblings(scope, next, andonRev),
@@ -1618,6 +1619,7 @@ export async function managedPublication(
               generation,
               result: null,
               release: draft.release,
+              handoff: draft.handoff,
               facts: [
                 writeExecution(scope, next),
                 ...(outcome.verdict === "fail"
@@ -1970,6 +1972,7 @@ export async function managedPublication(
               generation,
               result: { generation, rev: 0, value: { id: scope, name } },
               release: draft.release,
+              handoff: draft.handoff,
             };
           }
           const plan =
@@ -2025,6 +2028,7 @@ export async function managedPublication(
             generation: base.generation,
             candidate,
             release: draft.release,
+            handoff: draft.handoff,
           };
         } catch (error) {
           await draft.release().catch(() => report("DEPENDENCY_FAILURE"));
@@ -2546,6 +2550,7 @@ export async function managedPublication(
                 generation,
                 result: { generation, bundleCid: candidate },
                 release: draft.release,
+                handoff: draft.handoff,
               };
             } catch (error) {
               await draft.release().catch(() => report("DEPENDENCY_FAILURE"));

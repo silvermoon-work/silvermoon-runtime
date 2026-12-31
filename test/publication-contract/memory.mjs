@@ -1,9 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { emptyDirectoryCar } from "../../packages/runtime-daemon/dist/private-publisher.js";
 import { BusinessError } from "../../packages/runtime-daemon/dist/rpc.js";
 import { makeFixture } from "./fixture.mjs";
-import { coreBundle, fileCids, treeCids } from "./samples.mjs";
+import { coreBundle, emptyDirectory, fileCids, treeCids } from "./samples.mjs";
 
 const absent = { kind: "absent" };
 const reset = Symbol("reset cursor epoch");
@@ -59,9 +58,11 @@ function ttl(value = 300_000) {
 }
 
 export function memoryRoot(clock, carFixtures = []) {
-  const empty = cid(dagPbCodec, Buffer.from([0x0a, 2, 8, 1]));
+  const empty = emptyDirectory.root;
   const nodes = new Map([[empty, { kind: "directory", entries: new Map() }]]);
-  const samples = new Map([[empty, { bytes: emptyDirectoryCar(), tree: [] }]]);
+  const samples = new Map([
+    [empty, { bytes: Buffer.from(emptyDirectory.carHex, "hex"), tree: [] }],
+  ]);
   // Only pre-characterized CARs are supported; edited trees are not serialized.
   for (const { root, bytes, tree } of carFixtures) {
     samples.set(root, {
@@ -264,7 +265,8 @@ export function memoryRoot(clock, carFixtures = []) {
 
   return {
     ...makeRoot(empty, () => {}),
-    async createTemporaryRoot({ cid: base, ttlMs }) {
+    async createTemporaryRoot({ cid, ttlMs }) {
+      const base = cid === null ? empty : cid;
       nodeAt(base, nodes);
       let end = clock.now() + ttl(ttlMs);
       let released = false;
@@ -330,8 +332,9 @@ export function memoryPublisher(root) {
     async verify(probe) {
       await head();
       if (probe === "temporary-root") {
-        const { cid } = await root.uploadCar(emptyDirectoryCar());
-        await (await root.createTemporaryRoot({ cid })).release();
+        await (
+          await root.createTemporaryRoot({ cid: null, ttlMs: 300_000 })
+        ).release();
       }
     },
     async pair(scope) {

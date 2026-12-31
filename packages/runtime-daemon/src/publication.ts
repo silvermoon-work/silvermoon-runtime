@@ -27,6 +27,11 @@ export type PrivatePublicationHost = {
   cancel(scope: string, expected: Pair, fence: string): Promise<boolean | Pair>;
 };
 
+export type PublicationBuild = Plan & {
+  release?(): Promise<void>;
+  handoff?(): Promise<void>;
+};
+
 type Input = {
   key: string;
   fingerprint: string;
@@ -41,7 +46,7 @@ type Input = {
   build(
     base: Readonly<Pair & { generation: string | null }>,
     inputs: unknown,
-  ): Promise<Plan & { release?(): Promise<void> }>;
+  ): Promise<PublicationBuild>;
 };
 type Options = {
   home: string;
@@ -200,7 +205,11 @@ export function openPublication(options: Options) {
     let diverged = false;
     let release: (() => Promise<void>) | undefined;
     try {
-      const { release: dispose, ...plan } = await input.build(before, inputs);
+      const {
+        release: dispose,
+        handoff,
+        ...plan
+      } = await input.build(before, inputs);
       release = dispose;
       input.authorize();
       input.authorizeInputs?.(inputs);
@@ -218,6 +227,10 @@ export function openPublication(options: Options) {
           !(await host.complete(candidate))
         )
           throw new BusinessError("UNAVAILABLE");
+        if (handoff) {
+          await handoff();
+          release = undefined;
+        }
         const fence = await host.token(randomUUID());
         if (fence === before.fence) throw new Error("FENCE_REUSED");
         persist(() => store.prepare(current.key, fence, plan));

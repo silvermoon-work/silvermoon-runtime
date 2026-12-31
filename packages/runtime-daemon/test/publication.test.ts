@@ -9,6 +9,100 @@ import {
   type PrivatePublicationHost,
 } from "../src/publication.js";
 
+test.each(["success", "failed-renewal", "missing-pin"] as const)(
+  "R2: persistent protection gates lease handoff and publish (%s)",
+  async (outcome) => {
+    const home = await mkdtemp(join(tmpdir(), "sm-publication-"));
+    const trace: string[] = [];
+    let pair = { root: null as string | null, fence: null as string | null };
+    let pin: string | null = null;
+    const host: PrivatePublicationHost = {
+      verify: async () => {},
+      pair: async () => pair,
+      protect: async (_scope, _attempt, cid) => {
+        trace.push("pin");
+        pin = cid;
+      },
+      protected: async (_scope, _attempt, cid) => {
+        trace.push("read-pin");
+        return outcome !== "missing-pin" && pin === cid;
+      },
+      complete: async (cid) => {
+        trace.push("complete");
+        return pin === cid;
+      },
+      token: async (value) => {
+        trace.push("token");
+        return value;
+      },
+      publish: async (_scope, _before, after) => {
+        trace.push("publish");
+        pair = after;
+        return true;
+      },
+      cancel: async () => false,
+      unprotect: async () => {
+        trace.push("unpin");
+        pin = null;
+      },
+    };
+    const publication = openPublication({
+      home,
+      homeId: "test-home",
+      host,
+      initialize: true,
+    });
+    const release = async () => {
+      trace.push("release");
+    };
+    try {
+      await publication.recover();
+      const request = publication.execute({
+        key: "request",
+        fingerprint: "fingerprint",
+        scope: "squad",
+        timestamp: 100,
+        retainUntil: 200,
+        authorize: () => {},
+        build: async () => ({
+          candidate: "candidate",
+          generation: "generation",
+          result: 42,
+          release,
+          handoff: async () => {
+            if (outcome === "failed-renewal") throw new Error("lease lost");
+            await release();
+          },
+        }),
+      });
+      if (outcome === "success") {
+        await expect(request).resolves.toBe(42);
+        expect(trace).toEqual([
+          "pin",
+          "read-pin",
+          "complete",
+          "release",
+          "token",
+          "read-pin",
+          "publish",
+          "unpin",
+        ]);
+        expect(pair.root).toBe("candidate");
+      } else {
+        await expect(request).rejects.toMatchObject({ code: "UNAVAILABLE" });
+        expect(trace).not.toContain("token");
+        expect(trace).not.toContain("publish");
+        expect(trace.filter((item) => item === "release")).toHaveLength(1);
+        expect(pair.root).toBeNull();
+      }
+      expect(pin).toBeNull();
+    } finally {
+      await publication.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  },
+);
+
 test.each([
   "published",
   "in-flight",

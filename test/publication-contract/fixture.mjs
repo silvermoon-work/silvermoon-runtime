@@ -99,6 +99,9 @@ export async function makeFixture(backend) {
     get peer() {
       return connection.peer();
     },
+    get publisher() {
+      return connection.publisher;
+    },
     get host() {
       const { publisher } = connection;
       return Object.fromEntries(

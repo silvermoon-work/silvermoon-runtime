@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import { connectPublicationHome } from "./managed-host.js";
 import type { PrivatePublicationHost } from "./publication.js";
@@ -62,6 +61,7 @@ export type Draft = {
   release(): Promise<void>;
   renew(ttlMs: number): Promise<{ expiresAt: string }>;
 };
+const draftTtlMs = 300_000;
 
 const code = (error: unknown) =>
   error instanceof Error && "code" in error ? error.code : undefined;
@@ -84,27 +84,6 @@ function segment(id: string) {
   )
     throw new BusinessError("INVALID_ARGUMENT");
   return id;
-}
-
-// CARv1 containing a DAG-PB UnixFS empty directory.
-export function emptyDirectoryCar() {
-  const block = Buffer.from([0x0a, 0x02, 0x08, 0x01]);
-  const cid = Buffer.concat([
-    Buffer.from([1, 0x70, 0x12, 0x20]),
-    createHash("sha256").update(block).digest(),
-  ]);
-  const header = Buffer.concat([
-    Buffer.from("a265726f6f747381d82a582500", "hex"),
-    cid,
-    Buffer.from("6776657273696f6e01", "hex"),
-  ]);
-  return Buffer.concat([
-    Buffer.from([header.length]),
-    header,
-    Buffer.from([cid.length + block.length]),
-    cid,
-    block,
-  ]);
 }
 
 export async function openPrivatePublisher(
@@ -154,11 +133,11 @@ export async function openPrivatePublisher(
       return next;
     };
     async function verify(probe?: "temporary-root") {
-      const head = await snapshot();
+      await snapshot();
       if (probe === "temporary-root") {
         const draft = await privateContent.createTemporaryRoot({
-          cid: head,
-          ttlMs: 300_000,
+          cid: null,
+          ttlMs: draftTtlMs,
         });
         await draft.release();
         route.assertActive();
@@ -301,25 +280,52 @@ export async function openPrivatePublisher(
       },
       async draft(base: string | null) {
         await verify();
-        const ttlMs = 300_000;
-        const cid =
-          base ?? (await privateContent.uploadCar(emptyDirectoryCar())).cid;
-        if (base === null) await verify();
-        const draft = await privateContent.createTemporaryRoot({ cid, ttlMs });
+        const draft = await privateContent.createTemporaryRoot({
+          cid: base,
+          ttlMs: draftTtlMs,
+        });
+        try {
+          route.assertActive();
+        } catch (error) {
+          await draft.release().catch(() => input.report("DEPENDENCY_FAILURE"));
+          throw error;
+        }
         let valid = true;
-        let renewal: Promise<unknown> | undefined;
+        let renewal: Promise<void> | undefined;
+        let closing: Promise<void> | undefined;
+        let handingOff = false;
+        function assertUsable() {
+          if (!valid || closing) throw new BusinessError("UNAVAILABLE");
+          route.assertActive();
+        }
+        async function use<T>(operation: () => Promise<T>) {
+          assertUsable();
+          await verify();
+          assertUsable();
+          return operation();
+        }
         const timer = setInterval(() => {
-          if (renewal || !valid) return;
+          if (renewal || closing || !valid) return;
           renewal = verify()
-            .then(() => draft.renew(ttlMs))
+            .then(async () => {
+              await draft.renew(draftTtlMs);
+            })
             .catch(() => {
               valid = false;
-              input.report("DEPENDENCY_FAILURE");
+              clearInterval(timer);
+              if (!closing || handingOff) input.report("DEPENDENCY_FAILURE");
             })
             .finally(() => {
               renewal = undefined;
             });
-        }, ttlMs / 2).unref();
+        }, draftTtlMs / 2).unref();
+        function release() {
+          clearInterval(timer);
+          return (closing ??= (async () => {
+            await renewal;
+            await draft.release();
+          })());
+        }
         return {
           client: {
             downloadCar: (input) => draft.client.downloadCar(input),
@@ -329,29 +335,25 @@ export async function openPrivatePublisher(
               inspect: (input) => draft.client.content.inspect(input),
               list: (input) => draft.client.content.list(input),
               probe: (input) => draft.client.content.probe(input),
-              async commit(change) {
-                await verify();
-                return draft.client.content.commit(change);
-              },
+              commit: (change) =>
+                use(() => draft.client.content.commit(change)),
             },
-            async uploadFile(bytes) {
-              await verify();
-              return draft.client.uploadFile(bytes);
-            },
-            async uploadCar(bytes) {
-              await verify();
-              return draft.client.uploadCar(bytes);
-            },
+            uploadFile: (bytes) => use(() => draft.client.uploadFile(bytes)),
+            uploadCar: (bytes) => use(() => draft.client.uploadCar(bytes)),
           } satisfies RootClient,
           async candidate() {
-            if (!valid) throw new BusinessError("UNAVAILABLE");
-            await verify();
-            return (await draft.client.content.snapshot()).headCid;
+            const { headCid } = await use(() =>
+              draft.client.content.snapshot(),
+            );
+            assertUsable();
+            return headCid;
           },
-          async release() {
-            clearInterval(timer);
-            await renewal;
-            await draft.release();
+          release,
+          async handoff() {
+            handingOff = true;
+            await release();
+            if (!valid) throw new BusinessError("UNAVAILABLE");
+            route.assertActive();
           },
         };
       },
