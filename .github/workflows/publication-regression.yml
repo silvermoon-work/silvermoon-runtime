@@ -45,7 +45,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest]
-        family: [host, boundaries]
+        family: [host-app, host-crash, host-runner, boundaries]
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'windows-latest' && 30 || 18 }}
     steps:
@@ -68,7 +68,8 @@ jobs:
           FAMILY: ${{ matrix.family }}
         run: |
           $report = Join-Path $env:RUNNER_TEMP publication-regression.tap
-          $files = @(if ($env:FAMILY -eq 'host') {
+          $files = @(if ($env:FAMILY -ne 'boundaries') {
+            $env:SM_PUBLICATION_HOST_FAMILY = $env:FAMILY
             @('test/publication-host.mjs')
           } else {
             @('test/publication-managed.mjs', 'test/guarded-execution.mjs', 'test/publication-crash.mjs', 'test/publication-contract/real.test.mjs')

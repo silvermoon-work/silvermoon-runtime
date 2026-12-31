@@ -173,8 +173,16 @@ const factories = {
 };
 const all = { limit: 20, cursor: null };
 const latest = { kind: "latest" };
+const family = process.env.SM_PUBLICATION_HOST_FAMILY;
+assert.ok(
+  !family || ["host-app", "host-crash", "host-runner"].includes(family),
+);
+const selected = (suite) => import.meta.main && (!family || family === suite);
 const test = (...args) => {
-  if (import.meta.main) register(...args);
+  if (selected("host-app")) register(...args);
+};
+const runnerTest = (...args) => {
+  if (selected("host-runner")) register(...args);
 };
 
 function checkerFiles(
@@ -2229,7 +2237,7 @@ test("application imports SDK assets and keeps in-use Checker content after remo
   });
 });
 
-test(
+runnerTest(
   "Runner revokes a native Checker and Worker on the same task before explicit restart",
   {
     timeout: 120_000,
@@ -2624,7 +2632,7 @@ for (const boundary of [
   "checker-claim",
   "checker-identity",
 ])
-  if (import.meta.main) registerRunnerCrash(boundary);
+  if (selected("host-crash")) registerRunnerCrash(boundary);
 
 function registerRunnerCrash(boundary, shared) {
   register(
@@ -3302,7 +3310,7 @@ for (const [mode, diagnostic, expectedCalls] of [
   ["runtime-rework", null],
   ["runtime-review-rework", null],
 ])
-  test(
+  runnerTest(
     diagnostic
       ? `Runner records ${diagnostic} for ${mode ?? "unbound configuration"}`
       : mode === "runtime-rework"
@@ -3977,7 +3985,7 @@ for (const [mode, diagnostic, expectedCalls] of [
     },
   );
 
-test(
+runnerTest(
   "Runner signs frozen Checker decisions once but stops on Checker faults",
   { timeout: 180_000 },
   async () => {

@@ -2,11 +2,11 @@
 
 基线：`a759acf2f6ab166d526a031641be2413a5b6c8f9`。历史锚点和子断言见 [R3 台账](r3-publication-scenarios.md)，已下沉的具体切片见 [R4 台账](r4-publication-contracts.md)。本次不删除整套旧 H/G/C 断言；P 只复用部分真实观察，不能替代 N 或给同一断言重复计数。
 
-| 入口                            | 平台与触发                                                                           | 实际运行及审计                                                                                                           |
-| ------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| L：`ci.yml`                     | Windows、Ubuntu；每个 PR、主线 push                                                  | `npm run check`（含 Vitest 原 V01–V24、D01–D15），以及 `light.test.mjs`、`r4.test.mjs` 和 R5 CI 单元反例                 |
-| P：`publication-host.yml`       | Windows、Ubuntu；每个 PR（无路径过滤）、敏感 push、手动                              | `test/publication-smoke.test.mjs`；`publication-coverage.mjs smoke` 校验实际 TAP，含清理记录                             |
-| N：`publication-regression.yml` | Windows、Ubuntu；完整 diff 判定后的敏感 PR/push、每日 UTC 02:17、明确 SHA 的发布检查 | `host` 与 `boundaries` 两组均执行；`publication-coverage.mjs` 按完整的旧测试名校验 TAP；终态 gate 要求两平台全部矩阵成功 |
+| 入口                            | 平台与触发                                                                           | 实际运行及审计                                                                                                                                            |
+| ------------------------------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L：`ci.yml`                     | Windows、Ubuntu；每个 PR、主线 push                                                  | `npm run check`（含 Vitest 原 V01–V24、D01–D15），以及 `light.test.mjs`、`r4.test.mjs` 和 R5 CI 单元反例                                                  |
+| P：`publication-host.yml`       | Windows、Ubuntu；每个 PR（无路径过滤）、敏感 push、手动                              | `test/publication-smoke.test.mjs`；`publication-coverage.mjs smoke` 校验实际 TAP，含清理记录                                                              |
+| N：`publication-regression.yml` | Windows、Ubuntu；完整 diff 判定后的敏感 PR/push、每日 UTC 02:17、明确 SHA 的发布检查 | `host-app`、`host-crash`、`host-runner`、`boundaries` 四组互斥注册；`publication-coverage.mjs` 按完整的旧测试名校验 TAP；终态 gate 要求两平台全部矩阵成功 |
 
 ## 按断言归属
 

@@ -145,7 +145,9 @@ if (
   assert.deepEqual([H.length, G.length, C.length], [43, 4, 38]);
   const expected = {
     smoke,
-    host: H,
+    "host-app": [...H.slice(0, 4), ...H.slice(32)],
+    "host-crash": H.slice(5, 16),
+    "host-runner": [H[4], ...H.slice(16, 32)],
     boundaries: [
       ...G,
       ...C,
