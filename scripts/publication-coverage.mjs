@@ -47,7 +47,7 @@ const H = [
   "cas",
   "H1/H5: private daemon publication, real Core update, no shared changes",
   "H2/H3/H5: real P/F atomic conflict, stale request, durable pin and remote denial",
-  "H5: reconnect and prepared writes reject lost private route or changed endpoint",
+  "R1: endpoint mismatch blocks resume and revokes an in-flight writer",
   "H4: recover the original delta once after actual Host switch",
   "H4: observed divergence stays fenced after actual Host switch",
 ];
