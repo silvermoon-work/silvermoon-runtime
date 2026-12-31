@@ -88,6 +88,21 @@ export class TaskCore extends FixtureCore {
         case "task.activate":
           tasks[taskId].status = "active";
           break;
+        case "task.deactivate":
+          tasks[taskId].status = "backlog";
+          break;
+        case "task.stage.submission.review": {
+          const stage = tasks[taskId].stages.find(({ id }) => id === stageId);
+          const { submissionId, gateId, decision, via } = item.action;
+          assert.ok(stage.gates.some(({ id }) => id === gateId));
+          assert.equal(submissionId, stage.activeSubmissionId);
+          assert.equal(decision, "reject");
+          assert.equal(via, "user-proxy");
+          stage.submissions.find(({ id }) => id === submissionId).status =
+            "failed";
+          stage.activeSubmissionId = null;
+          break;
+        }
         case "task.close":
           assert.deepEqual(item.action.resolution, { kind: "obsolete" });
           assert.equal(item.action.reason, "No delivery required.");
@@ -101,6 +116,11 @@ export class TaskCore extends FixtureCore {
             atRev: tasks[taskId].rev + 1,
             reason: item.action.reason,
           };
+          break;
+        case "task.resolveAndon":
+          assert.equal(actor.kind, "assistant");
+          assert.equal(item.action.expectedAndonRev, tasks[taskId].andon.atRev);
+          delete tasks[taskId].andon;
           break;
         default:
           assert.fail(`unexpected Core action: ${type}`);

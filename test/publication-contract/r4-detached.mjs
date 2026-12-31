@@ -15,6 +15,32 @@ import { role, stageAsset, TaskCore } from "./r4-access.mjs";
 import { managedMemoryPublisher } from "./r4-memory.mjs";
 import { openLightRuntime } from "./r4-runtime.mjs";
 
+const cancellationReason = "expected cancellation";
+const cancellationConfirmation = "confirmed fixture";
+
+class CancellationCore extends TaskCore {
+  answer(state, query) {
+    if (query.type === "task.stage.get") {
+      return super
+        .answer(state, { type: "task.get", taskId: query.taskId })
+        .stages.find(({ id }) => id === query.stageId);
+    }
+    return super.answer(state, query);
+  }
+
+  async batch(input) {
+    for (const { action } of input.operations) {
+      if (action?.type === "task.deactivate")
+        assert.equal(action.reason, cancellationReason);
+      if (action?.type === "task.stage.submission.review") {
+        assert.equal(action.reason, cancellationReason);
+        assert.equal(action.confirmation, cancellationConfirmation);
+      }
+    }
+    return super.batch(input);
+  }
+}
+
 export async function recoverDetached(mode) {
   const home = await mkdtemp(join(tmpdir(), "sm-r4-detached-"));
   const timestamp = Date.now();
@@ -26,18 +52,36 @@ export async function recoverDetached(mode) {
   const prepared = mode === "prepared";
   const late = mode === "late-proof";
   const cancelling = mode === "cancelling";
+  const isCancelled = mode === "cancel-deactivate" || mode === "cancel-reject";
+  const rejection = mode === "cancel-reject";
   const checking = mode === "checker-claim" || mode === "checker-identity";
   const executionEvidence =
-    late || cancelling || mode === "identity" || mode === "checker-identity";
+    late ||
+    cancelling ||
+    isCancelled ||
+    mode === "identity" ||
+    mode === "checker-identity";
   const checker = { path: "frozen/checker", cid: "frozen-checker" };
   const artifact = { path: "frozen/artifact", cid: "frozen-artifact" };
+  const verifiedEffects = [];
   const config = {
-    core: { abiVersion: "0.2.0", SilvermoonCore: TaskCore },
+    core: {
+      abiVersion: "0.2.0",
+      SilvermoonCore: isCancelled ? CancellationCore : TaskCore,
+    },
     authorizeSource: (_call, source) =>
       source.kind === "cid" && source.cid === allowedSource,
+    ...(late && {
+      async verifyWorkerEffects(entry) {
+        assert.equal(entry.status, "finished");
+        assert.deepEqual(entry.result, { kind: "completed" });
+        verifiedEffects.push(entry.id);
+        return true;
+      },
+    }),
   };
   const inheritedLaunch = { monitorId: randomUUID(), leaseId: randomUUID() };
-  let isolated = !late;
+  let isolated = !late && !isCancelled;
   const evidenceCalls = [];
   const reports = [];
   let runtime;
@@ -72,6 +116,10 @@ export async function recoverDetached(mode) {
         "execution.list",
         "role.put",
         "task.activate",
+        "task.deactivate",
+        "task.resolveAndon",
+        "task.stage.list",
+        "task.stage.submission.review",
         "runtime.subscribe",
       ],
       expiresAt: timestamp + 60_000,
@@ -110,14 +158,28 @@ export async function recoverDetached(mode) {
             stageId,
             proposer: "dev",
             contract: { text: "Build", attachments: [] },
-            gates: [],
+            gates: rejection ? [{ kind: "review", reviewer: "user" }] : [],
           },
         ],
       },
       activate: true,
     });
     assert.ok(task.result, JSON.stringify(task));
-    if (late) {
+    if (isCancelled) {
+      const source = await stageAsset(root, role, [
+        ["prompt.md", Buffer.from("body")],
+      ]);
+      allowedSource = source.cid;
+      const stored = await runtime.call(issue([squadId]), "role.put", {
+        squadId,
+        generation,
+        id: "dev",
+        expectedRef: null,
+        source,
+      });
+      assert.ok(stored.result, JSON.stringify(stored));
+    }
+    if (late || isCancelled) {
       const independent = await runtime.call(issue([squadId]), "task.create", {
         squadId,
         generation,
@@ -246,8 +308,6 @@ export async function recoverDetached(mode) {
       )
       .digest("hex");
     const workerId = checking ? uuidV7(timestamp) : undefined;
-    const isCancelled =
-      mode === "cancel-deactivate" || mode === "cancel-reject";
     const hasReceipt = mode === "published" || late;
     const journal = openPublication({
       home,
@@ -276,28 +336,29 @@ export async function recoverDetached(mode) {
         async build({ root }) {
           let draft;
           let andonRev;
-          if (cancelling || checking) {
+          if (cancelling || checking || rejection) {
             draft = await host.draft(root);
             try {
-              if (checking) {
+              if (checking || rejection) {
                 const state = await new TaskCore({ root: draft.client }).query({
                   type: "squad.get",
                 });
                 const [stage] = state.tasks[taskId].stages;
                 stage.activeSubmissionId = 1;
-                stage.gates = [
-                  {
-                    id: "quality",
-                    kind: "check",
-                    bundlePath: checker.path,
-                    bundleDigest: checker.cid,
-                    params: {},
-                  },
-                ];
+                if (checking)
+                  stage.gates = [
+                    {
+                      id: "quality",
+                      kind: "check",
+                      bundlePath: checker.path,
+                      bundleDigest: checker.cid,
+                      params: {},
+                    },
+                  ];
                 stage.submissions = [
                   {
                     id: 1,
-                    status: "pending",
+                    status: rejection ? "active" : "pending",
                     artifactPath: artifact.path,
                     artifactDigest: artifact.cid,
                     attestations: {},
@@ -350,7 +411,7 @@ export async function recoverDetached(mode) {
             generation,
             result: null,
             facts: [
-              ...(noteOnly
+              ...(noteOnly || isCancelled
                 ? []
                 : [
                     {
@@ -364,21 +425,17 @@ export async function recoverDetached(mode) {
                         stageId,
                         ...(checking ? {} : { role: "dev", dispatchId: id }),
                         kind: checking ? "check" : "worker",
-                        status:
-                          isCancelled || cancelling
-                            ? "cancelling"
-                            : hasReceipt
-                              ? "running"
-                              : "starting",
+                        status: cancelling
+                          ? "cancelling"
+                          : hasReceipt
+                            ? "running"
+                            : "starting",
                         startedAt: timestamp,
                         finishedAt: null,
                         result: cancelling
                           ? { kind: "error", code: "EXECUTION_RECEIPT_MISSING" }
                           : { kind: "pending" },
                         diagnostics: [],
-                        ...(isCancelled
-                          ? { expectedCancellation: true, revoked: true }
-                          : {}),
                         ...(cancelling ? { andonRev, revoked: true } : {}),
                         ...(executionEvidence
                           ? { launch: inheritedLaunch }
@@ -386,15 +443,19 @@ export async function recoverDetached(mode) {
                       },
                     },
                   ]),
-              {
-                table: "sessions",
-                key: canonical([
-                  checking ? "checker-basis" : "worker-basis",
-                  id,
-                ]),
-                version: 1,
-                value: checking ? basis : { basis },
-              },
+              ...(!isCancelled
+                ? [
+                    {
+                      table: "sessions",
+                      key: canonical([
+                        checking ? "checker-basis" : "worker-basis",
+                        id,
+                      ]),
+                      version: 1,
+                      value: checking ? basis : { basis },
+                    },
+                  ]
+                : []),
               ...(checking
                 ? [
                     {
@@ -510,6 +571,100 @@ export async function recoverDetached(mode) {
     } finally {
       await journal.close();
     }
+    if (isCancelled) {
+      await open(false);
+      const grant = issue([squadId]);
+      const db = new DatabaseSync(join(home, "runtime.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        const running = {
+          id,
+          generation,
+          taskId,
+          stageId,
+          role: "dev",
+          dispatchId: id,
+          kind: "worker",
+          status: "running",
+          startedAt: timestamp,
+          finishedAt: null,
+          result: { kind: "pending" },
+          diagnostics: [],
+        };
+        await runtime.recordExecution(squadId, {
+          ...running,
+          status: "starting",
+        });
+        await runtime.recordLaunch(
+          squadId,
+          generation,
+          id,
+          inheritedLaunch,
+          grant.signal,
+        );
+        await runtime.recordExecution(squadId, running);
+        const persisted = () =>
+          JSON.parse(
+            db
+              .prepare(
+                "SELECT value FROM executions WHERE key = ? ORDER BY version DESC LIMIT 1",
+              )
+              .get(id).value,
+          );
+        assert.equal(persisted().status, "running");
+        let gate;
+        if (rejection) {
+          const stages = await runtime.call(grant, "task.stage.list", {
+            squadId,
+            taskId,
+          });
+          assert.ok(stages.result, JSON.stringify(stages));
+          const [current] = stages.result.value;
+          assert.equal(current.currentSubmissionId, 1);
+          gate = current.gates.find(({ spec }) => spec.reviewer === "user");
+          assert.ok(gate);
+        }
+        const trigger = rejection
+          ? await runtime.call(grant, "task.stage.submission.review", {
+              squadId,
+              generation,
+              taskId,
+              stageId,
+              submissionId: 1,
+              gateId: gate.gateId,
+              reviewAs: {
+                kind: "user",
+                confirmation: cancellationConfirmation,
+              },
+              decision: { kind: "reject", reason: cancellationReason },
+            })
+          : await runtime.call(grant, "task.deactivate", {
+              squadId,
+              generation,
+              taskId,
+              reason: cancellationReason,
+            });
+        assert.ok(trigger.result, JSON.stringify(trigger));
+        if (rejection)
+          assert.equal(trigger.result.value.submissionStatus, "rejected");
+        else
+          assert.deepEqual(trigger.result.value, {
+            status: "backlog",
+            affectedExecutionIds: [id],
+          });
+        const pending = persisted();
+        assert.equal(pending.status, "cancelling");
+        assert.equal(pending.revoked, true);
+        assert.equal(pending.expectedCancellation, true);
+        assert.deepEqual(pending.result, { kind: "pending" });
+      } finally {
+        db.close();
+        await close();
+      }
+      isolated = true;
+    }
+    const recoveryBase = isCancelled ? await host.pair(squadId) : before;
     let restored;
     for (let boot = 0; boot < 2; boot++) {
       await open(false);
@@ -570,10 +725,18 @@ export async function recoverDetached(mode) {
         assert.deepEqual(andons[0].executionIds, [id]);
       } else {
         assert.deepEqual(andons, []);
-        assert.deepEqual(await host.pair(squadId), before);
+        assert.deepEqual(await host.pair(squadId), recoveryBase);
       }
       if (restored) assert.deepEqual({ execution, andons }, restored);
       restored = { execution, andons };
+      if (isCancelled && boot === 1) {
+        const activated = await send("task.activate", {
+          generation,
+          taskId: "independent",
+          plan: { kind: "none" },
+        });
+        assert.equal(activated.value.status, "active");
+      }
       if (late) {
         const activate = {
           squadId,
@@ -619,12 +782,19 @@ export async function recoverDetached(mode) {
               ).items.filter(({ kind }) => kind === "andon"),
               andons,
             );
-            const activated = await runtime.call(
-              grant,
-              "task.activate",
-              activate,
+            await send("task.resolveAndon", {
+              generation,
+              taskId,
+              expectedAndonRev: andons[0].andonRev,
+              reason: "isolated and verified",
+            });
+            assert.deepEqual(verifiedEffects, [id]);
+            const activated = await send("task.activate", activate);
+            assert.equal(activated.value.status, "active");
+            assert.deepEqual(
+              (await send("runtime.attention", { scope: [], page })).items,
+              [],
             );
-            assert.ok(activated.result, JSON.stringify(activated));
           } finally {
             clearTimeout(timeout);
             unlisten();
@@ -667,18 +837,16 @@ export async function recoverDetached(mode) {
               null,
             );
           }
-          if (executionEvidence) {
-            assert.ok(evidenceCalls.length > 0);
-            assert.ok(evidenceCalls.every((entry) => entry.id === id));
-            if (late) {
-              assert.deepEqual(evidenceCalls[0], { id, isolated: false });
-              assert.deepEqual(evidenceCalls.at(-1), { id, isolated: true });
-            }
-          }
         } finally {
           await reopened.close();
         }
       }
+    }
+    if (executionEvidence) {
+      assert.ok(evidenceCalls.length > 0);
+      assert.ok(evidenceCalls.every((entry) => entry.id === id));
+      if (late) assert.deepEqual(evidenceCalls[0], { id, isolated: false });
+      assert.deepEqual(evidenceCalls.at(-1), { id, isolated: true });
     }
     assert.deepEqual(reports, []);
   } finally {

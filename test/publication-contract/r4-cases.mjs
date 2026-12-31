@@ -32,8 +32,8 @@ export const expectedCases = {
   H28: ["note-only"],
   H29: [""],
   H30: [""],
-  H31: ["qa", "user"],
-  H32: ["pass", "fail", "trap", "output", "digest"],
+  H31: ["qa-then-user"],
+  H32: ["pass", "fail", "trap", "timeout", "output", "digest"],
   H34: [""],
   H35: [
     "reject/json",
@@ -43,6 +43,7 @@ export const expectedCases = {
     "create-ack/json",
     "create-ack/text",
     "roundtrip",
+    "official-layout",
   ],
   H37: ["ack"],
   H38: ["cas"],

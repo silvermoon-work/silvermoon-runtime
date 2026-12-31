@@ -3,98 +3,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { setImmediate as tick } from "node:timers/promises";
 import { checkRequest } from "@silvermoon-ai/runtime-protocol";
-import { createApplication } from "../../packages/runtime-daemon/dist/application.js";
 import { uuidV7 } from "../../packages/runtime-daemon/dist/gateway.js";
 import { role, TaskCore, stageAsset } from "./r4-access.mjs";
-import { lightCase } from "./r4-runtime.mjs";
+import { lightCase, openLightRuntime } from "./r4-runtime.mjs";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const core = (SilvermoonCore) => ({ abiVersion: "0.2.0", SilvermoonCore });
 const stageId = "build";
-
-export async function frozenRework(reviewer) {
-  const generation = uuidV7();
-  const gate =
-    reviewer === "checker"
-      ? { id: "quality", kind: "check" }
-      : { id: "quality", kind: "review", reviewer };
-  const vote = {
-    decision: reviewer === "checker" ? "fail" : "reject",
-    reason: "Revise the original delivery",
-    comment: "Retain the frozen bytes",
-  };
-  const stage = {
-    id: stageId,
-    proposer: "dev",
-    gates: [gate],
-    contractDigest: "frozen-contract",
-    contractPath: "contracts/frozen",
-    activeSubmissionId: 2,
-    consensusRev: null,
-    submissions: [
-      {
-        id: 2,
-        artifactDigest: "frozen-later",
-        summary: "Second",
-        attestations: {},
-      },
-      {
-        id: 1,
-        artifactDigest: "frozen-earlier",
-        summary: "First",
-        attestations: {},
-      },
-    ],
-  };
-  const task = {
-    id: "work",
-    title: "Work",
-    description: "Deliver",
-    directives: [],
-    status: "active",
-    priority: "normal",
-    rev: 9,
-    workspace: "",
-    stages: [stage],
-  };
-  class SnapshotCore {
-    async query(query) {
-      if (query.type === "squad.get") return { generation };
-      assert.deepEqual(query, { type: "task.list" });
-      return structuredClone([task]);
-    }
-  }
-  const application = createApplication({ core: core(SnapshotCore) });
-  const pending = await application.workerTargets({});
-  if (reviewer === "qa") {
-    assert.deepEqual(
-      pending.map(({ role, assignment }) => [role, assignment]),
-      [["qa", { kind: "review", submissionId: 2, gateId: "quality" }]],
-    );
-  } else {
-    assert.deepEqual(pending, []);
-  }
-  stage.submissions[0].attestations.quality = vote;
-  assert.deepEqual(await application.workerTargets({}), []);
-  stage.activeSubmissionId = null;
-  const [rework, ...others] = await application.workerTargets({});
-  assert.deepEqual(others, []);
-  assert.equal(rework.role, "dev");
-  assert.deepEqual(rework.assignment, {
-    kind: "proposal",
-    baseSubmissionId: 2,
-  });
-  assert.deepEqual(rework.context.submission, {
-    id: 2,
-    digest: "frozen-later",
-    summary: "Second",
-  });
-  assert.deepEqual(rework.context.feedback, [{ gateId: "quality", ...vote }]);
-  assert.equal(await application.workerCurrent({}, rework), true);
-  stage.submissions[0].artifactDigest = "replaced-delivery";
-  assert.equal(await application.workerCurrent({}, rework), false);
-}
 
 async function updateState(root, state, changes = []) {
   const { headCid } = await root.content.snapshot();
@@ -650,6 +567,7 @@ export async function workerDelivery(quarantine) {
 export async function checkerResult(mode) {
   const diagnostic = {
     trap: "CHECK_TRAP",
+    timeout: "TIMEOUT",
     output: "CHECK_OUTPUT",
     digest: "BINDING_MISMATCH",
   }[mode];
@@ -661,7 +579,22 @@ export async function checkerResult(mode) {
   const launches = [];
   const signed = [];
   const fixtureErrors = [];
+  let scanned;
+  let scans = 0;
   class DeliveryCore extends TaskCore {
+    answer(state, query) {
+      if (query.type === "task.list" && scanned && ++scans === 2)
+        scanned.resolve();
+      const stage = state.tasks?.[mode]?.stages[0];
+      if (query.type === "task.stage.submission.get") {
+        assert.equal(query.taskId, mode);
+        assert.equal(query.stageId, stageId);
+        assert.equal(query.submissionId, 1);
+        return stage.submissions[0];
+      }
+      return super.answer(state, query);
+    }
+
     async batch(args) {
       const { operations, actor, expectedGeneration } = args;
       if (actor?.kind === "check") {
@@ -685,11 +618,16 @@ export async function checkerResult(mode) {
         const [stage] = state.tasks[mode].stages;
         const [submission] = stage.submissions;
         assert.deepEqual(submission.attestations, {});
-        submission.attestations.quality = { decision: verdict };
+        submission.attestations.quality = {
+          decision: verdict,
+          ...(verdict === "fail" ? { reason: "fixture finding" } : {}),
+        };
         submission.status = verdict === "pass" ? "consensual" : "failed";
         // The Core fixture supplies the resulting state, not the Runtime's decision.
         if (verdict === "pass") stage.consensusRev = state.rev + 1;
         else stage.activeSubmissionId = null;
+        state.tasks[mode].rev++;
+        state.rev++;
         await updateState(this.root, state);
         return { answers: [] };
       }
@@ -710,6 +648,7 @@ export async function checkerResult(mode) {
         stage.submissions = [
           {
             id: 1,
+            prevSubmissionId: null,
             status: "active",
             artifactPath: "delivery/fixed",
             artifactDigest: artifactAsset.cid,
@@ -735,139 +674,185 @@ export async function checkerResult(mode) {
       return result;
     }
   }
-  await lightCase(
-    {
-      config: { core: core(DeliveryCore), runner: true },
-      async startBusiness(_scope, _generation, id, keys) {
-        assert.deepEqual(keys, []);
-        launches.push(id);
-        const stdout = new PassThrough();
-        const stderr = new PassThrough();
-        const exit = Promise.withResolvers();
-        const stdin = new Writable({
-          write(raw, _encoding, done) {
-            try {
-              const request = JSON.parse(raw);
-              const input = JSON.parse(request.input);
-              assert.equal(request.module, module.toString("base64"));
-              assert.deepEqual(input.parameters, {});
-              assert.deepEqual(input.files, [
-                {
-                  path: "asset.json",
-                  base64: Buffer.from(
-                    JSON.stringify({ kind: "fixture" }),
-                  ).toString("base64"),
-                },
-                { path: "readme.md", base64: bytes.toString("base64") },
-              ]);
-              const expectedDigest = hash(
-                JSON.stringify(
-                  input.files.map(({ path, base64 }) => [
-                    path,
-                    hash(Buffer.from(base64, "base64")),
-                  ]),
-                ),
-              );
-              assert.deepEqual(input.binding, {
-                executionId: id,
-                gateId: "quality",
-                submissionId: 1,
-                artifactDigest: expectedDigest,
-              });
-              const response = {
-                version: 1,
-                binding:
-                  mode === "digest"
-                    ? { ...input.binding, artifactDigest: "wrong-artifact" }
-                    : input.binding,
-                verdict,
-                reason: verdict === "fail" ? "fixture finding" : null,
-                evidence: [{ path: "readme.md", line: 1, rule: "fixture" }],
-              };
-              stdout.end(mode === "output" ? "{}" : JSON.stringify(response));
-              exit.resolve({ code: mode === "trap" ? 22 : 0, signal: null });
-              done();
-            } catch (error) {
-              fixtureErrors.push(error);
-              stdout.end();
-              exit.resolve({ code: 1, signal: null });
-              done();
-            }
-          },
-        });
-        return {
-          instance: "checker-fixture",
-          child: { stdin, stdout, stderr },
-          exit: exit.promise,
-          async stop() {
-            stderr.destroy();
-            return "exited";
-          },
-        };
-      },
+  const options = {
+    config: {
+      core: core(DeliveryCore),
+      runner: true,
+      validatePolicy: () => true,
     },
-    async ({
-      create,
-      root,
-      call,
-      clock,
-      issue,
-      gateway,
-      startRunner,
-      host,
-      reports,
-    }) => {
-      checkerAsset = await stageAsset(
-        root,
-        {
-          kind: "checker",
-          id: "quality",
-          entry: "check.wasm",
-          parameters: [],
-          files: [{ path: "check.wasm", size: module.length }],
+    async startBusiness(_scope, _generation, id, keys) {
+      assert.deepEqual(keys, []);
+      launches.push(id);
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const exit = Promise.withResolvers();
+      const stdin = new Writable({
+        write(raw, _encoding, done) {
+          try {
+            const request = JSON.parse(raw);
+            const input = JSON.parse(request.input);
+            assert.equal(request.module, module.toString("base64"));
+            assert.equal(input.timeoutMs, 10_000);
+            assert.deepEqual(input.parameters, {});
+            assert.deepEqual(input.files, [
+              {
+                path: "asset.json",
+                base64: Buffer.from(
+                  JSON.stringify({ kind: "fixture" }),
+                ).toString("base64"),
+              },
+              { path: "readme.md", base64: bytes.toString("base64") },
+            ]);
+            const expectedDigest = hash(
+              JSON.stringify(
+                input.files.map(({ path, base64 }) => [
+                  path,
+                  hash(Buffer.from(base64, "base64")),
+                ]),
+              ),
+            );
+            assert.deepEqual(input.binding, {
+              executionId: id,
+              gateId: "quality",
+              submissionId: 1,
+              artifactDigest: expectedDigest,
+            });
+            // No response or exit: only the real Checker deadline can settle this input.
+            if (mode === "timeout") return done();
+            const response = {
+              version: 1,
+              binding:
+                mode === "digest"
+                  ? { ...input.binding, artifactDigest: "wrong-artifact" }
+                  : input.binding,
+              verdict,
+              reason: verdict === "fail" ? "fixture finding" : null,
+              evidence: [{ path: "readme.md", line: 1, rule: "fixture" }],
+            };
+            stdout.end(mode === "output" ? "{}" : JSON.stringify(response));
+            exit.resolve({ code: mode === "trap" ? 22 : 0, signal: null });
+            done();
+          } catch (error) {
+            fixtureErrors.push(error);
+            stdout.end();
+            exit.resolve({ code: 1, signal: null });
+            done();
+          }
         },
-        [["check.wasm", module]],
-      );
-      artifactAsset = await stageAsset(root, { kind: "fixture" }, [
-        ["readme.md", bytes],
-      ]);
-      const { squadId, generation } = await create("Checker delivery");
-      const grant = issue(
-        [squadId],
-        [
-          "task.create",
-          "runtime.subscribe",
-          "runtime.attention",
-          "execution.list",
-          "execution.get",
-        ],
-      );
-      const page = { limit: 10, cursor: null };
-      async function send(method, params) {
-        const reply = await call(grant, method, { squadId, ...params });
-        assert.ok(reply.result, JSON.stringify(reply));
-        return reply.result;
-      }
-      await send("task.create", {
-        generation,
-        title: mode,
-        description: "",
-        priority: "normal",
-        workspace: "",
-        identity: { kind: "specified", taskId: mode },
-        plan: {
-          kind: "inline",
-          stages: [
-            {
-              stageId,
-              proposer: "dev",
-              contract: { text: "Build", attachments: [] },
-              gates: [],
-            },
-          ],
-        },
-        activate: true,
       });
+      return {
+        instance: "checker-fixture",
+        child: { stdin, stdout, stderr },
+        exit: exit.promise,
+        async stop() {
+          stdin.destroy();
+          stdout.end();
+          stderr.destroy();
+          exit.resolve({ code: 0, signal: null });
+          return "exited";
+        },
+      };
+    },
+  };
+  await lightCase(options, async (fixture) => {
+    const { create, root, clock, issue, host, reports, home } = fixture;
+    checkerAsset = await stageAsset(
+      root,
+      {
+        kind: "checker",
+        id: "quality",
+        entry: "check.wasm",
+        parameters: [],
+        files: [{ path: "check.wasm", size: module.length }],
+      },
+      [["check.wasm", module]],
+    );
+    artifactAsset = await stageAsset(root, { kind: "fixture" }, [
+      ["readme.md", bytes],
+    ]);
+    const { squadId, generation } = await create("Checker delivery");
+    const methods = [
+      "task.create",
+      "policy.put",
+      "task.stage.list",
+      "task.stage.submission.get",
+      "runtime.subscribe",
+      "runtime.attention",
+      "execution.list",
+      "execution.get",
+    ];
+    let runtime = fixture;
+    let grant = issue([squadId], methods);
+    async function reopen() {
+      const prior = runtime;
+      await prior.close();
+      runtime = await openLightRuntime({
+        ...options,
+        home,
+        clock,
+        openHost: async () => host,
+        report: (code) => reports.push(code),
+        config: { ...options.config, initialize: false },
+      });
+      assert.notEqual(runtime.bootId, prior.bootId);
+      grant = runtime.grants.issue({
+        actor: "Assistant",
+        principalId: "assistant",
+        squadIds: [squadId],
+        methods,
+        expiresAt: clock.now() + 60_000,
+      }).grant;
+    }
+    const page = { limit: 10, cursor: null };
+    async function send(method, params) {
+      const reply = await runtime.call(grant, method, { squadId, ...params });
+      assert.ok(reply.result, JSON.stringify(reply));
+      return reply.result;
+    }
+    if (mode === "fail")
+      await send("policy.put", {
+        expectedVersion: 0,
+        concurrency: 1,
+        defaultBinding: { adapter: "missing", model: "fixture", options: {} },
+        roleBindings: {},
+      });
+    await send("task.create", {
+      generation,
+      title: mode,
+      description: "",
+      priority: "normal",
+      workspace: "",
+      identity: { kind: "specified", taskId: mode },
+      plan: {
+        kind: "inline",
+        stages: [
+          {
+            stageId,
+            proposer: "dev",
+            contract: { text: "Build", attachments: [] },
+            gates: [],
+          },
+        ],
+      },
+      activate: true,
+    });
+    await reopen();
+    const list = async () =>
+      (await send("execution.list", { page, scope: [], filter: [] })).items;
+    const snapshot = async () => ({
+      rows: await list(),
+      stage: (await send("task.stage.list", { taskId: mode })).value[0],
+      submission: (
+        await send("task.stage.submission.get", {
+          taskId: mode,
+          stageId,
+          submissionId: 1,
+        })
+      ).value,
+      attention: (await send("runtime.attention", { page, scope: [] })).items,
+      pair: await host.pair(squadId),
+    });
+    try {
       const request = checkRequest({
         jsonrpc: "2.0",
         id: uuidV7(clock.now()),
@@ -875,33 +860,51 @@ export async function checkerResult(mode) {
         params: { squadId },
       });
       assert.ok(request.ok);
-      const feed = await gateway.watch(request.value, grant, grant.signal);
+      const feed = await runtime.gateway.watch(
+        request.value,
+        grant,
+        grant.signal,
+      );
       let next = Promise.withResolvers();
+      const timeout = Promise.withResolvers();
       const expiry = setTimeout(
-        () => next.reject(new Error(`Checker did not settle: ${mode}`)),
-        3500,
+        () => timeout.resolve(false),
+        mode === "timeout" ? 13_000 : 3500,
       );
       const unlisten = feed.listen(({ event }) => {
-        if (event === "runtime") next.resolve();
+        if (event === "runtime") {
+          const previous = next;
+          next = Promise.withResolvers();
+          previous.resolve();
+        }
       });
       try {
-        startRunner();
-        const list = () =>
-          send("execution.list", {
-            page,
-            scope: [],
-            filter: [{ field: "kind", value: "check" }],
-          });
+        assert.deepEqual(await list(), []);
+        runtime.startRunner();
         let rows;
         do {
           const change = next.promise;
-          rows = (await list()).items;
-          if (rows.some(({ status }) => status === "finished")) break;
-          await change;
-          if (next.promise === change) next = Promise.withResolvers();
+          rows = await list();
+          assert.ok(
+            rows.length <= (mode === "fail" ? 2 : 1),
+            JSON.stringify(rows),
+          );
+          if (
+            rows.length === (mode === "fail" ? 2 : 1) &&
+            rows.every(({ status }) => status === "finished")
+          )
+            break;
+          assert.notEqual(
+            await Promise.race([change, timeout.promise]),
+            false,
+            `Checker did not settle: ${mode}`,
+          );
         } while (true);
+        assert.ok(
+          rows.every((row) => row.taskId === mode && row.stageId === stageId),
+        );
         assert.deepEqual(
-          rows.map(({ id }) => id),
+          rows.filter(({ kind }) => kind === "check").map(({ id }) => id),
           launches,
         );
         assert.deepEqual(fixtureErrors, []);
@@ -915,33 +918,70 @@ export async function checkerResult(mode) {
             ? { kind: "error", code: diagnostic }
             : { kind: "check", outcome: verdict },
         );
-        const reader = host.reader((await host.pair(squadId)).root);
-        const state = await new DeliveryCore({ root: reader }).query({
-          type: "task.get",
-          taskId: mode,
-        });
+        const before = await snapshot();
         assert.deepEqual(
-          state.stages[0].submissions[0].attestations,
-          diagnostic ? {} : { quality: { decision: verdict } },
+          before.submission.reviews,
+          diagnostic
+            ? []
+            : [
+                {
+                  gateId: "quality",
+                  outcome: verdict,
+                  summary: verdict === "fail" ? "fixture finding" : "",
+                },
+              ],
         );
+        assert.equal(
+          before.submission.status,
+          diagnostic ? "pending" : mode === "fail" ? "rejected" : "approved",
+        );
+        assert.equal(
+          before.stage.gates[0].status,
+          diagnostic ? "ready" : mode === "fail" ? "waiting" : "satisfied",
+        );
+        if (mode === "pass") assert.ok(before.stage.consensusRev > 0);
+        else assert.equal(before.stage.consensusRev, null);
         assert.equal(signed.length, diagnostic ? 0 : 1);
-        if (diagnostic) {
-          const attention = await send("runtime.attention", {
-            page,
-            scope: [],
-          });
+        const andons = before.attention.filter(({ kind }) => kind === "andon");
+        const retry = rows.find(({ kind }) => kind === "worker");
+        assert.equal(!!retry, mode === "fail");
+        if (retry)
           assert.deepEqual(
-            attention.items
-              .filter(({ kind }) => kind === "andon")
-              .map(({ executionIds }) => executionIds),
-            [launches],
+            (await send("execution.get", { executionId: retry.id })).result,
+            { kind: "error", code: "ADAPTER_MISSING" },
           );
-        }
+        assert.deepEqual(
+          andons.map(({ taskId, executionIds }) => [taskId, executionIds]),
+          diagnostic ? [[mode, launches]] : retry ? [[mode, [retry.id]]] : [],
+        );
+        const seenLaunches = [...launches];
+        const seenSignatures = structuredClone(signed);
+        unlisten();
+        await reopen();
+        assert.deepEqual(await snapshot(), before);
+        assert.deepEqual(
+          await send("execution.get", { executionId: launches[0] }),
+          result,
+        );
+        // Observe both target enumerations on restart before comparing the durable state.
+        scanned = Promise.withResolvers();
+        runtime.startRunner();
+        assert.notEqual(
+          await Promise.race([scanned.promise, timeout.promise]),
+          false,
+          `Checker reopen did not scan: ${mode}`,
+        );
+        await tick();
+        assert.deepEqual(await snapshot(), before);
+        assert.deepEqual(launches, seenLaunches);
+        assert.deepEqual(signed, seenSignatures);
         assert.deepEqual(reports, []);
       } finally {
         clearTimeout(expiry);
         unlisten();
       }
-    },
-  );
+    } finally {
+      await runtime.close();
+    }
+  });
 }
