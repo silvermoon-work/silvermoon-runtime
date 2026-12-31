@@ -5,7 +5,6 @@ import { BusinessError } from "../../packages/runtime-daemon/dist/rpc.js";
 import { makeFixture } from "./fixture.mjs";
 import { coreBundle, fileCids, treeCids } from "./samples.mjs";
 
-const any = { kind: "any" };
 const absent = { kind: "absent" };
 const reset = Symbol("reset cursor epoch");
 const expect = (cid) => (cid === null ? absent : { kind: "equal", cid });
