@@ -39,14 +39,20 @@ export async function openLightRuntime({
   admitWorker,
   isLoaded,
   startBusiness,
+  readExecutionEvidence,
+  workerEndpoint,
+  confirmIsolation,
 }) {
   const bootId = uuidV7(clock.now());
   const grants = new Grants(clock.now, admitWorker);
   const workerHost = startBusiness && {
     grants,
-    endpoint: () => assert.fail("preflight must not request an MCP endpoint"),
+    endpoint:
+      workerEndpoint ??
+      (() => assert.fail("preflight must not request an MCP endpoint")),
     hasExecutionLease: () => false,
-    confirmIsolation: () => assert.fail("no native execution to confirm"),
+    confirmIsolation:
+      confirmIsolation ?? (() => assert.fail("no native execution to confirm")),
   };
   const runtime = await assembleManagedPublication(
     home,
@@ -62,6 +68,7 @@ export async function openLightRuntime({
       isLoaded,
       startBusiness,
       workerHost,
+      readExecutionEvidence,
     },
     async (intent) => {
       const host = await openHost(intent);
@@ -89,6 +96,8 @@ export async function openLightRuntime({
     gateway,
     startRunner: runtime.startRunner,
     recordExecution: runtime.recordExecution,
+    recordLaunch: runtime.recordLaunch,
+    workerTools: runtime.workerTools,
     rollback: runtime.rollback,
     call(grant, method, params, id = uuidV7(clock.now())) {
       return handleRpc(
@@ -105,7 +114,16 @@ export async function openLightRuntime({
 }
 
 export async function lightCase(
-  { config, wrapHost = (host) => host, admitWorker, isLoaded, startBusiness },
+  {
+    config,
+    wrapHost = (host) => host,
+    admitWorker,
+    isLoaded,
+    startBusiness,
+    readExecutionEvidence,
+    workerEndpoint,
+    confirmIsolation,
+  },
   operation,
 ) {
   const home = await mkdtemp(join(tmpdir(), "sm-r4-case-"));
@@ -125,6 +143,9 @@ export async function lightCase(
       admitWorker,
       isLoaded,
       startBusiness,
+      readExecutionEvidence,
+      workerEndpoint,
+      confirmIsolation,
     });
     const issue = (squadIds, methods, actor = { actor: "Assistant" }) =>
       runtime.grants.issue({

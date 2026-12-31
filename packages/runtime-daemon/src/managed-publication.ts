@@ -274,6 +274,10 @@ type ManagedRuntime = {
   cancelExecution?: (id: string) => Promise<void>;
   revokeExecution?: (id: string) => void;
   isLoaded?: (id: string) => boolean;
+  readExecutionEvidence?: (
+    location: Parameters<typeof readTreeEvidence>[0],
+    execution: { id: string; launch: ExecutionLaunch },
+  ) => Promise<boolean>;
   startBusiness?: (
     scope: string,
     generation: string,
@@ -334,6 +338,9 @@ export async function assembleManagedPublication(
     cancelExecution,
     revokeExecution,
     isLoaded = () => false,
+    readExecutionEvidence = async (location, { launch }) =>
+      launch.identity !== undefined &&
+      (await readTreeEvidence(location, launch.identity)) === "empty",
     startBusiness,
     workerHost,
   }: ManagedRuntime,
@@ -826,14 +833,13 @@ export async function assembleManagedPublication(
     const treeEmpty = async ({ id, launch }: StoredExecution) => {
       if (!launch) return true;
       if (
-        !launch.identity ||
-        (await readTreeEvidence(
+        !(await readExecutionEvidence(
           { directory: launchDirectory, id: launch.monitorId },
-          launch.identity,
+          { id, launch },
         ).catch(() => {
           report("DEPENDENCY_FAILURE");
-          return "unknown";
-        })) !== "empty"
+          return false;
+        }))
       )
         return false;
       workerHost?.confirmIsolation(id, launch.leaseId);

@@ -1,15 +1,17 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { checkRequest } from "@silvermoon-ai/runtime-protocol";
 import {
   canonical,
   uuidV7,
 } from "../../packages/runtime-daemon/dist/gateway.js";
 import { openPublication } from "../../packages/runtime-daemon/dist/publication.js";
 import { memoryRoot } from "./memory.mjs";
-import { TaskCore } from "./r4-access.mjs";
+import { role, stageAsset, TaskCore } from "./r4-access.mjs";
 import { managedMemoryPublisher } from "./r4-memory.mjs";
 import { openLightRuntime } from "./r4-runtime.mjs";
 
@@ -17,8 +19,26 @@ export async function recoverDetached(mode) {
   const home = await mkdtemp(join(tmpdir(), "sm-r4-detached-"));
   const timestamp = Date.now();
   const clock = { now: () => timestamp };
-  const host = managedMemoryPublisher(memoryRoot(clock));
-  const config = { core: { abiVersion: "0.2.0", SilvermoonCore: TaskCore } };
+  const root = memoryRoot(clock);
+  const host = managedMemoryPublisher(root);
+  let allowedSource;
+  const noteOnly = mode === "note-only";
+  const prepared = mode === "prepared";
+  const late = mode === "late-proof";
+  const cancelling = mode === "cancelling";
+  const checking = mode === "checker-claim" || mode === "checker-identity";
+  const executionEvidence =
+    late || cancelling || mode === "identity" || mode === "checker-identity";
+  const checker = { path: "frozen/checker", cid: "frozen-checker" };
+  const artifact = { path: "frozen/artifact", cid: "frozen-artifact" };
+  const config = {
+    core: { abiVersion: "0.2.0", SilvermoonCore: TaskCore },
+    authorizeSource: (_call, source) =>
+      source.kind === "cid" && source.cid === allowedSource,
+  };
+  const inheritedLaunch = { monitorId: randomUUID(), leaseId: randomUUID() };
+  let isolated = !late;
+  const evidenceCalls = [];
   const reports = [];
   let runtime;
   const open = async (initialize) => {
@@ -27,6 +47,15 @@ export async function recoverDetached(mode) {
       clock,
       report: (code) => reports.push(code),
       config: { initialize, ...config },
+      admitWorker: () => noteOnly,
+      readExecutionEvidence: executionEvidence
+        ? async (location, { id, launch }) => {
+            assert.equal(location.id, inheritedLaunch.monitorId);
+            assert.deepEqual(launch, inheritedLaunch);
+            evidenceCalls.push({ id, isolated });
+            return isolated;
+          }
+        : undefined,
       openHost: async () => host,
     });
   };
@@ -41,6 +70,9 @@ export async function recoverDetached(mode) {
         "runtime.attention",
         "execution.get",
         "execution.list",
+        "role.put",
+        "task.activate",
+        "runtime.subscribe",
       ],
       expiresAt: timestamp + 60_000,
     }).grant;
@@ -85,6 +117,86 @@ export async function recoverDetached(mode) {
       activate: true,
     });
     assert.ok(task.result, JSON.stringify(task));
+    if (late) {
+      const independent = await runtime.call(issue([squadId]), "task.create", {
+        squadId,
+        generation,
+        title: "Independent",
+        description: "",
+        priority: "normal",
+        workspace: "",
+        identity: { kind: "specified", taskId: "independent" },
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: "dev",
+              contract: { text: "Independent work", attachments: [] },
+              gates: [],
+            },
+          ],
+        },
+        activate: false,
+      });
+      assert.ok(independent.result, JSON.stringify(independent));
+    }
+    const id = uuidV7(timestamp);
+    if (noteOnly) {
+      const source = await stageAsset(root, role, [
+        ["prompt.md", Buffer.from("body")],
+      ]);
+      allowedSource = source.cid;
+      const stored = await runtime.call(issue([squadId]), "role.put", {
+        squadId,
+        generation,
+        id: "dev",
+        expectedRef: null,
+        source,
+      });
+      assert.ok(stored.result, JSON.stringify(stored));
+      await runtime.recordExecution(squadId, {
+        id,
+        dispatchId: id,
+        generation,
+        taskId,
+        stageId,
+        role: "dev",
+        kind: "worker",
+        status: "running",
+        startedAt: timestamp,
+        finishedAt: null,
+        result: { kind: "pending" },
+        diagnostics: [],
+      });
+      const worker = runtime.grants.issue({
+        actor: "Worker",
+        principalId: "note-fixture",
+        squadIds: [squadId],
+        methods: ["note.save"],
+        expiresAt: timestamp + 60_000,
+        dispatch: {
+          active: true,
+          squadId,
+          generation,
+          taskId,
+          stageId,
+          role: "dev",
+          runtimeId: runtime.bootId,
+          executionId: id,
+          dispatchId: id,
+          assignment: { kind: "proposal" },
+          createdBacklogIds: new Set(),
+        },
+      }).grant;
+      const pair = await host.pair(squadId);
+      const saved = await runtime.call(worker, "note.save", {
+        squadId,
+        text: "not a submission",
+      });
+      assert.deepEqual(saved.result, { version: 1 }, JSON.stringify(saved));
+      assert.deepEqual(await host.pair(squadId), pair);
+    }
     await close();
     const before = await host.pair(squadId);
     const {
@@ -114,15 +226,42 @@ export async function recoverDetached(mode) {
       basis: canonical([context, "", "dev"]),
       assignment: { kind: "proposal", baseSubmissionId: null },
     };
-    const basis = createHash("sha256").update(canonical(target)).digest("hex");
-    const id = uuidV7(timestamp);
+    const basis = createHash("sha256")
+      .update(
+        canonical(
+          checking
+            ? {
+                generation,
+                taskId,
+                stageId,
+                submissionId: 1,
+                gateId: "quality",
+                basis: canonical([stage.contractDigest, "", "", []]),
+                checker,
+                artifact,
+                parameters: {},
+              }
+            : target,
+        ),
+      )
+      .digest("hex");
+    const workerId = checking ? uuidV7(timestamp) : undefined;
     const isCancelled =
       mode === "cancel-deactivate" || mode === "cancel-reject";
-    const hasReceipt = mode === "published";
+    const hasReceipt = mode === "published" || late;
     const journal = openPublication({
       home,
       homeId: canonical(["contract", host.identity]),
-      host,
+      host: prepared
+        ? {
+            ...host,
+            async publish(scope, base) {
+              assert.equal(scope, squadId);
+              assert.deepEqual({ root: base.root, fence: base.fence }, before);
+              throw new Error("fixture: no switch after prepare");
+            },
+          }
+        : host,
     });
     try {
       await journal.recover();
@@ -135,43 +274,150 @@ export async function recoverDetached(mode) {
         retainUntil: timestamp + 60_000,
         authorize() {},
         async build({ root }) {
+          let draft;
+          let andonRev;
+          if (cancelling || checking) {
+            draft = await host.draft(root);
+            try {
+              if (checking) {
+                const state = await new TaskCore({ root: draft.client }).query({
+                  type: "squad.get",
+                });
+                const [stage] = state.tasks[taskId].stages;
+                stage.activeSubmissionId = 1;
+                stage.gates = [
+                  {
+                    id: "quality",
+                    kind: "check",
+                    bundlePath: checker.path,
+                    bundleDigest: checker.cid,
+                    params: {},
+                  },
+                ];
+                stage.submissions = [
+                  {
+                    id: 1,
+                    status: "pending",
+                    artifactPath: artifact.path,
+                    artifactDigest: artifact.cid,
+                    attestations: {},
+                  },
+                ];
+                const { cid } = await draft.client.uploadFile(
+                  Buffer.from(JSON.stringify(state)),
+                );
+                await draft.client.content.commit({
+                  expectedHead: root,
+                  changes: [
+                    {
+                      path: "/squad.json",
+                      kind: "bind",
+                      cid,
+                      expect: { kind: "any" },
+                    },
+                  ],
+                });
+              } else {
+                const {
+                  answers: [task],
+                } = await new TaskCore({ root: draft.client }).batch({
+                  expectedGeneration: generation,
+                  actor: { kind: "runner" },
+                  operations: [
+                    {
+                      kind: "apply",
+                      action: {
+                        type: "task.raiseAndon",
+                        taskId,
+                        stageId,
+                        expectedTaskRev: taskRev,
+                        reason: "EXECUTION_RECEIPT_MISSING",
+                      },
+                    },
+                    { kind: "query", query: { type: "task.get", taskId } },
+                  ],
+                });
+                andonRev = task.andon.atRev;
+              }
+            } catch (error) {
+              await draft.release();
+              throw error;
+            }
+          }
           return {
-            candidate: root,
+            candidate: draft ? await draft.candidate() : root,
+            release: draft?.release,
             generation,
             result: null,
             facts: [
-              {
-                table: "executions",
-                key: id,
-                version: 1,
-                value: {
-                  id,
-                  generation,
-                  taskId,
-                  stageId,
-                  role: "dev",
-                  dispatchId: id,
-                  kind: "worker",
-                  status: isCancelled
-                    ? "cancelling"
-                    : hasReceipt
-                      ? "running"
-                      : "starting",
-                  startedAt: timestamp,
-                  finishedAt: null,
-                  result: { kind: "pending" },
-                  diagnostics: [],
-                  ...(isCancelled
-                    ? { expectedCancellation: true, revoked: true }
-                    : {}),
-                },
-              },
+              ...(noteOnly
+                ? []
+                : [
+                    {
+                      table: "executions",
+                      key: id,
+                      version: 1,
+                      value: {
+                        id,
+                        generation,
+                        taskId,
+                        stageId,
+                        ...(checking ? {} : { role: "dev", dispatchId: id }),
+                        kind: checking ? "check" : "worker",
+                        status:
+                          isCancelled || cancelling
+                            ? "cancelling"
+                            : hasReceipt
+                              ? "running"
+                              : "starting",
+                        startedAt: timestamp,
+                        finishedAt: null,
+                        result: cancelling
+                          ? { kind: "error", code: "EXECUTION_RECEIPT_MISSING" }
+                          : { kind: "pending" },
+                        diagnostics: [],
+                        ...(isCancelled
+                          ? { expectedCancellation: true, revoked: true }
+                          : {}),
+                        ...(cancelling ? { andonRev, revoked: true } : {}),
+                        ...(executionEvidence
+                          ? { launch: inheritedLaunch }
+                          : {}),
+                      },
+                    },
+                  ]),
               {
                 table: "sessions",
-                key: canonical(["worker-basis", id]),
+                key: canonical([
+                  checking ? "checker-basis" : "worker-basis",
+                  id,
+                ]),
                 version: 1,
-                value: { basis },
+                value: checking ? basis : { basis },
               },
+              ...(checking
+                ? [
+                    {
+                      table: "executions",
+                      key: workerId,
+                      version: 1,
+                      value: {
+                        id: workerId,
+                        generation,
+                        taskId,
+                        stageId,
+                        role: "dev",
+                        dispatchId: workerId,
+                        kind: "worker",
+                        status: "finished",
+                        startedAt: timestamp,
+                        finishedAt: timestamp,
+                        result: { kind: "completed" },
+                        diagnostics: [],
+                      },
+                    },
+                  ]
+                : []),
               ...(hasReceipt
                 ? [
                     {
@@ -189,6 +435,78 @@ export async function recoverDetached(mode) {
           };
         },
       });
+      if (prepared) {
+        const draft = await host.draft(before.root);
+        const db = new DatabaseSync(join(home, "runtime.sqlite"));
+        try {
+          const { cid } = await draft.client.uploadFile(
+            Buffer.from("unpublished"),
+          );
+          await draft.client.content.commit({
+            expectedHead: before.root,
+            changes: [
+              {
+                path: "/unpublished",
+                kind: "bind",
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          const candidate = await draft.candidate();
+          db.exec(`
+            CREATE TRIGGER test_keep_prepared BEFORE UPDATE OF state ON requests
+            WHEN NEW.state = 'unknown' BEGIN
+              SELECT RAISE(ABORT, 'fixture: outcome not persisted');
+            END;
+          `);
+          await assert.rejects(
+            journal.execute({
+              key: "pending-proposal",
+              fingerprint: "pending-proposal",
+              scope: squadId,
+              generation,
+              timestamp,
+              retainUntil: timestamp + 60_000,
+              authorize() {},
+              async build() {
+                return {
+                  candidate,
+                  generation,
+                  result: null,
+                  facts: [
+                    {
+                      table: "sessions",
+                      key: canonical(["terminal-receipt", generation, id, id]),
+                      version: 1,
+                      value: {
+                        method: "task.stage.submission.propose",
+                        requestId: uuidV7(timestamp),
+                      },
+                    },
+                  ],
+                };
+              },
+            }),
+            { code: "COMMIT_UNKNOWN" },
+          );
+          assert.equal(
+            db
+              .prepare("SELECT state FROM requests WHERE key = ?")
+              .get("pending-proposal").state,
+            "prepared",
+          );
+          assert.deepEqual(await host.pair(squadId), before);
+          assert.equal((await host.pins(squadId)).length, 1);
+        } finally {
+          try {
+            db.exec("DROP TRIGGER IF EXISTS test_keep_prepared");
+          } finally {
+            db.close();
+            await draft.release();
+          }
+        }
+      }
     } finally {
       await journal.close();
     }
@@ -202,14 +520,16 @@ export async function recoverDetached(mode) {
         return reply.result;
       }
       const execution = await send("execution.get", { executionId: id });
-      assert.equal(execution.status, "finished");
+      assert.equal(execution.status, late ? "cancelling" : "finished");
       assert.deepEqual(
         execution.result,
-        hasReceipt
-          ? { kind: "completed" }
-          : isCancelled
-            ? { kind: "cancelled" }
-            : { kind: "error", code: "EXECUTION_RECEIPT_MISSING" },
+        late
+          ? { kind: "error", code: "PROCESS_CLEANUP_UNCONFIRMED" }
+          : hasReceipt
+            ? { kind: "completed" }
+            : isCancelled
+              ? { kind: "cancelled" }
+              : { kind: "error", code: "EXECUTION_RECEIPT_MISSING" },
       );
       const page = { limit: 10, cursor: null };
       const list = await send("execution.list", {
@@ -217,13 +537,35 @@ export async function recoverDetached(mode) {
         filter: [],
         page,
       });
-      assert.deepEqual(
-        list.items.map((row) => row.id),
-        [id],
-      );
+      if (checking) {
+        assert.deepEqual(
+          list.items
+            .map(({ id, kind, status }) => ({ id, kind, status }))
+            .sort((a, b) => a.kind.localeCompare(b.kind)),
+          [
+            { id, kind: "check", status: "finished" },
+            { id: workerId, kind: "worker", status: "finished" },
+          ],
+        );
+        const state = await new TaskCore({
+          root: host.reader((await host.pair(squadId)).root),
+        }).query({ type: "task.get", taskId });
+        assert.deepEqual(
+          state.stages[0].submissions.map(({ id, attestations }) => [
+            id,
+            attestations,
+          ]),
+          [[1, {}]],
+        );
+      } else {
+        assert.deepEqual(
+          list.items.map((row) => row.id),
+          [id],
+        );
+      }
       const attention = await send("runtime.attention", { scope: [], page });
       const andons = attention.items.filter(({ kind }) => kind === "andon");
-      if (mode === "claim") {
+      if ((!isCancelled && !hasReceipt) || late) {
         assert.equal(andons.length, 1);
         assert.deepEqual(andons[0].executionIds, [id]);
       } else {
@@ -232,7 +574,111 @@ export async function recoverDetached(mode) {
       }
       if (restored) assert.deepEqual({ execution, andons }, restored);
       restored = { execution, andons };
+      if (late) {
+        const activate = {
+          squadId,
+          generation,
+          taskId: "independent",
+          plan: { kind: "none" },
+        };
+        assert.equal(
+          (await runtime.call(grant, "task.activate", activate)).error?.data
+            .code,
+          "BUSY",
+        );
+        if (boot === 1) {
+          const request = checkRequest({
+            jsonrpc: "2.0",
+            id: uuidV7(timestamp),
+            method: "runtime.subscribe",
+            params: { squadId },
+          });
+          assert.ok(request.ok);
+          const feed = await runtime.gateway.watch(
+            request.value,
+            grant,
+            grant.signal,
+          );
+          const settled = Promise.withResolvers();
+          const timeout = setTimeout(
+            () => settled.reject(new Error("late evidence was not reconciled")),
+            4000,
+          );
+          const unlisten = feed.listen((event) => {
+            if (event.event === "runtime") settled.resolve();
+          });
+          try {
+            isolated = true;
+            await settled.promise;
+            const finished = await send("execution.get", { executionId: id });
+            assert.equal(finished.status, "finished");
+            assert.deepEqual(finished.result, { kind: "completed" });
+            assert.deepEqual(
+              (
+                await send("runtime.attention", { scope: [], page })
+              ).items.filter(({ kind }) => kind === "andon"),
+              andons,
+            );
+            const activated = await runtime.call(
+              grant,
+              "task.activate",
+              activate,
+            );
+            assert.ok(activated.result, JSON.stringify(activated));
+          } finally {
+            clearTimeout(timeout);
+            unlisten();
+          }
+        }
+      }
       await close();
+      if (prepared || noteOnly) {
+        const reopened = openPublication({
+          home,
+          homeId: canonical(["contract", host.identity]),
+          host,
+        });
+        try {
+          await reopened.recover();
+          assert.equal(
+            reopened.fact(
+              "sessions",
+              squadId,
+              canonical(["terminal-receipt", generation, id, id]),
+            ),
+            undefined,
+          );
+          if (noteOnly)
+            assert.equal(
+              reopened.fact(
+                "notes",
+                squadId,
+                canonical([generation, taskId, "dev"]),
+              ).value,
+              "not a submission",
+            );
+          if (prepared) {
+            assert.deepEqual(await host.pins(squadId), []);
+            assert.equal(
+              await host.resolve(
+                "/unpublished",
+                (await host.pair(squadId)).root,
+              ),
+              null,
+            );
+          }
+          if (executionEvidence) {
+            assert.ok(evidenceCalls.length > 0);
+            assert.ok(evidenceCalls.every((entry) => entry.id === id));
+            if (late) {
+              assert.deepEqual(evidenceCalls[0], { id, isolated: false });
+              assert.deepEqual(evidenceCalls.at(-1), { id, isolated: true });
+            }
+          }
+        } finally {
+          await reopened.close();
+        }
+      }
     }
     assert.deepEqual(reports, []);
   } finally {

@@ -275,3 +275,106 @@ export async function rejectLostContinuity(mode) {
     }
   });
 }
+
+export async function protectedCandidate() {
+  await journalCase(
+    async ({ publisher, write, open, candidate, generation }) => {
+      const journal = open(publisher, true);
+      try {
+        await journal.recover();
+        const { scope } = write;
+        const before = await publisher.pair(scope);
+        assert.deepEqual(await journal.execute(write), { stored: true });
+        const published = await publisher.pair(scope);
+        assert.equal(published.root, candidate);
+        assert.notEqual(published.fence, before.fence);
+
+        const unpublished = await publisher.draft(candidate);
+        let retained;
+        try {
+          const { cid } = await unpublished.client.uploadFile(
+            Buffer.from("only reachable through protection"),
+          );
+          await unpublished.client.content.commit({
+            expectedHead: candidate,
+            changes: [
+              {
+                path: "/retained",
+                kind: "bind",
+                cid,
+                expect: { kind: "absent" },
+              },
+            ],
+          });
+          retained = await unpublished.candidate();
+          assert.notEqual(retained, candidate);
+          await publisher.protect(scope, "protected-only", retained);
+        } finally {
+          await unpublished.release();
+        }
+
+        const next = await publisher.token("stale publisher");
+        assert.equal(
+          await publisher.publish(scope, before, {
+            root: retained,
+            fence: next,
+          }),
+          false,
+        );
+        assert.equal(
+          await publisher.publish(
+            scope,
+            { root: null, fence: published.fence },
+            { root: retained, fence: next },
+          ),
+          false,
+        );
+        assert.deepEqual(
+          await publisher.cancel(scope, before, next),
+          published,
+        );
+        assert.deepEqual(await publisher.pair(scope), published);
+        assert.equal(
+          await publisher.protected(scope, "protected-only", retained),
+          true,
+        );
+
+        await journal.close();
+        const restarted = open(publisher);
+        try {
+          await restarted.recover();
+          assert.deepEqual(restarted.checkpoint(scope), {
+            ...published,
+            generation,
+          });
+          await assert.rejects(
+            restarted.execute({
+              ...write,
+              key: "stale-generation",
+              generation: uuidV7(write.timestamp),
+              build() {
+                assert.fail("stale request reached draft construction");
+              },
+            }),
+            { code: "STALE" },
+          );
+          assert.deepEqual(await publisher.pair(scope), published);
+          assert.equal(await publisher.complete(retained), true);
+          assert.equal(
+            await publisher.protected(scope, "protected-only", retained),
+            true,
+          );
+          await publisher.unprotect(scope, "protected-only", retained);
+          assert.equal(
+            await publisher.protected(scope, "protected-only", retained),
+            false,
+          );
+        } finally {
+          await restarted.close();
+        }
+      } finally {
+        await journal.close();
+      }
+    },
+  );
+}
