@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { PassThrough, Readable, Writable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { role, stageAsset, TaskCore } from "./r4-access.mjs";
+import { withMemoryStaging } from "./r4-memory.mjs";
 import { lightCase, openLightRuntime } from "./r4-runtime.mjs";
 
 const taskId = "work";
+const dependentId = "after-review";
 const stageId = "build";
 const checkReason = "Checker requested revision";
 const qaReason = "QA requested revision";
@@ -28,9 +30,10 @@ const modelOptions = (currentValue) => [
 ];
 
 export async function frozenRework(mode) {
-  assert.ok(mode === "checker" || mode === "reviews");
+  assert.ok(["checker", "reviews", "approved-dependency"].includes(mode));
   const checking = mode === "checker";
-  const deliveryCount = checking ? 2 : 3;
+  const dependent = mode === "approved-dependency";
+  const deliveryCount = dependent ? 1 : checking ? 2 : 3;
   const allowed = new Set();
   const deliveries = new Map();
   const actions = [];
@@ -52,9 +55,10 @@ export async function frozenRework(mode) {
       if (query.type === "task.list" && reopenedReads !== undefined)
         reopenedReads++;
       if (query.type === "bulletin.list") return state.bulletins ?? [];
-      if (query.type === "task.stage.get") return state.tasks[taskId].stages[0];
+      if (query.type === "task.stage.get")
+        return state.tasks[query.taskId].stages[0];
       if (query.type === "task.stage.submission.list")
-        return state.tasks[taskId].stages[0].submissions;
+        return state.tasks[query.taskId].stages[0].submissions;
       return super.answer(state, query);
     }
 
@@ -69,7 +73,7 @@ export async function frozenRework(mode) {
         return super.batch(args);
       const state = await this.query({ type: "squad.get" });
       assert.equal(expectedGeneration, state.generation);
-      const task = state.tasks?.[taskId];
+      const task = state.tasks?.[action.taskId];
       if (action.type === "bulletin.post") {
         assert.equal(actor.kind, "assistant");
         (state.bulletins ??= []).push({
@@ -83,7 +87,10 @@ export async function frozenRework(mode) {
           ({ id }) => id !== action.bulletinId,
         );
       } else {
-        assert.equal(action.taskId, taskId);
+        assert.ok(
+          action.taskId === taskId ||
+            (dependent && action.taskId === dependentId),
+        );
         assert.equal(action.stageId, stageId);
         const [stage] = task.stages;
         if (action.type === "task.stage.submission.propose") {
@@ -92,23 +99,34 @@ export async function frozenRework(mode) {
           assert.equal(stage.activeSubmissionId, null);
           const previous = stage.submissions.at(-1)?.id ?? null;
           const id = (previous ?? 0) + 1;
-          assert.equal(action.artifactDigest, deliveries.get(id));
-          assert.equal(action.summary, summary(id));
+          const sample = action.taskId === dependentId ? 0 : id;
+          assert.equal(action.artifactDigest, deliveries.get(sample));
+          assert.equal(action.summary, summary(sample));
           const { stream } = await this.root.downloadFile({
             target: { root: null, path: `/${action.artifactPath}/result.md` },
           });
-          assert.deepEqual(Buffer.concat(await stream.toArray()), artifact(id));
+          assert.deepEqual(
+            Buffer.concat(await stream.toArray()),
+            artifact(sample),
+          );
+          const onlyDependencies = stage.gates.every(
+            ({ kind }) => kind === "ledger",
+          );
           stage.submissions.push({
             id,
             prevSubmissionId: previous,
-            status: "active",
+            status: onlyDependencies ? "consensual" : "active",
             artifactDigest: action.artifactDigest,
             artifactPath: action.artifactPath,
             summary: action.summary,
             attestations: {},
           });
           stage.activeSubmissionId = id;
-          actions.push(["proposal", id]);
+          if (onlyDependencies) {
+            stage.consensusRev = state.rev + 1;
+            task.status = "completed";
+          }
+          actions.push(["proposal", sample]);
         } else {
           const sub = stage.submissions.find(
             ({ id }) => id === action.submissionId,
@@ -149,10 +167,14 @@ export async function frozenRework(mode) {
             sub.status = "failed";
             stage.activeSubmissionId = null;
           } else if (
-            stage.gates.every(({ id }) => Object.hasOwn(sub.attestations, id))
+            stage.gates.every(
+              ({ kind, id }) =>
+                kind === "ledger" || Object.hasOwn(sub.attestations, id),
+            )
           ) {
             sub.status = "consensual";
             stage.consensusRev = state.rev + 1;
+            task.status = "completed";
           }
         }
         task.rev++;
@@ -182,47 +204,8 @@ export async function frozenRework(mode) {
     },
     admitWorker: () => true,
     workerEndpoint: () => "http://127.0.0.1/mcp/worker",
-    wrapHost: (host) => ({
-      ...host,
-      async draft(base) {
-        const draft = await host.draft(base);
-        const client = draft.client;
-        return {
-          ...draft,
-          // A staged CID identifies the shared immutable memory tree; no actual CAR is transferred.
-          client: {
-            ...client,
-            async downloadCar(input) {
-              const { root, path } = input.target;
-              if (path !== "/" || ![...deliveries.values()].includes(root))
-                return client.downloadCar(input);
-              assert.equal(await draft.candidate(), root);
-              return {
-                rootCid: root,
-                nodeCid: root,
-                stream: Readable.from([Buffer.from(root)]),
-              };
-            },
-            async uploadCar(input) {
-              if (!(input instanceof Readable)) return client.uploadCar(input);
-              const raw = Buffer.concat(await input.toArray());
-              const cid = raw.toString();
-              if (![...deliveries.values()].includes(cid))
-                return client.uploadCar(raw);
-              assert.equal(
-                (
-                  await client.content.inspect({
-                    target: { root: cid, path: "/" },
-                  })
-                ).cid,
-                cid,
-              );
-              return { cid };
-            },
-          },
-        };
-      },
-    }),
+    wrapHost: (host) =>
+      withMemoryStaging(host, (cid) => [...deliveries.values()].includes(cid)),
     async startBusiness(squadId, generation, id, keys) {
       const stdout = new PassThrough();
       const stderr = new PassThrough();
@@ -245,8 +228,8 @@ export async function frozenRework(mode) {
                 JSON.stringify({
                   version: 1,
                   binding,
-                  verdict: sub === 1 ? "fail" : "pass",
-                  reason: sub === 1 ? checkReason : null,
+                  verdict: checking && sub === 1 ? "fail" : "pass",
+                  reason: checking && sub === 1 ? checkReason : null,
                   evidence: [{ path: "result.md", line: 1, rule: "fixture" }],
                 }),
               );
@@ -295,7 +278,12 @@ export async function frozenRework(mode) {
               return;
             }
             if (method === "session/set_config_option") {
-              models.push([grant.dispatch.role, params.configId, params.value]);
+              models.push([
+                grant.dispatch.role,
+                params.configId,
+                params.value,
+                params.type ?? null,
+              ]);
               respond({ configOptions: modelOptions(params.value) });
               return;
             }
@@ -314,6 +302,7 @@ export async function frozenRework(mode) {
             };
             if (assignment.kind === "proposal") {
               const sub = (assignment.baseSubmissionId ?? 0) + 1;
+              const sample = assignment.taskId === dependentId ? 0 : sub;
               if (checking && sub === 1) {
                 await resumeFirst.promise;
               }
@@ -322,18 +311,21 @@ export async function frozenRework(mode) {
                 grant.signal,
                 {
                   path: "result.md",
-                  base64: artifact(sub).toString("base64"),
+                  base64: artifact(sample).toString("base64"),
                 },
               );
               assert.ok(![...deliveries.values()].includes(source.cid));
-              deliveries.set(sub, source.cid);
+              deliveries.set(sample, source.cid);
               assert.deepEqual(
                 await worker("task.stage.submission.propose", {
-                  summary: summary(sub),
+                  summary: summary(sample),
                   source,
                   expectedTaskRev: basis.taskRev,
                 }),
-                { submissionId: sub, status: "pending" },
+                {
+                  submissionId: sub,
+                  status: sample === 0 ? "approved" : "pending",
+                },
               );
             } else {
               assert.equal(assignment.kind, "review");
@@ -346,17 +338,19 @@ export async function frozenRework(mode) {
                   gateId: assignment.gateId,
                   reviewAs: { kind: "worker" },
                   decision:
-                    sub === 1
+                    !dependent && sub === 1
                       ? { kind: "reject", reason: qaReason }
                       : { kind: "approve", comment: "QA confirmed" },
                 }),
                 {
                   consensusRev: null,
-                  submissionStatus: sub === 1 ? "rejected" : "pending",
+                  submissionStatus:
+                    !dependent && sub === 1 ? "rejected" : "pending",
                 },
               );
             }
-            respond({ stopReason: "end_turn" });
+            if (dependent) stdout.end();
+            else respond({ stopReason: "end_turn" });
           }
           Promise.resolve()
             .then(receive)
@@ -442,7 +436,8 @@ export async function frozenRework(mode) {
     firstRoleCid = firstRef.split(".").at(-1);
     let checkerRef;
     let bulletinId;
-    if (checking) {
+    if (!checking) await putRole("qa", "QA prompt", null);
+    if (checking || dependent) {
       const source = await stageAsset(
         root,
         {
@@ -465,11 +460,10 @@ export async function frozenRework(mode) {
           expectedRef: null,
         })
       ).value;
-      ({ bulletinId } = (
-        await send("bulletin.post", { generation, text: "initial bulletin" })
-      ).value);
-    } else {
-      await putRole("qa", "QA prompt", null);
+      if (checking)
+        ({ bulletinId } = (
+          await send("bulletin.post", { generation, text: "initial bulletin" })
+        ).value);
     }
     await send("policy.put", {
       expectedVersion: 0,
@@ -479,31 +473,38 @@ export async function frozenRework(mode) {
         ? {}
         : { qa: { adapter: "fixture", model: "model-b", options: {} } },
     });
-    await send("task.create", {
-      generation,
-      title: "Work",
-      description: "",
-      priority: "normal",
-      workspace: "",
-      identity: { kind: "specified", taskId },
-      plan: {
-        kind: "inline",
-        stages: [
-          {
-            stageId,
-            proposer: "dev",
-            contract: { text: "Build", attachments: [] },
-            gates: [
-              checking
-                ? { kind: "check", checkerRef, params: {} }
-                : { kind: "review", reviewer: "qa" },
-              { kind: "review", reviewer: "user" },
-            ],
-          },
-        ],
-      },
-      activate: true,
-    });
+    const createTask = (id, gates) =>
+      send("task.create", {
+        generation,
+        title: id,
+        description: "",
+        priority: "normal",
+        workspace: "",
+        identity: { kind: "specified", taskId: id },
+        plan: {
+          kind: "inline",
+          stages: [
+            {
+              stageId,
+              proposer: "dev",
+              contract: { text: "Build", attachments: [] },
+              gates,
+            },
+          ],
+        },
+        activate: true,
+      });
+    await createTask(taskId, [
+      ...(checking || dependent
+        ? [{ kind: "check", checkerRef, params: {} }]
+        : []),
+      ...(!checking ? [{ kind: "review", reviewer: "qa" }] : []),
+      { kind: "review", reviewer: "user" },
+    ]);
+    if (dependent)
+      await createTask(dependentId, [
+        { kind: "dependency", taskId, statuses: ["completed"] },
+      ]);
     const list = async () =>
       (await send("execution.list", { page, scope: [], filter: [] })).items;
     const attention = async () =>
@@ -546,8 +547,123 @@ export async function frozenRework(mode) {
         )
           return items;
       });
+    const executionResult = async (id) =>
+      (await send("execution.get", { executionId: id })).result;
+    async function verifyReopen(rows, snapshot) {
+      const terminal = await snapshot();
+      const businessCounts = [
+        actions.length,
+        setups.length,
+        prompts.length,
+        checks.length,
+        models.length,
+      ];
+      await fixture.close();
+      runtime = await openLightRuntime({
+        ...options,
+        home,
+        clock: fixture.clock,
+        openHost: async () => options.wrapHost(host),
+        report: (code) => reports.push(code),
+        config: { ...options.config, initialize: false },
+      });
+      try {
+        assert.notEqual(runtime.bootId, fixture.bootId);
+        grant = runtime.grants.issue({
+          actor: "Assistant",
+          principalId: "assistant",
+          squadIds: [squadId],
+          methods,
+          expiresAt: fixture.clock.now() + 60_000,
+        }).grant;
+        reopenedReads = 0;
+        runtime.startRunner();
+        await waitFor(() => reopenedReads >= 2);
+        assert.deepEqual(await list(), rows);
+        assert.deepEqual(await attention(), []);
+        assert.deepEqual(await snapshot(), terminal);
+        assert.deepEqual(
+          [
+            actions.length,
+            setups.length,
+            prompts.length,
+            checks.length,
+            models.length,
+          ],
+          businessCounts,
+        );
+      } finally {
+        await runtime.close();
+      }
+      assert.deepEqual(reports, []);
+    }
+    const snapshot = async () => ({
+      stage: await stage(),
+      submissions: await submissions(),
+      pair: await host.pair(squadId),
+    });
     runtime.startRunner();
     try {
+      if (dependent) {
+        const primary = await finished(3);
+        assert.ok(primary.every((row) => row.taskId === taskId));
+        const workers = primary.filter(({ kind }) => kind === "worker");
+        assert.equal(workers.length, 2);
+        for (const { id } of workers)
+          assert.deepEqual(await executionResult(id), { kind: "completed" });
+        const [check] = checks;
+        assert.equal(checks.length, 1);
+        assert.deepEqual(await executionResult(check.id), {
+          kind: "check",
+          outcome: "pass",
+        });
+        assert.equal((await submissions()).length, 1);
+        const pending = await stage();
+        assert.equal(pending.consensusRev, null);
+        const user = pending.gates.find(({ spec }) => spec.reviewer === "user");
+        assert.equal(user.status, "ready");
+        assert.equal(
+          pending.gates.filter(({ status }) => status === "satisfied").length,
+          2,
+        );
+        assert.deepEqual(
+          setups.map(({ method }) => method),
+          ["session/new", "session/new"],
+        );
+        assert.deepEqual(
+          actions.filter(([kind]) => kind !== "check"),
+          [
+            ["proposal", 1],
+            ["qa", 1, "approve"],
+          ],
+        );
+        const approved = (
+          await review(pending.currentSubmissionId, user.gateId, {
+            kind: "approve",
+            comment: "confirmed",
+          })
+        ).value;
+        assert.ok(approved.consensusRev);
+        const terminal = await waitFor(async () => {
+          const items = await list();
+          const released = items.filter(({ taskId }) => taskId === dependentId);
+          assert.ok(released.length <= 1);
+          assert.deepEqual(
+            items.filter(({ taskId: id }) => id === taskId),
+            primary,
+          );
+          if (released[0]?.status === "finished") return items;
+        });
+        const released = terminal.filter(
+          ({ taskId }) => taskId === dependentId,
+        );
+        assert.deepEqual(await executionResult(released[0].id), {
+          kind: "completed",
+        });
+        assert.deepEqual(models, [["qa", "vendor-model", "model-b", null]]);
+        await verifyReopen(terminal, snapshot);
+        return;
+      }
       if (checking) {
         await waitFor(() => prompts.length === 1);
         const replaced = await putRole(
@@ -744,7 +860,12 @@ export async function frozenRework(mode) {
         models,
         checking
           ? []
-          : Array.from({ length: 3 }, () => ["qa", "vendor-model", "model-b"]),
+          : Array.from({ length: 3 }, () => [
+              "qa",
+              "vendor-model",
+              "model-b",
+              null,
+            ]),
       );
       const approved = (
         await review(deliveryCount, user.gateId, {
@@ -775,17 +896,7 @@ export async function frozenRework(mode) {
               ["user", 3, "approve"],
             ],
       );
-      const terminal = {
-        stage: await stage(),
-        submissions: await submissions(),
-        pair: await host.pair(squadId),
-      };
-      const businessCounts = [
-        actions.length,
-        setups.length,
-        prompts.length,
-        checks.length,
-      ];
+      const terminal = await snapshot();
       assert.equal(terminal.stage.consensusRev, approved.consensusRev);
       assert.equal(terminal.submissions.at(-1).status, "approved");
       const reader = host.reader(terminal.pair.root);
@@ -801,45 +912,7 @@ export async function frozenRework(mode) {
         });
         assert.deepEqual(Buffer.concat(await stream.toArray()), artifact(id));
       }
-      await fixture.close();
-      runtime = await openLightRuntime({
-        ...options,
-        home,
-        clock: fixture.clock,
-        openHost: async () => options.wrapHost(host),
-        report: (code) => reports.push(code),
-        config: { ...options.config, initialize: false },
-      });
-      try {
-        assert.notEqual(runtime.bootId, fixture.bootId);
-        grant = runtime.grants.issue({
-          actor: "Assistant",
-          principalId: "assistant",
-          squadIds: [squadId],
-          methods,
-          expiresAt: fixture.clock.now() + 60_000,
-        }).grant;
-        reopenedReads = 0;
-        runtime.startRunner();
-        await waitFor(() => reopenedReads >= 2);
-        assert.deepEqual(await list(), rows);
-        assert.deepEqual(await attention(), []);
-        assert.deepEqual(
-          {
-            stage: await stage(),
-            submissions: await submissions(),
-            pair: await host.pair(squadId),
-          },
-          terminal,
-        );
-        assert.deepEqual(
-          [actions.length, setups.length, prompts.length, checks.length],
-          businessCounts,
-        );
-      } finally {
-        await runtime.close();
-      }
-      assert.deepEqual(reports, []);
+      await verifyReopen(rows, snapshot);
     } finally {
       resumeFirst.resolve();
     }

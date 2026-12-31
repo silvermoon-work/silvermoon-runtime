@@ -154,7 +154,10 @@ async function delivery(run) {
     "H29",
     "",
     "disconnect after commit does not replay the delivery",
-    () => workerDelivery(false),
+    async () => {
+      await workerDelivery(false);
+      await frozenRework("approved-dependency");
+    },
   );
   await run("H30", "", "Checker rejection uses frozen delivery", () =>
     frozenRework("checker"),

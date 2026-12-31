@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough, Writable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { checkRequest } from "@silvermoon-ai/runtime-protocol";
 import {
   canonical,
@@ -12,23 +14,71 @@ import {
 import { openPublication } from "../../packages/runtime-daemon/dist/publication.js";
 import { memoryRoot } from "./memory.mjs";
 import { role, stageAsset, TaskCore } from "./r4-access.mjs";
-import { managedMemoryPublisher } from "./r4-memory.mjs";
+import { managedMemoryPublisher, withMemoryStaging } from "./r4-memory.mjs";
 import { openLightRuntime } from "./r4-runtime.mjs";
 
 const cancellationReason = "expected cancellation";
 const cancellationConfirmation = "confirmed fixture";
+const deliveryBytes = Buffer.from("Verify released slot\n");
 
 class CancellationCore extends TaskCore {
   answer(state, query) {
-    if (query.type === "task.stage.get") {
-      return super
+    if (["task.stage.get", "task.stage.submission.list"].includes(query.type)) {
+      const stage = super
         .answer(state, { type: "task.get", taskId: query.taskId })
         .stages.find(({ id }) => id === query.stageId);
+      return query.type === "task.stage.get" ? stage : stage.submissions;
     }
     return super.answer(state, query);
   }
 
   async batch(input) {
+    const [first, ...rest] = input.operations;
+    const proposal = first.action;
+    if (proposal?.type === "task.stage.submission.propose") {
+      const state = await this.query({ type: "squad.get" });
+      assert.equal(input.expectedGeneration, state.generation);
+      assert.equal(input.actor.kind, "worker");
+      const task = state.tasks[proposal.taskId];
+      const [stage] = task.stages;
+      assert.equal(proposal.stageId, stage.id);
+      assert.equal(task.rev, proposal.expectedTaskRev);
+      assert.equal(stage.activeSubmissionId, null);
+      const { stream } = await this.root.downloadFile({
+        target: { root: null, path: `/${proposal.artifactPath}/result.md` },
+      });
+      assert.deepEqual(Buffer.concat(await stream.toArray()), deliveryBytes);
+      const previous = stage.submissions.at(-1)?.id ?? null;
+      const id = (previous ?? 0) + 1;
+      const complete = stage.gates.length === 0;
+      stage.submissions.push({
+        id,
+        prevSubmissionId: previous,
+        status: complete ? "consensual" : "active",
+        artifactPath: proposal.artifactPath,
+        artifactDigest: proposal.artifactDigest,
+        summary: proposal.summary,
+        attestations: {},
+      });
+      stage.activeSubmissionId = id;
+      if (complete) {
+        task.status = "completed";
+        stage.consensusRev = state.rev + 1;
+      }
+      task.rev++;
+      state.rev++;
+      const { headCid } = await this.root.content.snapshot();
+      const { cid } = await this.root.uploadFile(
+        Buffer.from(JSON.stringify(state)),
+      );
+      await this.root.content.commit({
+        expectedHead: headCid,
+        changes: [
+          { path: "/squad.json", kind: "bind", cid, expect: { kind: "any" } },
+        ],
+      });
+      return { answers: rest.map(({ query }) => this.answer(state, query)) };
+    }
     for (const { action } of input.operations) {
       if (action?.type === "task.deactivate")
         assert.equal(action.reason, cancellationReason);
@@ -84,14 +134,19 @@ export async function recoverDetached(mode) {
   let isolated = !late && !isCancelled;
   const evidenceCalls = [];
   const reports = [];
+  const staged = new Set();
+  const businessFailures = [];
+  const independentStarts = [];
   let runtime;
-  const open = async (initialize) => {
+  const open = async (initialize, runner = false) => {
     runtime = await openLightRuntime({
       home,
       clock,
       report: (code) => reports.push(code),
-      config: { initialize, ...config },
-      admitWorker: () => noteOnly,
+      config: { initialize, runner, ...config, validatePolicy: () => true },
+      admitWorker: () => noteOnly || runner,
+      workerEndpoint: () => "http://127.0.0.1/mcp/worker",
+      startBusiness: runner ? startBusiness : undefined,
       readExecutionEvidence: executionEvidence
         ? async (location, { id, launch }) => {
             assert.equal(location.id, inheritedLaunch.monitorId);
@@ -100,9 +155,108 @@ export async function recoverDetached(mode) {
             return isolated;
           }
         : undefined,
-      openHost: async () => host,
+      openHost: async () =>
+        runner ? withMemoryStaging(host, (cid) => staged.has(cid)) : host,
     });
   };
+  function startBusiness(squadId, generation, id) {
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let grant;
+    const stdin = new Writable({
+      write(raw, _encoding, done) {
+        async function receive() {
+          const { id: sequence, method, params } = JSON.parse(raw);
+          const respond = (result) =>
+            stdout.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: sequence, result })}\n`,
+            );
+          if (method === "initialize") {
+            respond({
+              protocolVersion: 1,
+              agentCapabilities: {
+                mcpCapabilities: { http: true },
+                sessionCapabilities: { systemPrompt: {} },
+              },
+            });
+          } else if (method === "session/new") {
+            grant = runtime.grants.resolve(
+              params.mcpServers[0].headers.find(
+                ({ name }) => name === "Authorization",
+              ).value,
+            );
+            assert.equal(grant?.dispatch.executionId, id);
+            assert.equal(grant.dispatch.assignment.kind, "proposal");
+            if (grant.dispatch.taskId === "independent")
+              independentStarts.push(id);
+            runtime.workerTools.discovered(grant, [
+              "task.stage.submission.propose",
+              "ipab.stage.put",
+            ]);
+            respond({
+              sessionId: id,
+              configOptions: [
+                {
+                  id: "model",
+                  name: "Model",
+                  category: "model",
+                  type: "select",
+                  currentValue: "fixture",
+                  options: [{ value: "fixture", name: "Fixture" }],
+                },
+              ],
+            });
+          } else if (method !== "session/cancel") {
+            assert.equal(method, "session/prompt");
+            const { basis } = JSON.parse(params.prompt[0].text);
+            const source = await runtime.workerTools.stage(
+              grant,
+              grant.signal,
+              {
+                path: "result.md",
+                base64: deliveryBytes.toString("base64"),
+              },
+            );
+            staged.add(source.cid);
+            const reply = await runtime.call(
+              grant,
+              "task.stage.submission.propose",
+              {
+                squadId,
+                generation,
+                summary: "Verify released slot",
+                source,
+                expectedTaskRev: basis.taskRev,
+              },
+            );
+            assert.ok(reply.result, JSON.stringify(reply));
+            respond({ stopReason: "end_turn" });
+          }
+        }
+        Promise.resolve()
+          .then(receive)
+          .then(
+            () => done(),
+            (error) => {
+              businessFailures.push(error);
+              stdout.end();
+              done();
+            },
+          );
+      },
+    });
+    return {
+      instance: "in-memory cancellation recovery channel",
+      child: { stdin, stdout, stderr },
+      exit: Promise.resolve({ code: 0, signal: null }),
+      async stop() {
+        stdin.destroy();
+        stdout.end();
+        stderr.destroy();
+        return "exited";
+      },
+    };
+  }
   const issue = (squadIds) =>
     runtime.grants.issue({
       actor: "Assistant",
@@ -115,6 +269,7 @@ export async function recoverDetached(mode) {
         "execution.get",
         "execution.list",
         "role.put",
+        "policy.put",
         "task.activate",
         "task.deactivate",
         "task.resolveAndon",
@@ -166,6 +321,29 @@ export async function recoverDetached(mode) {
     });
     assert.ok(task.result, JSON.stringify(task));
     if (isCancelled) {
+      await writeFile(
+        join(home, "adapters.json"),
+        JSON.stringify({
+          version: 1,
+          adapters: [
+            {
+              id: "fixture",
+              name: "Fixture",
+              command: process.execPath,
+              args: [],
+              startDir: home,
+            },
+          ],
+        }),
+      );
+      const policy = await runtime.call(issue([squadId]), "policy.put", {
+        squadId,
+        expectedVersion: 0,
+        concurrency: 1,
+        defaultBinding: { adapter: "fixture", model: "fixture", options: {} },
+        roleBindings: {},
+      });
+      assert.ok(policy.result, JSON.stringify(policy));
       const source = await stageAsset(root, role, [
         ["prompt.md", Buffer.from("body")],
       ]);
@@ -185,7 +363,7 @@ export async function recoverDetached(mode) {
         generation,
         title: "Independent",
         description: "",
-        priority: "normal",
+        priority: isCancelled ? "urgent" : "normal",
         workspace: "",
         identity: { kind: "specified", taskId: "independent" },
         plan: {
@@ -667,7 +845,7 @@ export async function recoverDetached(mode) {
     const recoveryBase = isCancelled ? await host.pair(squadId) : before;
     let restored;
     for (let boot = 0; boot < 2; boot++) {
-      await open(false);
+      await open(false, isCancelled && boot === 1);
       const grant = issue([squadId]);
       async function send(method, params) {
         const reply = await runtime.call(grant, method, { squadId, ...params });
@@ -736,6 +914,40 @@ export async function recoverDetached(mode) {
           plan: { kind: "none" },
         });
         assert.equal(activated.value.status, "active");
+        runtime.startRunner();
+        const deadline = Date.now() + 3000;
+        for (;;) {
+          if (businessFailures.length) throw businessFailures[0];
+          const { items } = await send("execution.list", {
+            scope: [],
+            filter: [],
+            page,
+          });
+          const independent = items.filter(
+            ({ taskId }) => taskId === "independent",
+          );
+          assert.ok(independent.length <= 1);
+          if (independent[0]?.status === "finished") {
+            assert.deepEqual(
+              (await send("execution.get", { executionId: independent[0].id }))
+                .result,
+              { kind: "completed" },
+            );
+            assert.deepEqual(independentStarts, [independent[0].id]);
+            break;
+          }
+          assert.ok(
+            Date.now() < deadline,
+            `Independent task did not finish: ${JSON.stringify(items)}`,
+          );
+          await delay(15);
+        }
+        assert.deepEqual(
+          (await send("runtime.attention", { scope: [], page })).items.filter(
+            ({ kind }) => kind === "andon",
+          ),
+          [],
+        );
       }
       if (late) {
         const activate = {

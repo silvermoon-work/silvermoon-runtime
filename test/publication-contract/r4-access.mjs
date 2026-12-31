@@ -67,6 +67,9 @@ export class TaskCore extends FixtureCore {
         case "task.setWorkspace":
           tasks[taskId].workspace = workspace;
           break;
+        case "task.setPriority":
+          tasks[taskId].priority = item.action.priority;
+          break;
         case "task.stage.insert":
           assert.equal(proposer, "dev");
           tasks[taskId].stages.push({

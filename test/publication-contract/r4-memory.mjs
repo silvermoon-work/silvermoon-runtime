@@ -6,6 +6,45 @@ const deny = async () => {
   throw new BusinessError("FORBIDDEN");
 };
 
+export function withMemoryStaging(host, hasStaged) {
+  return {
+    ...host,
+    async draft(base) {
+      const draft = await host.draft(base);
+      const client = draft.client;
+      return {
+        ...draft,
+        // The CID names a shared immutable memory tree; no actual CAR is transferred.
+        client: {
+          ...client,
+          async downloadCar(input) {
+            const { root, path } = input.target;
+            if (path !== "/" || !hasStaged(root))
+              return client.downloadCar(input);
+            assert.equal(await draft.candidate(), root);
+            return {
+              rootCid: root,
+              nodeCid: root,
+              stream: Readable.from([Buffer.from(root)]),
+            };
+          },
+          async uploadCar(input) {
+            if (!(input instanceof Readable)) return client.uploadCar(input);
+            const raw = Buffer.concat(await input.toArray());
+            const cid = raw.toString();
+            if (!hasStaged(cid)) return client.uploadCar(raw);
+            const node = await client.content.inspect({
+              target: { root: cid, path: "/" },
+            });
+            assert.equal(node.cid, cid);
+            return { cid };
+          },
+        },
+      };
+    },
+  };
+}
+
 export function managedMemoryPublisher(root) {
   const snapshot = async () => (await root.content.snapshot()).headCid;
   const readFile = (cid, path) =>
@@ -81,3 +120,5 @@ export function managedMemoryPublisher(root) {
     },
   };
 }
+import assert from "node:assert/strict";
+import { Readable } from "node:stream";
