@@ -439,9 +439,11 @@ async function recoveryVector(f, record) {
   };
   for (const mode of [
     "published",
+    "cleanup-retry",
     "unsent",
     "cancel-before",
     "cancel-ack",
+    "cancel-pair",
     "root-only",
     "unpinned",
     "incomplete",
@@ -472,11 +474,12 @@ async function recoveryVector(f, record) {
     const sends = f.calls("publish");
     const first = open();
     const health = mode === "unhealthy";
+    const published = mode === "published" || mode === "cleanup-retry";
     let firstCode;
     try {
       await first.recover();
       if (health) f.inject("verify", "before");
-      else f.inject("publish", mode === "published" ? "afterCommit" : "before");
+      else f.inject("publish", published ? "afterCommit" : "before");
       firstCode = await failure(
         first.execute(input),
         health ? "UNAVAILABLE" : "COMMIT_UNKNOWN",
@@ -504,25 +507,63 @@ async function recoveryVector(f, record) {
       f.inject("complete", "observeMissing");
     }
     if (mode === "continuity") f.inject("verify", "before", { nth: 2 });
-    if (mode.startsWith("cancel-"))
+    if (mode === "cleanup-retry") f.inject("unprotect", "before");
+    const retryCancel = mode === "cancel-before" || mode === "cancel-ack";
+    if (retryCancel)
       f.inject("cancel", mode === "cancel-ack" ? "afterCommit" : "before");
+    if (mode === "cancel-pair") {
+      f.inject("cancel", "barrier", {
+        async effect() {
+          assert.equal(
+            await f.host.publish(scope, blank, {
+              root: candidate,
+              fence: other,
+            }),
+            true,
+          );
+        },
+      });
+    }
     if (mode === "published") await f.reconnect();
-    const restart = open();
+    let restart = open();
+    let persistedCancel;
     const quarantines = {
       "root-only": "unexpected-pair",
+      "cancel-pair": "unexpected-pair",
       unpinned: "candidate-unverified",
       incomplete: "candidate-unverified",
       continuity: "continuity-unverified",
     };
     let replay;
+    const pairReads = f.pairReads(scope);
     try {
       await restart.recover();
-      if (mode.startsWith("cancel-")) {
-        assert.ok(restart.blocked(scope));
+      if (mode === "cancel-pair")
+        assert.equal(
+          f.pairReads(scope) - pairReads,
+          1,
+          "use the returned Pair, not a second read",
+        );
+      if (retryCancel || mode === "cleanup-retry") {
+        using interrupted = new DatabaseSync(join(f.home, "runtime.sqlite"), {
+          readOnly: true,
+        });
+        const row = interrupted
+          .prepare("SELECT cancel, cleanup, state FROM requests WHERE key=?")
+          .get(scope);
+        assert.equal(row.state, retryCancel ? "unknown" : "committed");
+        assert.ok(row.cleanup || retryCancel);
+        if (retryCancel) {
+          assertCid(row.cancel);
+          persistedCancel = row.cancel;
+          assert.ok(restart.blocked(scope));
+        }
         assert.equal((await f.host.pins(scope)).length, 1);
+        await restart.close();
+        restart = open();
         await restart.recover();
       }
-      if (mode === "published") {
+      if (published) {
         replay = await restart.execute(input);
         assert.deepEqual(replay, { value: 42 });
         assert.equal(restart.factVersion("notes", scope, "fact"), 1);
@@ -542,7 +583,7 @@ async function recoveryVector(f, record) {
       assert.equal(builds, health ? 0 : 1);
       assert.equal(
         f.calls("publish") - sends,
-        health ? 0 : mode === "root-only" ? 2 : 1,
+        health ? 0 : ["root-only", "cancel-pair"].includes(mode) ? 2 : 1,
       );
     } finally {
       await restart.close();
@@ -562,7 +603,7 @@ async function recoveryVector(f, record) {
     assert.equal(quarantine, quarantines[mode] ?? null);
     const expected = health
       ? undefined
-      : mode === "published"
+      : published
         ? "committed"
         : quarantine
           ? "unknown"
@@ -577,9 +618,10 @@ async function recoveryVector(f, record) {
         `reused publication fence for ${scope}`,
       );
       tokens.add(row.fence);
-      if (mode === "published")
+      if (published)
         assert.deepEqual(pair, { root: candidate, fence: row.fence });
       if (expected === "failed") {
+        if (retryCancel) assert.equal(row.cancel, persistedCancel);
         assert.notEqual(row.cancel, row.fence);
         assert.ok(
           !tokens.has(row.cancel),

@@ -8,6 +8,7 @@ export async function makeFixture(backend) {
   const home = await realpath(directory);
   const pending = new Map();
   const calls = new Map();
+  const pairReads = new Map();
   const leases = [];
   let connection;
 
@@ -15,6 +16,8 @@ export async function makeFixture(backend) {
     return async (...args) => {
       const count = (calls.get(op) ?? 0) + 1;
       calls.set(op, count);
+      if (op === "pair")
+        pairReads.set(args[0], (pairReads.get(args[0]) ?? 0) + 1);
       const fault = pending.get(op);
       const hit = fault?.at === count;
       if (
@@ -109,6 +112,7 @@ export async function makeFixture(backend) {
       );
     },
     calls: (op) => calls.get(op) ?? 0,
+    pairReads: (scope) => pairReads.get(scope) ?? 0,
     inject(op, phase, { nth = 1, effect } = {}) {
       assert.ok(!pending.has(op), `already armed: ${op}`);
       assert.ok(Number.isSafeInteger(nth) && nth > 0);
